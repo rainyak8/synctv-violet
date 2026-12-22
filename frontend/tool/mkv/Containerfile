@@ -6,10 +6,10 @@ FROM ${NODE_IMAGE} AS nodebin
 FROM ${SYNCTV_IMAGE}
 COPY --from=nodebin /usr/local/bin/node /usr/local/bin/node
 WORKDIR /opt/violet-mkv
-COPY service.mjs index.mjs mux.mjs ./
+COPY service.mjs index.mjs mux.mjs fallback.mjs ./
 USER synctv
 RUN node -e "if (Number(process.versions.node.split('.')[0]) !== 24) process.exit(1)" \
-    && node --check service.mjs && node --check index.mjs && node --check mux.mjs \
+    && node --check service.mjs && node --check index.mjs && node --check mux.mjs && node --check fallback.mjs \
     && ffmpeg -version && ffprobe -version
 ENV BIND=0.0.0.0 PORT=8097
 EXPOSE 8097

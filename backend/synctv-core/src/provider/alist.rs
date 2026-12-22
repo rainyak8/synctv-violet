@@ -38,6 +38,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod shared;
+use shared::SharedBinding;
+
 const LIST_PAGE_SIZE: usize = 50;
 const SHUFFLE_MAX_ITEMS: usize = 200;
 const RELATED_SUBTITLE_FETCH_LIMIT: usize = 32;
@@ -561,11 +564,18 @@ fn alist_route_selection(
     }
 }
 
-// Opt in one exact upstream file. Do not log these values, normalize paths,
-// match by basename, or make the target part of a user-visible URL.
+// Opt in one file, a folder's immediate children, or all MKVs on one server.
+// Never normalize, log, or expose the configured paths in playback URLs.
 struct AlistMkvHlsTarget {
     server_id: String,
-    path: String,
+    path: AlistMkvHlsPath,
+}
+
+#[derive(Clone)]
+enum AlistMkvHlsPath {
+    File(String),
+    Folder(String),
+    All,
 }
 
 impl AlistMkvHlsTarget {
@@ -573,27 +583,94 @@ impl AlistMkvHlsTarget {
         if std::env::var("VIOLET_ALIST_MKV_HLS").ok()?.as_str() != "1" {
             return None;
         }
-        let server_id = std::env::var("VIOLET_ALIST_MKV_SERVER").ok()?;
-        let path = std::env::var("VIOLET_ALIST_MKV_PATH").ok()?;
-        if server_id.trim().is_empty() || path.trim().is_empty() {
+        Self::configured(
+            std::env::var("VIOLET_ALIST_MKV_SERVER").ok()?,
+            std::env::var_os("VIOLET_ALIST_MKV_PATH"),
+            std::env::var_os("VIOLET_ALIST_MKV_FOLDER"),
+            std::env::var_os("VIOLET_ALIST_MKV_ALL"),
+        )
+    }
+
+    fn configured(
+        server_id: String,
+        file: Option<std::ffi::OsString>,
+        folder: Option<std::ffi::OsString>,
+        all: Option<std::ffi::OsString>,
+    ) -> Option<Self> {
+        if server_id.trim().is_empty() {
             return None;
         }
+        // Even an empty or non-Unicode second setting is ambiguous.
+        let path = match (file, folder, all) {
+            (Some(file), None, None) if !file.to_str()?.trim().is_empty() => {
+                AlistMkvHlsPath::File(file.into_string().ok()?)
+            }
+            (None, Some(folder), None) if Self::unambiguous_path(folder.to_str()?) => {
+                AlistMkvHlsPath::Folder(folder.into_string().ok()?)
+            }
+            (None, None, Some(all)) if all == "1" => AlistMkvHlsPath::All,
+            _ => return None,
+        };
         Some(Self { server_id, path })
+    }
+
+    fn unambiguous_path(path: &str) -> bool {
+        path.strip_prefix('/').is_some_and(|rest| {
+            rest.split('/')
+                .all(|part| !part.is_empty() && part.trim() == part && !part.ends_with('.'))
+        }) && !path.contains(['\\', '%', '?', '#', ':'])
+            && !path.chars().any(char::is_control)
+            && validate_path_for_traversal(path).is_ok()
+    }
+
+    fn matches_path(&self, path: &str) -> bool {
+        let mkv_name = |name: &str| {
+            name.rsplit_once('.')
+                .is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case("mkv"))
+        };
+        match &self.path {
+            AlistMkvHlsPath::File(file) => path == file,
+            AlistMkvHlsPath::Folder(folder) => {
+                path.rsplit_once('/').is_some_and(|(parent, name)| {
+                    parent == folder && Self::unambiguous_path(path) && mkv_name(name)
+                })
+            }
+            AlistMkvHlsPath::All => {
+                // AList locators are raw paths, not URLs. Keep literal spaces,
+                // '#' and '%' intact and reject traversal before matching.
+                AlistProvider::is_shared_path(path)
+                    && path
+                        .rsplit_once('/')
+                        .is_some_and(|(_, name)| mkv_name(name))
+            }
+        }
     }
 
     fn matches_source(&self, info: &PlaybackInfo) -> bool {
         let [media] = info.medias.as_slice() else {
             return false;
         };
-        media.format.eq_ignore_ascii_case("mkv")
+        // An upstream display name without an extension maps to "video".
+        // In All mode the signed file locator must itself end in .mkv.
+        (media.format.eq_ignore_ascii_case("mkv")
+            || (matches!(self.path, AlistMkvHlsPath::All) && media.format == "video"))
             && matches!(
                 &media.provider,
                 PlaybackMediaProvider::Alist(PlaybackAlistMedia::Direct {
                     resource: AlistPlaybackMediaLocator::File,
                     locator,
                     ..
-                }) if locator.server_id == self.server_id && locator.path == self.path
+                }) if self.matches_server(locator) && self.matches_path(&locator.path)
             )
+    }
+
+    fn matches_server(&self, locator: &AlistPlaybackLocator) -> bool {
+        if AlistProvider::is_shared_server(&locator.server_id) {
+            return SharedBinding::from_alias(&locator.server_id).is_ok_and(|binding| {
+                binding.owner == locator.credential_owner_id && binding.server_id == self.server_id
+            });
+        }
+        locator.server_id == self.server_id
     }
 }
 
@@ -610,13 +687,23 @@ fn alist_mkv_hls_route(
         PlaybackVideoCodec,
     };
 
+    let Some(target) = target else {
+        return false;
+    };
     mode_name == "direct"
-        && target.is_some_and(|target| target.matches_source(info))
+        && target.matches_source(info)
         && profile.is_some_and(|client| {
             client.is_web()
                 && client.supports_provider_proxy
                 && client.media_capabilities.iter().any(|cap| {
-                    cap.pipeline == PlaybackMediaPipeline::MediaSource
+                    // WebKit may advertise native or managed HLS without MSE.
+                    (cap.pipeline == PlaybackMediaPipeline::MediaSource
+                        || (matches!(target.path, AlistMkvHlsPath::All)
+                            && matches!(
+                                cap.pipeline,
+                                PlaybackMediaPipeline::Native
+                                    | PlaybackMediaPipeline::ManagedMediaSource
+                            )))
                         && cap.transport == PlaybackMediaTransport::Hls
                         && cap.container == Some(PlaybackContainer::Mp4)
                         && cap.video_codec == Some(PlaybackVideoCodec::H264)
@@ -638,6 +725,7 @@ fn mark_alist_playback_resources(
     // auth headers and HLS segment rewriting details.
     let original_default_mode = result.default_mode.clone();
     let mut default_selection = super::PlaybackRouteSelection::DIRECT_ONLY;
+    let mut preferred_mkv_mode = None;
     let original_modes = result
         .playback_infos
         .iter()
@@ -766,6 +854,9 @@ fn mark_alist_playback_resources(
             .collect();
 
         if !proxy_info.medias.is_empty() {
+            if mkv_hls {
+                preferred_mkv_mode = Some(proxy_mode_name.clone());
+            }
             generated.insert(proxy_mode_name, proxy_info);
         }
     }
@@ -774,7 +865,9 @@ fn mark_alist_playback_resources(
     let proxy_default_mode = format!("proxy_{original_default_mode}");
     let direct_default_available = result.playback_infos.contains_key(&original_default_mode);
     let proxy_default_available = result.playback_infos.contains_key(&proxy_default_mode);
-    result.default_mode = if default_selection.prefer_proxy && proxy_default_available {
+    result.default_mode = if let Some(mode) = preferred_mkv_mode {
+        mode
+    } else if default_selection.prefer_proxy && proxy_default_available {
         proxy_default_mode
     } else if direct_default_available {
         original_default_mode
@@ -997,14 +1090,27 @@ impl AlistProvider {
         access_service: &dyn super::access::ProviderAccessService,
         request_context: Option<&super::ExecutionControl>,
     ) -> Result<ResolvedAlistConfig, ProviderError> {
-        let access = access_service
-            .alist_access(
-                locator.credential_owner_id,
-                &locator.server_id,
-                locator.provider_instance_name.as_deref(),
-                request_context,
-            )
-            .await?;
+        let access = if Self::is_shared_server(&locator.server_id) {
+            let binding = SharedBinding::from_alias(&locator.server_id)?;
+            let access = binding
+                .access(self.credential_repo()?, access_service, request_context)
+                .await?;
+            if binding.owner != locator.credential_owner_id
+                || access.credential_revision != locator.credential_revision
+            {
+                return Err(shared::unavailable());
+            }
+            access
+        } else {
+            access_service
+                .alist_access(
+                    locator.credential_owner_id,
+                    &locator.server_id,
+                    locator.provider_instance_name.as_deref(),
+                    request_context,
+                )
+                .await?
+        };
         Ok(ResolvedAlistConfig {
             host: access.host,
             token: access.token,
@@ -1144,6 +1250,7 @@ impl AlistProvider {
         access_service: &dyn super::access::ProviderAccessService,
         request_context: Option<&super::ExecutionControl>,
     ) -> Result<ResolvedAlistPlaybackTarget, ProviderError> {
+        self.recheck_shared_locator(locator).await?;
         let key = Self::playback_resource_cache_key("media", locator, resource)?;
         if let Some(target) = self.playback_resource_resolver.cache.get(&key).await {
             if target.is_fresh() {
@@ -1192,6 +1299,7 @@ impl AlistProvider {
         access_service: &dyn super::access::ProviderAccessService,
         request_context: Option<&super::ExecutionControl>,
     ) -> Result<ResolvedAlistPlaybackTarget, ProviderError> {
+        self.recheck_shared_locator(locator).await?;
         let key = Self::playback_resource_cache_key("subtitle", locator, resource)?;
         if let Some(target) = self.playback_resource_resolver.cache.get(&key).await {
             if target.is_fresh() {
@@ -2012,7 +2120,11 @@ impl AlistSourceConfig {
         value: &crate::models::PlaylistSourceConfig,
     ) -> Result<Self, ProviderError> {
         match value {
-            crate::models::PlaylistSourceConfig::Alist(config) => Ok(config.clone().into()),
+            crate::models::PlaylistSourceConfig::Alist(config)
+                if !AlistProvider::is_shared_server(&config.server_id) =>
+            {
+                Ok(config.clone().into())
+            }
             _ => Err(ProviderError::InvalidConfig(
                 "Alist playlist requires Alist source_config".to_string(),
             )),
@@ -2091,6 +2203,20 @@ impl AlistProvider {
         source_config: &crate::models::MediaSourceConfig,
     ) -> Result<ResolvedAlistBinding, ProviderError> {
         let config = AlistSourceConfig::media_from_config(source_config)?;
+        if Self::is_shared_server(&config.server_id) {
+            // Only a persisted, static room item can use the shared credential.
+            ctx.media_id.ok_or_else(shared::unavailable)?;
+            let binding = SharedBinding::for_source(ctx, &config)?;
+            let revision = binding
+                .revision(ctx.credential_repo.ok_or_else(shared::unavailable)?)
+                .await?;
+            return Ok(ResolvedAlistBinding {
+                path: config.path,
+                password: None,
+                credential_owner_id: binding.owner.to_string(),
+                credential_revision: revision,
+            });
+        }
         let credential_owner_id = ctx.credential_owner_id().ok_or_else(|| {
             ProviderError::Internal(
                 "credential_owner_id not available in ProviderContext".to_string(),
@@ -2124,6 +2250,30 @@ impl AlistProvider {
         ctx: &ProviderContext<'_>,
         config: AlistSourceConfig,
     ) -> Result<ResolvedAlistConfig, ProviderError> {
+        if Self::is_shared_server(&config.server_id) {
+            let binding = SharedBinding::for_source(ctx, &config)?;
+            let access = binding
+                .access(
+                    ctx.credential_repo.ok_or_else(shared::unavailable)?,
+                    ctx.provider_access_service
+                        .as_deref()
+                        .ok_or_else(shared::unavailable)?,
+                    ctx.request_context(),
+                )
+                .await?;
+            return Ok(ResolvedAlistConfig {
+                host: access.host,
+                token: access.token,
+                // Keep the room alias in cached locators to recheck it on refresh.
+                server_id: config.server_id,
+                path: config.path,
+                password: None,
+                credential_owner_user_id: binding.owner,
+                credential_owner_id: access.credential_owner_id,
+                credential_revision: access.credential_revision,
+                provider_instance_name: None,
+            });
+        }
         let credential_owner_id = ctx.credential_owner_id().ok_or_else(|| {
             ProviderError::Internal(
                 "credential_owner_id not available in ProviderContext".to_string(),
@@ -2219,7 +2369,13 @@ impl AlistProvider {
             ));
         }
 
-        Self::enrich_related_subtitles(&client, config, &mut file_info).await;
+        let shared = Self::is_shared_server(&config.server_id);
+        if shared {
+            file_info.thumb.clear();
+            file_info.related.clear();
+        } else {
+            Self::enrich_related_subtitles(&client, config, &mut file_info).await;
+        }
 
         // Try to get video preview info for transcoded URLs (optional).
         let (video_preview, video_preview_error) = match client
@@ -2244,14 +2400,19 @@ impl AlistProvider {
             provider_instance_name: config.provider_instance_name.clone(),
         };
 
-        Ok(Self::build_playback_result(
+        let mut result = Self::build_playback_result(
             &file_info,
             video_preview.as_ref(),
             video_preview_error.as_deref(),
             playback_client_profile,
             config.provider_instance_name.clone(),
             &locator,
-        ))
+        );
+        if shared {
+            // Upstream diagnostics and drive identifiers can contain private URLs.
+            result.metadata = None;
+        }
+        Ok(result)
     }
 
     fn build_playback_result(
@@ -2490,6 +2651,15 @@ impl MediaProvider for AlistProvider {
         source_config: SourceConfig<'_>,
     ) -> Result<Option<PlaybackProxyPolicy>, ProviderError> {
         let current_mode = match source_config {
+            SourceConfig::Media(MediaSourceConfig::Alist(config))
+                if Self::is_shared_server(&config.server_id) =>
+            {
+                return Ok(Some(PlaybackProxyPolicy {
+                    current_mode: crate::models::PlaybackProxyMode::Only,
+                    supported_modes: vec![crate::models::PlaybackProxyMode::Only],
+                    auto_policies: vec![],
+                }));
+            }
             SourceConfig::Media(MediaSourceConfig::Alist(config)) => config.proxy_mode,
             SourceConfig::DynamicPlaylist(crate::models::PlaylistSourceConfig::Alist(config)) => {
                 config.proxy_mode
@@ -2520,6 +2690,11 @@ impl MediaProvider for AlistProvider {
                 "Alist requires Alist media source_config".to_string(),
             ));
         };
+        if Self::is_shared_server(&config.server_id)
+            && mode != crate::models::PlaybackProxyMode::Only
+        {
+            return Err(shared::unavailable());
+        }
         config.proxy_mode = mode;
         Ok(())
     }
@@ -2530,6 +2705,12 @@ impl MediaProvider for AlistProvider {
         source_config: SourceConfig<'_>,
     ) -> Result<(), ProviderError> {
         let config = AlistSourceConfig::from_source_config(source_config)?;
+
+        if Self::is_shared_server(&config.server_id) {
+            return SharedBinding::for_source(_ctx, &config)?
+                .validate_selection(_ctx)
+                .await;
+        }
 
         // Validate path is not empty and doesn't contain path traversal
         if config.path.is_empty() {
@@ -2578,6 +2759,14 @@ impl MediaProvider for AlistProvider {
         source_config: SourceConfig<'_>,
     ) -> Result<Vec<ProviderCredentialDependency>, ProviderError> {
         let config = AlistSourceConfig::from_source_config(source_config)?;
+        if Self::is_shared_server(&config.server_id) {
+            let binding = SharedBinding::for_source(ctx, &config)?;
+            return Ok(vec![ProviderCredentialDependency::new(
+                crate::models::SourceProvider::Alist,
+                binding.owner,
+                binding.server_id,
+            )]);
+        }
         let credential_owner_id = ctx.credential_owner_id().ok_or_else(|| {
             ProviderError::Internal(
                 "credential_owner_id not available in ProviderContext".to_string(),
@@ -2597,6 +2786,9 @@ impl MediaProvider for AlistProvider {
         source_config: SourceConfig<'_>,
     ) -> Result<Option<SourceCover>, ProviderError> {
         let config = AlistSourceConfig::from_source_config(source_config)?;
+        if Self::is_shared_server(&config.server_id) {
+            return Ok(None);
+        }
         let resolved = self.resolve_config(ctx, config).await?;
         let cache_key = Self::source_cover_cache_key(&resolved);
         super::cached_source_cover_or_fill(
@@ -2630,7 +2822,28 @@ impl MediaProvider for AlistProvider {
         _ctx: &ProviderContext<'_>,
         source_config: SourceConfig<'_>,
     ) -> Result<PreparedSourceConfig, ProviderError> {
-        let _config = AlistSourceConfig::from_source_config(source_config)?;
+        let config = AlistSourceConfig::from_source_config(source_config)?;
+        if Self::is_shared_server(&config.server_id) {
+            let resolved = self.resolve_config(_ctx, config).await?;
+            let client = self
+                .get_client_with_context(None, _ctx.request_context())
+                .await?;
+            let file = client
+                .fs_get(alist_fs_get_request(&resolved, resolved.path.clone()))
+                .await
+                .map_err(|_| shared::unavailable())?;
+            if file.is_dir {
+                return Err(shared::unavailable());
+            }
+            return Ok(PreparedSourceConfig::Media(MediaSourceConfig::Alist(
+                AlistMediaSourceConfig {
+                    path: resolved.path,
+                    server_id: resolved.server_id,
+                    password: None,
+                    proxy_mode: crate::models::PlaybackProxyMode::Only,
+                },
+            )));
+        }
         Ok(source_config.into())
     }
 
@@ -2664,7 +2877,12 @@ impl MediaProvider for AlistProvider {
             &playback_profile_cache_key,
         );
         let cache_ttl = Duration::from_mins(15);
-        let proxy_mode = config.proxy_mode;
+        let shared = Self::is_shared_server(&config.server_id);
+        let proxy_mode = if shared {
+            crate::models::PlaybackProxyMode::Only
+        } else {
+            config.proxy_mode
+        };
 
         let result = Box::pin(super::cached_versioned_playback_or_fill(
             Self::NAME,
@@ -2683,8 +2901,12 @@ impl MediaProvider for AlistProvider {
             },
             || async {
                 let resolved = self.resolve_config(_ctx, config.clone()).await?;
+                if shared && resolved.credential_revision != binding.credential_revision {
+                    return Err(shared::unavailable());
+                }
                 self.resolve_from_api(&resolved, _ctx.request_context(), playback_client_profile)
                     .await
+                    .map_err(|error| if shared { shared::unavailable() } else { error })
             },
         ))
         .await?;
@@ -2901,10 +3123,15 @@ impl AlistProvider {
             })
             .ok_or(ProviderError::NotFound)?;
         self.playback_resource_resolver.invalidate_all().await;
+        let server_id = if Self::is_shared_server(&locator.server_id) {
+            SharedBinding::from_alias(&locator.server_id)?.server_id
+        } else {
+            locator.server_id.clone()
+        };
         access_service
             .invalidate_alist_access(
                 locator.credential_owner_id,
-                &locator.server_id,
+                &server_id,
                 &locator.credential_revision,
                 locator.provider_instance_name.as_deref(),
             )
@@ -3430,6 +3657,7 @@ impl DynamicPlaylistProvider for AlistProvider {
 
 #[cfg(test)]
 mod tests {
+    mod shared_postgres;
     use super::*;
     use crate::provider::access::{
         AlistAccess, AlistBinding, BilibiliAccess, EmbyAccess, ProviderAccessService,
@@ -3474,6 +3702,11 @@ mod tests {
                 (
                     "movie.srt",
                     self.subtitle_requests.fetch_add(1, Ordering::SeqCst) + 1,
+                )
+            } else if request.path.ends_with(".mkv") {
+                (
+                    "movie.mkv",
+                    self.media_requests.fetch_add(1, Ordering::SeqCst) + 1,
                 )
             } else {
                 (
@@ -3526,7 +3759,10 @@ mod tests {
             Err(AlistError::InvalidConfig("unused me".to_string()))
         }
 
-        async fn login(&self, _request: LoginReq) -> Result<String, AlistError> {
+        async fn login(&self, request: LoginReq) -> Result<String, AlistError> {
+            if request.host == "https://fixture.invalid" {
+                return Ok("mock-session".into());
+            }
             Err(AlistError::InvalidConfig("unused login".to_string()))
         }
     }
@@ -3954,7 +4190,7 @@ mod tests {
     fn mkv_target(name: &str) -> AlistMkvHlsTarget {
         AlistMkvHlsTarget {
             server_id: "server-1".to_string(),
-            path: format!("/{name}"),
+            path: AlistMkvHlsPath::File(format!("/{name}")),
         }
     }
 
@@ -4003,6 +4239,230 @@ mod tests {
                 codec_string: None,
             }],
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn shared_alist_cannot_be_switched_to_a_direct_playback_route() -> TestResult {
+        use crate::models::PlaybackProxyMode;
+        let provider = test_provider(Arc::new(RotatingAlistClient::default()))?;
+        let mut media = MediaSourceConfig::Alist(AlistMediaSourceConfig {
+            server_id: "violet-baidu-room_1".into(),
+            path: "/video.mkv".into(),
+            password: None,
+            proxy_mode: PlaybackProxyMode::Only,
+        });
+        for mode in [
+            PlaybackProxyMode::DirectOnly,
+            PlaybackProxyMode::DirectPrefer,
+            PlaybackProxyMode::Prefer,
+            PlaybackProxyMode::Auto,
+        ] {
+            assert!(provider.set_playback_proxy_mode(&mut media, mode).is_err());
+        }
+        let policy = provider
+            .playback_proxy_policy(SourceConfig::media(&media))?
+            .ok_or_else(|| anyhow::anyhow!("missing shared AList proxy policy"))?;
+        assert_eq!(policy.current_mode, PlaybackProxyMode::Only);
+        assert_eq!(policy.supported_modes, vec![PlaybackProxyMode::Only]);
+        Ok(())
+    }
+
+    #[test]
+    fn web_mkv_hls_folder_requires_one_unambiguous_target() {
+        let target = |file: Option<&str>, folder: Option<&str>| {
+            AlistMkvHlsTarget::configured(
+                "server-1".into(),
+                file.map(Into::into),
+                folder.map(Into::into),
+                None,
+            )
+        };
+        assert!(target(None, None).is_none());
+        assert!(target(Some("/films/a.mkv"), Some("/films")).is_none());
+        assert!(target(Some(""), Some("/films")).is_none());
+        assert!(target(Some("/films/a.mkv"), Some("")).is_none());
+        for path in [
+            "",
+            "/",
+            "films",
+            "//films",
+            "/films/",
+            "/a//b",
+            "/a/../b",
+            "/a/./b",
+            "/a\\b",
+            "/a/%2e%2e/b",
+            "/a%2fb",
+            "/a/ ",
+            "/a\nb",
+        ] {
+            assert!(target(None, Some(path)).is_none(), "{path:?}");
+        }
+        let file = target(Some("/films/a.MKV"), None).expect("exact file");
+        assert!(file.matches_path("/films/a.MKV"));
+        assert!(!file.matches_path("/films/a.mkv"));
+        let folder = target(None, Some("/Films/第一季")).expect("absolute folder");
+        assert!(folder.matches_path("/Films/第一季/01 movie.MKV"));
+        for path in [
+            "/Films/第一季2/a.mkv",
+            "/films/第一季/a.mkv",
+            "/Films/第一季/sub/a.mkv",
+            "/Films/第一季/../a.mkv",
+            "/Films/第一季/a\\b.mkv",
+            "/Films/第一季/a%2fb.mkv",
+            "/Films/第一季/.mkv",
+            "/Films/第一季/a.mp4",
+            "/Films/第一季/a.mkv?x.mkv",
+        ] {
+            assert!(!folder.matches_path(path), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn web_mkv_hls_all_requires_one_server_and_safe_mkv_locator() {
+        let all = |server: &str, file: Option<&str>, folder: Option<&str>, flag: &str| {
+            AlistMkvHlsTarget::configured(
+                server.into(),
+                file.map(Into::into),
+                folder.map(Into::into),
+                Some(flag.into()),
+            )
+        };
+        assert!(all("", None, None, "1").is_none());
+        assert!(all("server-1", Some("/x.mkv"), None, "1").is_none());
+        assert!(all("server-1", None, Some("/x"), "1").is_none());
+        assert!(all("server-1", Some(""), None, "1").is_none());
+        for value in ["", "0", "true", " 1"] {
+            assert!(all("server-1", None, None, value).is_none());
+        }
+        let target = all("server-1", None, None, "1").expect("all MKVs on one server");
+        for path in [
+            "/ROOT.MKV",
+            "/百度网盘/第一 季/第 01 集 #1 100%.mKv",
+            "/100%/a%20b.mkv",
+        ] {
+            assert!(target.matches_path(path), "{path:?}");
+        }
+        for path in [
+            "a.mkv",
+            "/.mkv",
+            "/a.mp4",
+            "/a.mkv.bak",
+            "/a.mkv/",
+            "//a.mkv",
+            "/a/./b.mkv",
+            "/a/../b.mkv",
+            "/a\\b.mkv",
+            "/a/\0b.mkv",
+            "/a/%2e%2E/b.mkv",
+            "/a/%25252e/b.mkv",
+            "/a%252fb.mkv",
+            "/a%5cb.mkv",
+        ] {
+            assert!(!target.matches_path(path), "{path:?}");
+        }
+        let original = file_result("目录/100% #1.MKV");
+        let request = AlistFileStreamRequest {
+            mode_name: AlistProvider::WEB_MKV_HLS_MODE,
+            version: "v1",
+            url_index: 0,
+            range_header: None,
+        };
+        for server in ["server-1", "server-11"] {
+            let lookup = || all(server, None, None, "1");
+            assert_eq!(
+                alist_file_for_request(&original, request, lookup).is_some(),
+                server == "server-1"
+            );
+        }
+        assert!(alist_file_for_request(&original, request, || None).is_none());
+    }
+
+    #[test]
+    fn web_mkv_hls_all_routes_only_compatible_web_proxies() {
+        use crate::models::PlaybackProxyMode::{Auto, DirectOnly, DirectPrefer, Only, Prefer};
+        use crate::provider::{PlaybackClientEnvironment, PlaybackMediaPipeline};
+
+        let target = AlistMkvHlsTarget::configured("server-1".into(), None, None, Some("1".into()));
+        let mut profile = web_hls_profile();
+        let mut source = file_result("百度网盘/目录/100% #1.MKV");
+        assert_eq!(source.playback_infos["direct"].medias[0].format, "mkv");
+        let routes = |source: &PlaybackResult, profile: &PlaybackClientProfile, mode| {
+            let mut result = source.clone();
+            mark_alist_playback_resources(
+                &mut result,
+                "v1",
+                500,
+                mode,
+                Some(profile),
+                target.as_ref(),
+            );
+            result.playback_infos
+        };
+        for pipeline in [
+            PlaybackMediaPipeline::MediaSource,
+            PlaybackMediaPipeline::ManagedMediaSource,
+            PlaybackMediaPipeline::Native,
+        ] {
+            profile.media_capabilities[0].pipeline = pipeline;
+            for mode in [Auto, Only, Prefer, DirectPrefer] {
+                let infos = routes(&source, &profile, mode);
+                assert_eq!(
+                    infos["proxy_direct"].medias[0].format,
+                    AlistProvider::WEB_MKV_HLS_FORMAT
+                );
+            }
+        }
+        source
+            .playback_infos
+            .get_mut("direct")
+            .expect("direct")
+            .medias[0]
+            .format = AlistProvider::detect_format("no extension");
+        assert!(routes(&source, &profile, Only).contains_key("proxy_direct"));
+        assert!(routes(&source, &profile, DirectOnly).is_empty());
+        profile.supports_provider_proxy = false;
+        assert!(routes(&source, &profile, Only).is_empty());
+        profile.supports_provider_proxy = true;
+        profile.environment = PlaybackClientEnvironment::Native;
+        assert!(routes(&source, &profile, Only).is_empty());
+    }
+
+    #[test]
+    fn web_mkv_hls_folder_prefers_original_and_rechecks_signed_alias() {
+        use crate::models::PlaybackProxyMode::Auto;
+
+        let folder = |path: &str| {
+            AlistMkvHlsTarget::configured("server-1".into(), None, Some(path.into()), None)
+        };
+        let mut original = file_result("films/a.mkv");
+        let mut preview = original.playback_infos["direct"].clone();
+        preview.medias[0].format = "hls".into();
+        original.playback_infos.insert("transcoded".into(), preview);
+        original.default_mode = "transcoded".into();
+        for (path, expected) in [("/films", "proxy_direct"), ("/film", "proxy_transcoded")] {
+            let mut result = original.clone();
+            mark_alist_playback_resources(
+                &mut result,
+                "v1",
+                500,
+                Auto,
+                Some(&web_hls_profile()),
+                folder(path).as_ref(),
+            );
+            assert_eq!(result.default_mode, expected);
+            assert!(result.playback_infos.contains_key("proxy_transcoded"));
+            let request = AlistFileStreamRequest {
+                mode_name: AlistProvider::WEB_MKV_HLS_MODE,
+                version: "v1",
+                url_index: 0,
+                range_header: None,
+            };
+            assert_eq!(
+                alist_file_for_request(&original, request, || folder(path)).is_some(),
+                expected == "proxy_direct"
+            );
         }
     }
 
@@ -4121,7 +4581,8 @@ mod tests {
         );
         profile.media_capabilities[0].pipeline = crate::provider::PlaybackMediaPipeline::Native;
         assert!(routes(&profile, Only, Some(&target)).is_empty());
-        profile.media_capabilities[0].pipeline = crate::provider::PlaybackMediaPipeline::MediaSource;
+        profile.media_capabilities[0].pipeline =
+            crate::provider::PlaybackMediaPipeline::MediaSource;
         profile.media_capabilities[0].audio_codec = None;
         assert!(routes(&profile, Only, Some(&target)).is_empty());
         profile.media_capabilities[0].audio_codec = Some(PlaybackAudioCodec::Opus);

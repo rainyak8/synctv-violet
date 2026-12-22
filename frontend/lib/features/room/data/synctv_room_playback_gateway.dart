@@ -1,4 +1,5 @@
 import 'package:synctv_app/features/room/application/room_playback_gateway.dart';
+import 'package:synctv_app/contracts/room_management_models.dart';
 import 'package:synctv_app/contracts/synctv_models.dart';
 import 'package:synctv_app/data/synctv_api/synctv_service.dart';
 import 'package:synctv_app/src/generated/proto/client.pb.dart' as client;
@@ -7,6 +8,18 @@ import 'package:synctv_app/src/generated/proto/client.pbenum.dart'
 
 final class SyncTvRoomPlaybackGateway implements RoomPlaybackGateway {
   const SyncTvRoomPlaybackGateway();
+
+  @override
+  Future<SyncTvPlaybackStatus?> refreshPlaybackSource(String roomId) async {
+    // Take one fresh resource snapshot and cancel the temporary subscription.
+    final event = await SyncTvService.watchPlaybackSnapshot(roomId)
+        .where((event) => event is! RoomResourceObserved)
+        .timeout(const Duration(seconds: 15))
+        .first;
+    return event is RoomResourceChanged<SyncTvPlaybackStatus>
+        ? event.snapshot
+        : null;
+  }
 
   @override
   Future<SyncTvPlaybackStatus> playPrevious(String roomId) =>

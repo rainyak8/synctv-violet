@@ -1239,6 +1239,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get moreActions => 'More actions';
 
   @override
+  String get mildSharpening => 'Mild sharpening';
+
+  @override
   String get filterEventTypes => 'Filter event types';
 
   @override
@@ -1626,6 +1629,9 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get alistStorage => 'AList storage';
+
+  @override
+  String get sharedBaiduLibrary => 'Baidu Netdisk · Movies & TV';
 
   @override
   String get embyLibrary => 'Emby library';

@@ -28,6 +28,8 @@ async function digest() {
 
 async function listen(handler) {
   const http = createServer(handler);
+  // Synchronous FFmpeg probes can stall the event loop between range reads.
+  http.keepAliveTimeout = 120000;
   http.listen(0,'127.0.0.1');
   await once(http,'listening');
   return {origin:'http://127.0.0.1:'+http.address().port,close:()=>http.close()};
@@ -51,7 +53,7 @@ function decode(ts) {
   assert.equal(streams[1].channels,2);
   assert.equal(+streams[1].sample_rate,rate);
   const r = spawnSync('ffmpeg',[
-    '-xerror',...transport,'-map','0:v','-vsync','0','-pix_fmt','yuv420p','-f','rawvideo','pipe:1',
+    '-xerror',...transport,'-map','0:v','-fps_mode','passthrough','-pix_fmt','yuv420p','-f','rawvideo','pipe:1',
     '-map','0:a','-c:a','copy','-f','adts','pipe:3',
   ],{input:ts,stdio:['pipe','pipe','pipe','pipe'],maxBuffer:8<<20});
   assert.equal(r.status,0,String(r.stderr));
@@ -163,7 +165,7 @@ async function verify(origin) {
   assert.equal(starts[150].video,600.6);
   assert.equal(count,reference.length);
   assert.equal(edges.length,2*seconds);
-  const original=execFileSync('ffmpeg',['-xerror',...local,'-map','0:v','-vsync','0','-pix_fmt','yuv420p','-f','hash','-hash','sha256','pipe:1'],{encoding:'utf8'}).trim().split('=')[1];
+  const original=execFileSync('ffmpeg',['-xerror',...local,'-map','0:v','-fps_mode','passthrough','-pix_fmt','yuv420p','-f','hash','-hash','sha256','pipe:1'],{encoding:'utf8'}).trim().split('=')[1];
   const yuv420pSha256=yuvHash.digest('hex');
   assert.equal(yuv420pSha256,original);
   const pcm=execFileSync('ffmpeg',['-xerror',...pipe,'-f','aac','-i','pipe:0','-f','s16le','pipe:1'],

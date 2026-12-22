@@ -33,6 +33,7 @@ Future<void> runPlaybackSync({
   required SyncTvPlaybackStatus status,
   required PlaybackModeConfig config,
   bool forceSeek = false,
+  bool deferAutoSeek = false,
   required bool Function() isCurrentSync,
   required VoidCallback onPlayerMutated,
   required void Function(Object error) onSyncError,
@@ -43,6 +44,7 @@ Future<void> runPlaybackSync({
     status: status,
     config: config,
     forceSeek: forceSeek,
+    deferAutoSeek: deferAutoSeek,
     isCurrentSync: isCurrentSync,
     onPlayerMutated: onPlayerMutated,
     onSyncError: onSyncError,
@@ -55,6 +57,7 @@ Future<void> _runPlaybackSync({
   required SyncTvPlaybackStatus status,
   required PlaybackModeConfig config,
   required bool forceSeek,
+  required bool deferAutoSeek,
   required bool Function() isCurrentSync,
   required VoidCallback onPlayerMutated,
   required void Function(Object error) onSyncError,
@@ -87,7 +90,7 @@ Future<void> _runPlaybackSync({
       final positionDrift = (currentPositionSeconds - target.positionSeconds)
           .abs();
       final shouldAutoSeek =
-          target.isAtEnd ||
+          !deferAutoSeek &&
           shouldAutoSeekToPlaybackSyncTarget(
             currentPositionSeconds: currentPositionSeconds,
             target: target,

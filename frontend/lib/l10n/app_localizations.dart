@@ -2094,6 +2094,12 @@ abstract class AppLocalizations {
   /// **'More actions'**
   String get moreActions;
 
+  /// No description provided for @mildSharpening.
+  ///
+  /// In en, this message translates to:
+  /// **'Mild sharpening'**
+  String get mildSharpening;
+
   /// No description provided for @filterEventTypes.
   ///
   /// In en, this message translates to:
@@ -2747,6 +2753,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'AList storage'**
   String get alistStorage;
+
+  /// No description provided for @sharedBaiduLibrary.
+  ///
+  /// In en, this message translates to:
+  /// **'Baidu Netdisk · Movies & TV'**
+  String get sharedBaiduLibrary;
 
   /// No description provided for @embyLibrary.
   ///

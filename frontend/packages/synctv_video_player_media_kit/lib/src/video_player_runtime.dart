@@ -100,6 +100,12 @@ abstract interface class EmbeddedSubtitleRuntime {
   void selectEmbeddedSubtitleTrack(String? trackId);
 }
 
+abstract interface class VideoSharpeningRuntime {
+  bool get sharpeningAvailable;
+  bool get sharpeningEnabled;
+  set sharpeningEnabled(bool enabled);
+}
+
 abstract interface class WebVideoPlayerOptionsRuntime {
   Future<void> setWebOptions(VideoPlayerWebOptions options);
 }

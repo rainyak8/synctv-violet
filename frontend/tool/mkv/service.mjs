@@ -4,8 +4,11 @@
 import http from 'node:http';
 import {createHash} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
+import {setTimeout as delay} from 'node:timers/promises';
+import {gzipSync} from 'node:zlib';
 import {readIndex, mediaWindow, subtitleCues, earlierText} from './index.mjs';
 import {mux, subtitleAnchor} from './mux.mjs';
+import {probeMovie, convertSegment} from './fallback.mjs';
 
 const MiB = 1024 * 1024;
 const prefix = '/api/violet-mkv/v1/';
@@ -58,29 +61,44 @@ class Cache {
   }
 }
 
-function workers(slots) {
+function workers(slots, timeoutMs) {
   const waiting = [];
-  return async job=>{
-    requireThat(waiting.length < 10,503,'conversion busy');
+  const run = async job=>{
+    requireThat(waiting.length < 10,503,'queue busy');
     if (!slots) await new Promise(resolve=>waiting.push(resolve));
     else slots--;
-    try { return await job(AbortSignal.timeout(18000)); }
+    try { return await job(timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined); }
     finally {
       if (waiting.length) waiting.shift()();
       else slots++;
     }
   };
+  run.available=()=>slots;
+  return run;
 }
 
 async function range(url, start, end, signal, expected) {
   const len = end - start;
   requireThat(len > 0 && len <= 48*MiB,422,'unsupported byte window');
-  const res = await fetch(url, {
+  const request = () => fetch(url, {
     headers:{Range:`bytes=${start}-${end-1}`, 'Accept-Encoding':'identity'},
     redirect:'manual',signal
   });
+  // Retry only a transient failure of this exact range. Keep a single
+  // deadline across attempts and leave rate limits and denials to the client.
+  let res;
+  for (let attempt=0;attempt<2;attempt++) {
+    try {
+      res=await request();
+      if (attempt || ![502,503,504].includes(res.status) || res.headers.has('retry-after')) break;
+      await res.body?.cancel();
+    } catch (error) {
+      if (attempt || signal.aborted || !error.cause?.code) throw error;
+    }
+    await delay(400+Math.random()*200,undefined,{signal});
+  }
   try {
-    if ([401,403,404,410,429].includes(res.status)) throw new Failure(res.status,'provider rejected request');
+    if ([401,403,404,410,429,503].includes(res.status)) throw new Failure(res.status,'provider rejected request');
     const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get('content-range')||'');
     const size = Number(match?.[3]);
     requireThat(res.status===206 && match && +match[1]===start && +match[2]===end-1 &&
@@ -103,7 +121,14 @@ async function range(url, start, end, signal, expected) {
 function plan(index) {
   const {cues,duration} = index;
   const origin = cues[0].time;
-  requireThat(origin<=0.25 && index.subtitles.length<=24,422,'unsupported timeline or tracks');
+  requireThat(origin<=0.25,422,'unsupported timeline');
+  // Limit the advertised renditions, never reject a playable file for having
+  // too many captions. Keep Chinese tracks even when they occur near the end.
+  if (index.subtitles.length>32) {
+    const priority=s=>Number(/^(zh|chi|zho)/i.test(s.lang));
+    index.subtitles.sort((a,b)=>priority(b)-priority(a));
+    index.subtitles.length=32;
+  }
   const segments = [];
   let i=0;
   while (i<cues.length) {
@@ -135,7 +160,7 @@ function master(index, link, external) {
     const lang = new Map([['eng','en'],['zho','zh'],['chi','zh']]).get(sub.lang) || sub.lang;
     lines.push(`#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="text",NAME="${lang} ${sub.track}",LANGUAGE="${lang}",DEFAULT=${sub===preferred?'YES':'NO'},AUTOSELECT=YES,URI="${link('cc-'+sub.track+'.m3u8')}"`);
   }
-  const bandwidth=Math.ceil(Math.max(...index.segments.map(s=>8*(s.hi-s.lo)/(s.end-s.start))));
+  const bandwidth=index.bandwidth ?? Math.ceil(Math.max(...index.segments.map(s=>8*(s.hi-s.lo)/(s.end-s.start))));
   lines.push('#EXT-X-STREAM-INF:BANDWIDTH='+bandwidth+(subs.length?',SUBTITLES="text"':''), link('video.m3u8'));
   return lines.join('\n')+'\n';
 }
@@ -166,13 +191,18 @@ function vtt(data,index,span,track) {
   return Buffer.from(lines.join('\n')+'\n');
 }
 
-export function createHandler(origin, report=()=>{}) {
+export function createHandler(origin, report=()=>{}, {jobMs=105000, probeMs=30000, rangeBytes=128*1024, preload=false}={}) {
+  requireThat(Number.isSafeInteger(rangeBytes) && rangeBytes>=65536 && rangeBytes<=48*MiB,500,'invalid range limit');
   const base=new URL(origin);
   requireThat(['http:','https:'].includes(base.protocol) && base.origin+'/'===base.href,500,'expected provider origin');
-  const indexes=new Cache(32*MiB,120000);
-  const chunks=new Cache(64*MiB,45000);
-  const results=new Cache(64*MiB,90000);
-  const schedule=workers(2);
+  const indexes=new Cache(32*MiB,600000);
+  const chunks=new Cache(64*MiB,300000);
+  const results=new Cache(96*MiB,300000);
+  const io=workers(4);
+  const metadata=workers(2,jobMs);
+  const schedule=workers(2,jobMs);
+  const encode=workers(1,jobMs);
+  let warming=false;
   let requests=0;
 
   async function serve(req,res) {
@@ -181,15 +211,66 @@ export function createHandler(origin, report=()=>{}) {
     const url=base.origin+source;
     // A one-byte GET exercises the same access and Range path as all
     // subsequent reads. A stale or revoked URL cannot hit a warm cache.
-    const auth=await range(url,0,1,AbortSignal.timeout(6000));
+    const auth=await range(url,0,1,AbortSignal.timeout(probeMs));
     const key=createHash('sha256').update(JSON.stringify([source,auth.size,auth.validator])).digest('hex');
-    const read=async (a,b,signal)=>(await range(url,a,b,signal,auth)).data;
-    const index=await indexes.get(key,()=>schedule(async signal=>{
-      const ix=await readIndex((a,b)=>read(a,b,signal),auth.size);
-      return plan(ix);
-    }),ix=>ix.header.length+256*(ix.cues.length+ix.subtitleOffsets.length+ix.segments.length+1));
+    // Align requests with the provider's slice boundaries. Cache each
+    // successful part independently, even if its neighbor times out.
+    const readParts=async (cuts,signal,background=false)=>{
+      const ranges=[], parts=[];
+      for(let i=1;i<cuts.length;i++){
+        for(let a=cuts[i-1];a<cuts[i];){
+          const b=Math.min(cuts[i],a+rangeBytes-a%rangeBytes);
+          ranges.push([a,b]);
+          a=b;
+        }
+      }
+      let next=0;
+      async function fill(){
+        while(next<ranges.length) {
+          signal.throwIfAborted();
+          if(background && (io.available()<4 || (res.destroyed && !res.writableFinished))) return;
+          const i=next++, [a,b]=ranges[i];
+          parts[i]=await chunks.get(key+':'+a+'-'+b,()=>io(async ()=>{
+            signal.throwIfAborted();
+            return (await range(url,a,b,signal,auth)).data;
+          }));
+        }
+      }
+      // A seek can span many blocks. Only submit the next few to the
+      // shared I/O queue so other clients can make progress too.
+      try {
+        await Promise.all(Array.from({length:Math.min(background?1:4,ranges.length)},fill));
+      } finally { next=ranges.length; }
+      if(!background) return parts.length===1 ? parts[0] : Buffer.concat(parts);
+    };
+    const read=(a,b,signal)=>readParts([a,b],signal);
+    const file={size:auth.size,block:read};
+    const index=await indexes.get(key,()=>metadata(async signal=>{
+      let readError;
+      try {
+        const ix=await readIndex(async (a,b)=>{
+          try { return await read(a,b,signal); }
+          catch (err) { readError=err; throw err; }
+        },auth.size);
+        return plan(ix);
+      } catch (err) {
+        // Never retry an authorization, transport or version check as a codec
+        // problem. Only media parsing and unsupported timeline errors qualify.
+        if (readError || signal.aborted) throw err;
+        return probeMovie(file,signal);
+      }
+    }),ix=>(ix.header?.length??0)+256*((ix.cues?.length??0)+(ix.subtitleOffsets?.length??0)+ix.segments.length+1));
     const link=child=>prefix+child+source;
     const send=(type,body)=>{
+      // Each VOD playlist repeats the same signed path hundreds of times.
+      // Compress just the text, never re-encode the video for transport.
+      if(type===playlist && body.length>1024){
+        res.setHeader('Vary','Accept-Encoding');
+        if (req.headers['accept-encoding']?.split(',').some(v=>v.trim().toLowerCase()==='gzip')){
+          body=gzipSync(body,{level:1});
+          res.setHeader('Content-Encoding','gzip');
+        }
+      }
       res.writeHead(200,{'Content-Type':type,'Content-Length':Buffer.byteLength(body)});
       res.end(body);
     };
@@ -202,17 +283,17 @@ export function createHandler(origin, report=()=>{}) {
     const n=Number(/-(\d+)\./.exec(name)?.[1]);
     const span=index.segments[n];
     requireThat(span,404,'unknown segment');
+    if (index.compat) {
+      const body=await results.get(key+':compat:'+n,()=>encode(async signal=>{
+        const ts=await convertSegment(file,index,span,signal);
+        report({n,start:span.start,end:span.end,bytes:ts.length,compat:true});
+        return ts;
+      }));
+      return send('video/mp2t',body);
+    }
     // Adjacent GOPs share pre-roll and look-ahead. Cache individual
     // ranges rather than fetching overlapping windows for every request.
-    const readSpan=async ({cuts},signal)=>{
-      const parts=[];
-      for(let i=1;i<cuts.length;i++){
-        signal.throwIfAborted();
-        const a=cuts[i-1], b=cuts[i];
-        parts.push(await chunks.get(key+':'+a+'-'+b,()=>read(a,b,signal)));
-      }
-      return Buffer.concat(parts);
-    };
+    const readSpan=({cuts},signal)=>readParts(cuts,signal);
     const video=i=>results.get(key+':video:'+i,()=>schedule(async signal=>{
       const segment=index.segments[i];
       const {start,end}=segment;
@@ -226,12 +307,22 @@ export function createHandler(origin, report=()=>{}) {
     // subtitle playlist wins the initial load race.
     if (track && index.anchor==null) index.anchor=subtitleAnchor(await video(0));
     const body=track ? await results.get(key+':'+name,()=>schedule(async signal=>{
-      const early=await earlierText(index,span,track,(a,b)=>
-        chunks.get(key+':'+a+'-'+b,()=>read(a,b,signal)));
+      const early=await earlierText(index,span,track,(a,b)=>read(a,b,signal));
       const current=await readSpan(span,signal);
       return vtt(early.length?Buffer.concat([...early,current]):current,index,span,track);
     })) : await video(n);
     send(track?'text/vtt; charset=utf-8':'video/mp2t',body);
+    // Read only the new bytes of the next segment. No speculative encoding,
+    // no chaining, and at most one idle reader across all rooms.
+    const following=index.segments[n+1];
+    if(preload && !track && following && !warming && io.available()===4 && !res.destroyed){
+      const cuts=[span.hi,...following.cuts.filter(pos=>pos>span.hi)];
+      if(cuts.length>1 && following.hi-span.hi<=8*MiB){
+        warming=true;
+        readParts(cuts,AbortSignal.timeout(jobMs),true)
+          .catch(()=>{}).finally(()=>{warming=false;});
+      }
+    }
   }
   return async (req,res)=>{
     res.setHeader('Cache-Control','private, no-store');
@@ -242,7 +333,7 @@ export function createHandler(origin, report=()=>{}) {
       requireThat(requests<=24,503,'service busy');
       await serve(req,res);
     } catch(error) {
-      const status=error.status || (error.name==='TimeoutError'?504:502);
+      const status=error.status || (['TimeoutError','AbortError'].includes(error.name)?504:502);
       report({status,reason:error.message});
       if (!res.headersSent) res.writeHead(status,{'Content-Type':'text/plain'});
       res.end('Playback resource unavailable');
@@ -253,6 +344,6 @@ export function createHandler(origin, report=()=>{}) {
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
   const handler=createHandler(process.env.SYNCTV_ORIGIN, event=>{
     if (event.status) console.error('MKV request failed',event.status);
-  });
+  },{preload:true});
   http.createServer(handler).listen(Number(process.env.PORT || 8097),process.env.BIND || '127.0.0.1');
 }

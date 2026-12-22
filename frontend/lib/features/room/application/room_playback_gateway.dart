@@ -4,6 +4,8 @@ import 'package:synctv_app/src/generated/proto/client.pbenum.dart'
     as client_enum;
 
 abstract interface class RoomPlaybackGateway {
+  Future<SyncTvPlaybackStatus?> refreshPlaybackSource(String roomId);
+
   Future<SyncTvPlaybackStatus> playPrevious(String roomId);
 
   Future<SyncTvPlaybackStatus> playNext(String roomId);

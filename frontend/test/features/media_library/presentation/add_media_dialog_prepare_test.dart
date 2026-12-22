@@ -11,6 +11,7 @@ import 'package:synctv_app/contracts/room_management_models.dart';
 import 'package:synctv_app/contracts/room_media_models.dart';
 import 'package:synctv_app/core/presentation/dependency_scope.dart';
 import 'package:synctv_app/core/presentation/widgets/app_form_controls.dart';
+import 'package:synctv_app/features/media_library/presentation/add_media/playback_proxy_mode_control.dart';
 import 'package:synctv_app/features/media_library/presentation/add_media_dialog.dart';
 import 'package:synctv_app/features/providers/application/provider_gateway.dart';
 import 'package:synctv_app/l10n/l10n.dart';
@@ -27,6 +28,83 @@ import 'package:synctv_app/src/generated/proto/source_config.pbenum.dart'
 import '../../../test_app.dart';
 
 void main() {
+  testWidgets(
+    'room AList browses and searches without personal credentials and only adds files via proxy',
+    (tester) async {
+      final gateway = _RoomAlistGateway();
+      await _pumpDialog(tester, gateway);
+      await _selectSource(tester, 4);
+
+      expect(gateway.probedId, 'violet-baidu-room_prepare_test');
+      expect(gateway.requests.single, (gateway.probedId, '/', '', ''));
+      expect(find.text('Baidu Netdisk · Movies & TV'), findsWidgets);
+      expect(find.text('Directory password'), findsNothing);
+      expect(find.byType(PlaybackProxyModeControl), findsNothing);
+      expect(find.text('Dynamic playlist'), findsNothing);
+      await _tapVisible(
+        tester,
+        find.byKey(const ValueKey('discovery-open-/folder')),
+      );
+      await tester.pumpAndSettle();
+      expect(gateway.requests.last, (gateway.probedId, '/folder', '', ''));
+
+      final search = find.byType(EditableText, skipOffstage: false).last;
+      await tester.ensureVisible(search);
+      await tester.pumpAndSettle();
+      await tester.enterText(search, 'movie');
+      await tester.testTextInput.receiveAction(TextInputAction.search);
+      await tester.pumpAndSettle();
+      expect(gateway.requests.last, (gateway.probedId, '/folder', 'movie', ''));
+      await _tapVisible(tester, find.byKey(const Key('discovery-select-all')));
+      await tester.pumpAndSettle();
+      await _tapVisible(
+        tester,
+        find.byKey(const Key('discovery-add-selected')),
+      );
+      await tester.pump();
+      expect(gateway.addedNames, ['movie1.mkv', 'movie2.mkv']);
+      for (final item in gateway.addedSources) {
+        expect(
+          item.media.alist.proxyMode,
+          source_enum.PlaybackProxyMode.PLAYBACK_PROXY_MODE_ONLY,
+        );
+        expect(item.media.alist.serverId, gateway.probedId);
+      }
+      await tester.pump(const Duration(seconds: 4));
+    },
+  );
+
+  testWidgets(
+    'room AList is preferred and personal bindings remain selectable',
+    (tester) async {
+      final gateway = _RoomAlistGateway(personal: true);
+      await _pumpDialog(tester, gateway);
+      await _selectSource(tester, 4);
+      expect(gateway.requests.single.$1, gateway.probedId);
+      await _tapVisible(tester, find.text('Baidu Netdisk · Movies & TV').last);
+      await tester.pumpAndSettle();
+      await _tapVisible(
+        tester,
+        find.textContaining('personal.example.test').last,
+      );
+      await tester.pumpAndSettle();
+      expect(gateway.requests.last.$1, 'personal');
+      expect(find.text('Directory password'), findsOneWidget);
+      expect(find.byType(PlaybackProxyModeControl), findsOneWidget);
+    },
+  );
+
+  testWidgets('denied room AList is hidden and personal bindings still work', (
+    tester,
+  ) async {
+    final gateway = _RoomAlistGateway(allowed: false, personal: true);
+    await _pumpDialog(tester, gateway);
+    await _selectSource(tester, 4);
+    expect(find.text('Baidu Netdisk · Movies & TV'), findsNothing);
+    expect(gateway.requests.single.$1, 'personal');
+    expect(find.text('Directory password'), findsOneWidget);
+  });
+
   testWidgets('slow provider does not block another media source', (
     tester,
   ) async {
@@ -779,6 +857,89 @@ class _PrepareGateway implements ProviderGateway {
   @override
   dynamic noSuchMethod(Invocation invocation) =>
       throw UnimplementedError('${invocation.memberName}');
+}
+
+class _RoomAlistGateway extends _PrepareGateway {
+  _RoomAlistGateway({this.allowed = true, this.personal = false});
+
+  final bool allowed;
+  final bool personal;
+  final requests = <(String, String, String, String)>[];
+  String probedId = '';
+
+  @override
+  Future<AlistAccountInfo> getAlistAccount(
+    String serverId, {
+    String instanceName = '',
+  }) async {
+    probedId = serverId;
+    if (!allowed) throw StateError('permission denied');
+    return const AlistAccountInfo(username: '', basePath: '/');
+  }
+
+  @override
+  Future<List<AlistBindInfo>> getAllAlistBindInfos() async => [
+    if (personal)
+      const AlistBindInfo(
+        id: 'personal',
+        serverId: 'personal',
+        host: 'personal.example.test',
+        username: '',
+        createdAt: 1,
+        providerInstanceName: '',
+      ),
+  ];
+
+  @override
+  Future<AlistListPage> listAlistPage(
+    String path, {
+    String? keyword,
+    int page = 1,
+    int max = 20,
+    String password = '',
+    String serverId = '',
+    String instanceName = '',
+  }) async {
+    requests.add((serverId, path, keyword ?? '', password));
+    final parent = path == '/' ? '' : path;
+    final folder = provider_common.DiscoveredSource(
+      playlist: source_config.PlaylistSourceConfig(
+        alist: source_config.AlistPlaylistSourceConfig(
+          serverId: serverId,
+          path: '$parent/folder',
+        ),
+      ),
+    );
+    final items = [
+      for (final name in ['folder', 'movie1.mkv', 'movie2.mkv'])
+        AlistItemInfo(
+          name: name,
+          path: '$parent/$name',
+          isDir: name == 'folder',
+          size: 0,
+          modified: 0,
+          thumb: '',
+          type: 0,
+          source: name == 'folder'
+              ? folder
+              : provider_common.DiscoveredSource(
+                  media: source_config.MediaSourceConfig(
+                    alist: source_config.AlistMediaSourceConfig(
+                      serverId: serverId,
+                      path: '$parent/$name',
+                    ),
+                  ),
+                ),
+        ),
+    ];
+    return AlistListPage(
+      serverId: serverId,
+      providerInstanceName: instanceName,
+      items: items,
+      total: items.length,
+      source: folder,
+    );
+  }
 }
 
 class _PartiallyHangingGateway extends _PrepareGateway {

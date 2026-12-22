@@ -10,7 +10,7 @@ import 'package:synctv_app/core/presentation/notifications/app_notifications.dar
 import 'package:synctv_app/core/time/synced_clock.dart';
 import 'package:video_player/video_player.dart';
 import 'package:synctv_video_player_media_kit/synctv_video_player_media_kit.dart'
-    show EmbeddedSubtitleController;
+    show EmbeddedSubtitleController, VideoSharpeningController;
 import 'package:screen_brightness/screen_brightness.dart';
 import 'package:volume_controller/volume_controller.dart';
 import 'package:synctv_app/features/room/application/danmaku_stream_controller.dart';
@@ -4149,6 +4149,22 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                                         dismissOnSwitch: false,
                                         visible: false,
                                       ),
+                                      if (widget.controller.videoSharpening
+                                          case final sharpening?)
+                                        (
+                                          label: context.l10n.mildSharpening,
+                                          icon: Icons.deblur_rounded,
+                                          build: (_) => const SizedBox.shrink(),
+                                          onPressed: null,
+                                          switchValue: () =>
+                                              sharpening.sharpeningEnabled,
+                                          onSwitchChanged: (enabled) {
+                                            sharpening.sharpeningEnabled =
+                                                enabled;
+                                          },
+                                          dismissOnSwitch: false,
+                                          visible: false,
+                                        ),
                                       if (widget.p2pMediaPreferences
                                           case final p2pPreferences?)
                                         (

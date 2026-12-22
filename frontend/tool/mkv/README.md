@@ -1,24 +1,48 @@
-# Violet 原 MKV 条目按需播放候选
+# Violet 网页端 MKV 播放与房间共享片库
 
-此目录与配套的 SyncTV 后端补丁一起评审。默认关闭。适用对象为已知单 H.264 视频、唯一六声道 E-AC-3 的一个 AList 文件。没有数据库迁移、写回原件、生成整片副本或新建播放条目的步骤。请先在预发布环境完成下列验收。
+配合 SyncTV 后端使用，默认关闭。兼容的 H.264 视频只重封装，音频按需转成 AAC 双声道。HEVC、VP9、AV1 等其他视频或无法使用快速索引的文件，通过 FFmpeg 按片段转为 H.264。源文件保持不变。
+
+## 范围配置
+
+在 SyncTV 后端设置 `VIOLET_ALIST_MKV_HLS=1` 和 `VIOLET_ALIST_MKV_SERVER`，后者为对应的 AList 绑定 ID。以下三种范围只能设置一种，其他项应从环境中移除，不能保留空值。
+
+- `VIOLET_ALIST_MKV_PATH` 精确匹配单个文件的路径。
+- `VIOLET_ALIST_MKV_FOLDER` 匹配指定目录内直接存放的 `.mkv` 文件，扩展名忽略大小写。使用账号下的绝对路径，例如 `/剧集/第一季`，不接受根目录、末尾斜杠或递归匹配。
+- `VIOLET_ALIST_MKV_ALL=1` 匹配同一 AList 服务上各账号原本有权播放的 MKV，包括根目录、子目录和已有动态播放列表。保留 `DirectOnly` 设置。
+
+## 房间共享
+
+1. 使用独立的 OpenList 账号，将该账号的根目录限定为允许共享的影视目录。用一个固定的 Violet 账号绑定它。共享范围由 OpenList 账号的根目录决定，调整 MKV 转换范围不会缩小共享范围。
+2. 在后端设置 `VIOLET_ALIST_MKV_SERVER`、`VIOLET_ALIST_SHARED_OWNER`（绑定者的内部数字用户 ID）和 `VIOLET_ALIST_SHARED_USERNAME`（OpenList 用户名，默认 `synctv`）。使用普通房间 ID 的部署支持此入口。停用共享时移除共享绑定者变量并重启。
+3. 加入房间后，站点管理员、房主和该房间的房管可从“添加影片 → AList 网盘 → 百度网盘 · 影视”选片。任何有权建房的用户都可以成为房主。授权前请核对注册和建房策略。浏览和提交选片均由后端校验，添加影片还受房间媒体管理权限限制。个人账号仍可单独使用。
+4. 共享入口可浏览子目录、选择单个或多个媒体文件，搜索依赖 OpenList 索引。目录无法作为动态播放列表加入，普通成员在房间里播放已选条目。共享文件仅通过代理播放，接口不返回共享账号的密码、令牌或直链签名。临时播放链接在有效期内应作为敏感信息保管。
+
+匹配的网页客户端优先使用原片视频与 AAC 双声道，保留原有的房间鉴权和签名检查。播放器“更多”菜单可关闭默认开启的轻度锐化。显示滤镜不改变视频流或存储文件。
 
 ## 播放路径
 
 1. Violet 按原方式观察房间资源。后端在原始版本映射生成之后、过滤 direct 模式的 MKV 之前，检查精确目标、允许代理的模式及 Web 客户端实际声明的 HLS + MediaSource + MP4/H.264/AAC 能力。此分支优先于原生 MKV 候选，保留 proxy_direct、房间、原媒体标识和有效期。DirectOnly 不走此分支。当前只处理 AList，其他提供方无变动。
 2. 后端给目标源签发独立的 files/violet_mkv/0 资源。转换为客户端消息时格式为 hls，原签名路径前加 /api/violet-mkv/v1/master.m3u8。有现成外挂字幕或明确关闭字幕时使用 external.m3u8，保留原有签名字幕路由，避免双重渲染。派生流不复用原 MKV 的 P2P 字节。
 3. 私有服务由同源反向代理转发。每次请求清单、分段、字幕及缓存命中均用原查询串向固定 SyncTV 内部源发起一字节 Range GET。后端原有 AList 鉴权检查房间、版本、用户、资源和期限，之后才回查该版本的 direct 文件，并再次核对开关及精确目标。文件仍走 SliceCache。浏览器的 Cookie 和 Authorization 不转发。服务不接受自选 URL，不跟随重定向，不需要签名密钥、存储挂载或 OpenList 凭据。
-4. 服务仅读入头、SeekHead、Info、Tracks、Cues 和请求片段附近的 Cluster。由真实视频索引定界，按解码顺序保留 B 帧及相对时间戳，FFmpeg 仅接收管道数据。视频直拷并转为 Annex B，音频降混为 48 kHz AAC 双声道，目标 192 kb/s。以全片统一的 1024 样本网格裁去预热及尾部多编码的两帧。输出 MPEG-TS 点播分片。HLS.js 在浏览器中重封装供 MediaSource 使用。
+4. 快速路径读取文件头、索引和请求片段附近的 Cluster，按解码顺序保留 B 帧及相对时间戳。视频直拷并转为 Annex B，音频优先选默认轨道，输出 48 kHz AAC 双声道，目标 192 kb/s。兼容路径通过带临时凭据的本机回环端口为 ffprobe 和 FFmpeg 提供所需字节范围，使用 libx264 CRF 18 编码，保持源分辨率，奇数尺寸补齐到偶数。两种路径均输出 MPEG-TS 点播分片。鉴权和网络错误不会触发转码。
 5. HLS.js 字幕用首个视频 DTS 校正 WebVTT 时间。支持有时长的 UTF-8 文本和简化 ASS/SSA 文本，长字幕通过带 CueDuration 的源索引回溯。优先中文，可选语言或关闭。字幕冷启动可能需要生成第 0 段。拖动、暂停、倍速、重入仍使用原房间时钟和播放器。播放过程中会按播放器预缓冲策略请求前后若干段。
+
+## 慢速网络
+
+- 网页端 MKV 使用 HLS.js 的预缓冲机制，前向目标为 60–90 秒，后退保留 24 秒。48 MiB 是缓冲字节目标，不能当作硬上限。缓冲中暂缓自动追赶播放进度，保留手动跳转、切源和暂停。
+- 网关按 128 KiB 边界切块，最多并行读取 4 个数据块。片段和字幕共用成功的块，网盘暂时不可用时只重试失败的块。拒绝授权、频率限制和带 Retry-After 的响应不会立即重试。每个新的播放器请求都会再次检查原签名。
+- 返回视频后，空闲时最多预读下一个片段新增的 8 MiB 数据，预读串行执行，不预先转码。其他请求占用读取槽位时，预读在当前块完成后停止。支持 gzip 的浏览器会收到压缩后的长清单。
+- 预缓冲可以吸收短时抖动。若网盘或客户端链路持续低于影片平均码率，原画仍可能停顿。小块会增加请求数量，适合慢速、频繁超时的代理。通过 `createHandler` 的 `rangeBytes` 参数调整块大小时，应同时核对上游缓存配置。
 
 ## 复现隔离测试
 
-在隔离的 Violet 根目录运行。需要 PATH 中已有 Node.js 24、FFmpeg 和 ffprobe。生成样本需要 lavfi、libx264、E-AC-3 编码器和 AAC。运行服务只需 Node、FFmpeg 及其现有动态库，不用 npm 包。脚本仅面向自生成样本。不要指向私人文件。
+在 `frontend` 目录运行。需要 PATH 中已有 Node.js 24、FFmpeg 和 ffprobe。测试需要 lavfi、libx264、libx265、VP9、AV1 及多种音频编解码器。运行时无需 npm 包。脚本仅面向自生成样本。
 
 ```sh
 set -eu
 sh tool/mkv/make_fixture.sh ../s01-fixture
 mkdir ../s01-results
-MKV_FIXTURE=../s01-fixture/source.mkv node --test tool/mkv/*.test.mjs
+MKV_FIXTURE=../s01-fixture/source.mkv node --test --test-concurrency=1 tool/mkv/*.test.mjs
 node tool/mkv/verify.mjs ../s01-fixture/source.mkv ../s01-results
 ```
 
@@ -42,6 +66,7 @@ sh tool/mkv/test-browser.sh ../s01-fixture ../../checks/violet.dart.js ../s01-br
 ```sh
 cargo test --locked --offline -p synctv-core web_mkv_hls
 cargo test --locked --offline -p synctv-api-common alist_mkv_hls
+cargo test --locked --offline -p synctv-core -p synctv-api-common --lib shared_alist
 ```
 
 ## 可回滚部署草案
@@ -56,17 +81,18 @@ location ^~ /api/violet-mkv/v1/ {
     proxy_cache off;
     proxy_set_header Cookie "";
     proxy_set_header Authorization "";
-    proxy_read_timeout 30s;
+    proxy_read_timeout 165s;
     proxy_pass http://violet-mkv:8097;
 }
 ```
 
-4. 发布已构建并验收的 Violet。最后仅在后端设置 VIOLET_ALIST_MKV_HLS=1、VIOLET_ALIST_MKV_SERVER 为该 AList 的精确 server_id、VIOLET_ALIST_MKV_PATH 为原文件 locator.path，滚动重启并重新观察原条目。匹配作用于同一服务同一路径的所有授权房间。不要把路径放在浏览器、镜像或仓库。不同后端副本保持一致，否则签发和读取可能落在不同策略上。
+4. 按“范围配置”和“房间共享”配置后端。慢速上游可将 `SYNCTV_PROXY_SLICE_CACHE_SLICE_SIZE_BYTES` 设为 `131072`，与 MKV 服务的读取块对齐，并将 `SYNCTV_PROXY_SLICE_CACHE_SEGMENT_TTL_SECONDS` 设为 `900`。默认使用内存缓存。使用持久缓存时，改变块大小必须同时切换到新的空缓存目录，避免读到旧分片。不同后端副本应保持一致。重启后刷新网页，重新观察原条目。初始化失败时可用“重新加载播放源”获取新的播放地址。
 5. 回滚时先将 VIOLET_ALIST_MKV_HLS 置 0 并更新所有后端实例，旧别名随即拒绝新的上游读取。让客户端刷新资源，确认恢复原有路由。旧的 HLS 会话需要重开，原来的 MKV 兼容问题可能重现。随后撤下代理规则和私有服务，按需回退前后端镜像。缓存只在进程内，无需清理原件、条目或数据库。
 
 ## 已知限制
 
-- 仅针对有限长、带索引和有效时长的单视频单音轨 MKV。要求首视频索引在 250 ms 内、片段跨度不超过 20 秒、每个邻接窗口不超过 48 MiB。无 Cues、超大 GOP、异常时间戳、非标准交错、多音轨、非 AVC 或非六声道 E-AC-3 不保证可用。解析或编码失败返回错误，不自动降质重编码。浏览器仍需支持实际 AVC profile、级别和位深。原环绕音频保留在源文件，网页听到立体声。
+- 快速路径要求首视频索引在 250 ms 内、片段跨度不超过 20 秒、每个邻接窗口不超过 48 MiB。兼容路径要求 FFmpeg 能解码、时长有效且不超过 24 小时。转码有损且更占用 CPU，高码率、4K 和无索引文件可能缓冲较久。损坏的片段、异常时间戳和不受支持的编码仍可能失败。无音轨的原片会静音播放。
+- 快速路径最多列出 32 条文字字幕，兼容转码路径不提取内封字幕。音频只提供一个选定轨道，原始环绕声仍保存在源文件。
 - 内封图片字幕、字体、ASS 特效和排版不支持；缺少可用时长或索引的跨多段字幕可能缺失。长字幕额外回读最多 4 个 Cluster、总计 16 MiB。当前有外挂时只列出外挂。
 - 只处理 GET，要求原代理严格支持字节范围并在同一签名内保持内容稳定。没有 ETag 或 Last-Modified 时，同大小原位改写无法可靠检测，需更换版本。清单和分段使用同一签名期限。
-- 同时最多 24 个请求、2 个处理任务和 10 个排队任务。索引、原始块、输出缓存分别约 32、64、64 MiB，TTL 为 120、45、90 秒。这些是缓存预算，工作内存另计。相同签名同一段合并，签名不同不共享结果。快速拖动取消后已开始的有限任务可能继续到完成或超时。大量用户、低带宽和真实高码率下的开销尚待验证。
+- 同时最多 24 个请求、2 个索引任务、2 个重封装任务及 1 个视频转码任务，每组最多排队 10 项。索引、原始块、输出缓存分别约 32、64、96 MiB，TTL 为 600、300、300 秒。工作内存另计。相同签名同一段合并，签名不同不共享结果。快速拖动取消后，已开始的任务可能继续到完成或超时。

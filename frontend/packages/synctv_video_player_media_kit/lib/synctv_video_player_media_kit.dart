@@ -11,6 +11,7 @@ export 'src/cancellable_media_kit_video_player.dart'
         CancellableMediaKitVideoPlayer,
         EmbeddedSubtitleController,
         MediaKitVideoPlayerRuntime,
+        VideoSharpeningController,
         syncTvVideoFormatHeader,
         syncTvVideoLiveHeader;
 export 'src/media_kit_player_handle.dart'
@@ -27,7 +28,8 @@ export 'src/video_player_runtime.dart'
         EmbeddedSubtitleTrack,
         PictureInPictureRuntime,
         VideoPlayerRuntime,
-        VideoPlayerRuntimeFactory;
+        VideoPlayerRuntimeFactory,
+        VideoSharpeningRuntime;
 
 class SyncTvVideoPlayerMediaKit {
   const SyncTvVideoPlayerMediaKit._();

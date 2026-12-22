@@ -264,6 +264,9 @@ class _AddMediaDialogState extends State<AddMediaDialog> {
   String _alistKeyword = '';
   String _alistPassword = '';
   List<AlistBindInfo> _alistBinds = [];
+  int _alistLoadRevision = 0;
+  String get _sharedAlistId => 'violet-baidu-${widget.roomId}';
+  bool get _usingSharedAlist => _alistServerId == _sharedAlistId;
   static const int _pageSize = 20;
   provider_common.DiscoveredSource? _alistListSource;
   final List<_DirectHeaderDraft> _directHeaders = [];
@@ -441,8 +444,6 @@ class _AddMediaDialogState extends State<AddMediaDialog> {
     await _refreshVendor(providerType);
     if (!mounted) return;
     switch (providerType) {
-      case 'alist' when _alistBinds.isNotEmpty:
-        _loadAlist(_alistPath);
       case 'emby' when _embyBinds.isNotEmpty:
         _loadEmby(_embyPath);
       case 'cloudreve' when _cloudreveBinds.isNotEmpty:
@@ -455,7 +456,7 @@ class _AddMediaDialogState extends State<AddMediaDialog> {
     return switch (providerType) {
       'alist' => _loadVendor(
         providerType,
-        providerGateway.getAllAlistBindInfos,
+        _loadAlistBindings,
         (value) => _alistBinds = value,
         generation,
       ),
@@ -572,6 +573,9 @@ class _AddMediaDialogState extends State<AddMediaDialog> {
         _applyDefaultProviderBindings();
         _loadingVendors.remove(providerType);
       });
+      if (providerType == 'alist' && _selectedIndex == 4) {
+        unawaited(_loadAlist(_alistPath));
+      }
     } catch (error) {
       if (!mounted || _vendorLoadRevisions[providerType] != revision) return;
       setState(() => _loadingVendors.remove(providerType));
@@ -753,7 +757,10 @@ class _AddMediaDialogState extends State<AddMediaDialog> {
             _MediaSourceSpec(
               index: 4,
               title: context.l10n.alistStorage,
-              subtitle: context.l10n.mountedDirectoryResources,
+              subtitle:
+                  _alistBinds.any((bind) => bind.serverId == _sharedAlistId)
+                  ? context.l10n.sharedBaiduLibrary
+                  : context.l10n.mountedDirectoryResources,
               icon: Icons.cloud_circle_rounded,
               color: AppColors.warningDeep,
             ),
@@ -2533,6 +2540,60 @@ class _AddMediaDialogState extends State<AddMediaDialog> {
     return ProviderWorkspace(controls: controls, results: results);
   }
 
+  Future<AlistBindInfo?> _probeSharedAlist() async {
+    if (widget.roomId.isEmpty) return null;
+    final id = _sharedAlistId;
+    try {
+      await providerGateway
+          .getAlistAccount(id)
+          .timeout(const Duration(seconds: 8));
+      return AlistBindInfo(
+        id: id,
+        serverId: id,
+        host: '',
+        username: '',
+        createdAt: 0,
+        providerInstanceName: '',
+      );
+    } catch (_) {
+      // The room-scoped source is optional, including on older servers.
+      return null;
+    }
+  }
+
+  Future<List<AlistBindInfo>> _loadAlistBindings() async {
+    final probe = _probeSharedAlist();
+    final List<AlistBindInfo> personal;
+    try {
+      personal = await providerGateway.getAllAlistBindInfos();
+    } catch (_) {
+      final shared = await probe;
+      if (shared == null) rethrow;
+      return [shared];
+    }
+    return [
+      ?await probe,
+      ...personal.where((bind) => !bind.serverId.startsWith('violet-baidu-')),
+    ];
+  }
+
+  void _selectAlistBinding(AlistBindInfo bind) {
+    _alistLoadRevision++;
+    _alistServerId = bind.serverId;
+    _alistInstanceName = bind.providerInstanceName;
+    _alistPath = '/';
+    _alistSelection.clear();
+    _alistFiles = [];
+    _alistPage = 1;
+    _alistHasMore = true;
+    _alistKeyword = '';
+    _alistPassword = '';
+    _alistSearchController.clear();
+    _alistPasswordController.clear();
+    _alistListSource = null;
+    _alistLoading = false;
+  }
+
   Widget _buildAlistContent(ThemeData theme) {
     if (_alistBinds.isEmpty && _loadingVendors.contains('alist')) {
       return const AppLoadingIndicator();
@@ -2549,36 +2610,28 @@ class _AddMediaDialogState extends State<AddMediaDialog> {
           selectedKey: _providerBindKey(_alistServerId, _alistInstanceName),
           keyOf: (bind) =>
               _providerBindKey(bind.serverId, bind.providerInstanceName),
-          labelOf: (bind) => _providerBindLabel(
-            title: bind.host.isNotEmpty ? bind.host : bind.username,
-            instanceName: bind.providerInstanceName,
-          ),
+          labelOf: (bind) => bind.serverId == _sharedAlistId
+              ? context.l10n.sharedBaiduLibrary
+              : _providerBindLabel(
+                  title: bind.host.isNotEmpty ? bind.host : bind.username,
+                  instanceName: bind.providerInstanceName,
+                ),
           onChanged: (bind) {
-            setState(() {
-              _alistServerId = bind.serverId;
-              _alistInstanceName = bind.providerInstanceName;
-              _alistPath = '/';
-              _alistFiles = [];
-              _alistPage = 1;
-              _alistHasMore = true;
-              _alistKeyword = '';
-              _alistPassword = '';
-              _alistSearchController.clear();
-              _alistPasswordController.clear();
-              _alistListSource = null;
-            });
+            setState(() => _selectAlistBinding(bind));
             _loadAlist('/');
           },
         ),
-        PlaybackProxyModeControl(
-          value: _alistProxyMode,
-          enabled: !_alistLoading && !_isLoading,
-          source: _alistPlaybackPolicySource,
-          onChanged: (value) => setState(() => _alistProxyMode = value),
-        ),
-        const SizedBox(height: 12),
+        if (!_usingSharedAlist) ...[
+          PlaybackProxyModeControl(
+            value: _alistProxyMode,
+            enabled: !_alistLoading && !_isLoading,
+            source: _alistPlaybackPolicySource,
+            onChanged: (value) => setState(() => _alistProxyMode = value),
+          ),
+          const SizedBox(height: 12),
+        ],
         _buildAlistSearchBar(theme),
-        _buildAlistPasswordField(theme),
+        if (!_usingSharedAlist) _buildAlistPasswordField(theme),
         _buildPathBar(theme, _alistPath, _goUpAlist),
       ],
     );
@@ -2597,6 +2650,9 @@ class _AddMediaDialogState extends State<AddMediaDialog> {
                   subtitle: file.isDir ? '' : _formatSize(file.size),
                   source: file.source,
                   isContainer: file.isDir,
+                  selectable:
+                      !_usingSharedAlist ||
+                      (!file.isDir && file.source.media.hasAlist()),
                 ),
             ],
             selectionController: _alistSelection,
@@ -3298,9 +3354,7 @@ class _AddMediaDialogState extends State<AddMediaDialog> {
               bind.serverId == _alistServerId &&
               bind.providerInstanceName == _alistInstanceName,
         )) {
-      final bind = _alistBinds.first;
-      _alistServerId = bind.serverId;
-      _alistInstanceName = bind.providerInstanceName;
+      _selectAlistBinding(_alistBinds.first);
     }
     if (_embyBinds.isNotEmpty &&
         !_embyBinds.any(
@@ -4112,9 +4166,9 @@ class _AddMediaDialogState extends State<AddMediaDialog> {
     bool preserveResults = false,
   }) async {
     if (_alistBinds.isEmpty || _alistServerId.isEmpty) return;
-    if (_alistLoading) return;
+    final revision = ++_alistLoadRevision;
     final keyword = _alistKeyword;
-    final password = _alistPasswordController.text;
+    final password = _usingSharedAlist ? '' : _alistPasswordController.text;
     if (password != _alistPassword) {
       _alistPassword = password;
     }
@@ -4143,24 +4197,23 @@ class _AddMediaDialogState extends State<AddMediaDialog> {
       final newItems = pageInfo.items;
       final total = pageInfo.total;
 
-      if (mounted) {
+      if (mounted && revision == _alistLoadRevision) {
         setState(() {
-          _alistServerId = pageInfo.serverId;
-          _alistInstanceName = pageInfo.providerInstanceName;
           _alistFiles = newItems;
           _alistPage = page;
           _alistTotal = total;
           _alistHasMore = page * _pageSize < total;
-          _alistListSource = pageInfo.source;
+          _alistListSource = _usingSharedAlist ? null : pageInfo.source;
         });
       }
     } catch (e) {
-      debugPrint('AList load error: $e');
-      if (mounted) {
+      if (mounted && revision == _alistLoadRevision) {
         AppNotifications.showError(context, context.l10n.loadFailed('$e'));
       }
     } finally {
-      if (mounted) setState(() => _alistLoading = false);
+      if (mounted && revision == _alistLoadRevision) {
+        setState(() => _alistLoading = false);
+      }
     }
   }
 
@@ -4446,13 +4499,14 @@ class _AddMediaDialogState extends State<AddMediaDialog> {
     List<DiscoveryBrowserEntry> entries,
   ) async {
     if (entries.isEmpty) return;
+    final proxyMode = _activeProxyMode;
     setState(() => _isLoading = true);
     try {
       for (final entry in entries) {
         await providerGateway.addDiscoveredSource(
           widget.roomId,
           playlistId: widget.parentId ?? '',
-          source: entry.source.withPlaybackProxyMode(_activeProxyMode),
+          source: entry.source.withPlaybackProxyMode(proxyMode),
           name: entry.title,
         );
       }
@@ -4486,6 +4540,8 @@ class _AddMediaDialogState extends State<AddMediaDialog> {
   source_enum.PlaybackProxyMode get _activeProxyMode =>
       switch (_selectedIndex) {
         3 => _bilibiliProxyMode,
+        4 when _usingSharedAlist =>
+          source_enum.PlaybackProxyMode.PLAYBACK_PROXY_MODE_ONLY,
         4 => _alistProxyMode,
         5 => _embyProxyMode,
         6 => _cloudreveProxyMode,

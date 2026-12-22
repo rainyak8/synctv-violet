@@ -18,6 +18,55 @@ RoomPlaybackEntry liveEntry({
 }
 
 void main() {
+  test('MKV route accepts a deployment prefix but ignores query text', () {
+    expect(isMkvPlaybackUrl('/api/violet-mkv/v1/playlist.m3u8'), isTrue);
+    expect(
+      isMkvPlaybackUrl('https://example.test/tv/api/violet-mkv/v1/watch.m3u8'),
+      isTrue,
+    );
+    expect(
+      isMkvPlaybackUrl('/other?url=/api/violet-mkv/v1/watch.m3u8'),
+      isFalse,
+    );
+  });
+
+  test('reloading a signed URL keeps the latest room clock and rejects a different film', () {
+    SyncTvPlaybackStatus status(String id, String url) => SyncTvPlaybackStatus(
+      entry: RoomPlaybackEntry(id: 'med_$id', name: 'Film', url: url),
+    );
+    final requested = status('film', '/old');
+    final current = requested.copyWith(
+      isPlaying: true,
+      currentTime: 32,
+      version: 7,
+    );
+    final merged = mergeReloadedPlaybackSource(
+      requested: requested,
+      current: current,
+      snapshot: status('film', '/new'),
+    );
+    expect(merged?.entry?.url, '/new');
+    expect(merged?.isPlaying, isTrue);
+    expect(merged?.currentTime, 32);
+    expect(merged?.version, 7);
+    expect(
+      mergeReloadedPlaybackSource(
+        requested: requested,
+        current: current,
+        snapshot: status('other', '/stale'),
+      ),
+      isNull,
+    );
+    expect(
+      mergeReloadedPlaybackSource(
+        requested: requested,
+        current: status('other', '/other'),
+        snapshot: status('film', '/new'),
+      ),
+      isNull,
+    );
+  });
+
   test('live playback retries a missed play-state synchronization', () {
     expect(
       playbackSyncCorrectionRequired(

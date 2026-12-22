@@ -361,6 +361,22 @@ impl MediaService {
         media: &Media,
         request: &EditMediaRequest,
     ) -> Result<Option<(SourceProvider, PreparedMediaSource)>> {
+        // A rename, proxy change, or source replacement must also be authorized
+        // against the original shared room after a creator loses their role.
+        if let crate::models::MediaSourceConfig::Alist(config) = &media.source_config
+            && crate::provider::AlistProvider::is_shared_server(&config.server_id)
+        {
+            let repo = self.credential_repo.as_deref().ok_or_else(|| {
+                Error::ServiceUnavailable("Shared AList source unavailable".into())
+            })?;
+            crate::provider::AlistProvider::authorize_shared_edit(
+                *actor_user_id,
+                *room_id,
+                &config.server_id,
+                repo,
+            )
+            .await?;
+        }
         if request.source_config.is_none() && request.provider_instance_name.is_none() {
             return Ok(None);
         }

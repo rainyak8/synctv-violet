@@ -2,6 +2,33 @@ import 'package:synctv_app/contracts/synctv_models.dart';
 
 enum PlaybackPlayerUpdateAction { dispose, drain, keep, initialize, reload }
 
+bool isMkvPlaybackUrl(String url) =>
+    Uri.tryParse(url)?.path.contains('/api/violet-mkv/v1/') == true;
+
+SyncTvPlaybackStatus? mergeReloadedPlaybackSource({
+  required SyncTvPlaybackStatus requested,
+  required SyncTvPlaybackStatus? current,
+  required SyncTvPlaybackStatus? snapshot,
+}) {
+  final entry = current?.entry;
+  final refreshed = snapshot?.entry;
+  if (current == null ||
+      entry == null ||
+      refreshed == null ||
+      refreshed.url.isEmpty ||
+      !current.hasSamePlaybackSource(requested) ||
+      requested.entry?.playbackAttachmentIdentity !=
+          entry.playbackAttachmentIdentity ||
+      !entry.hasSamePlaybackIdentity(refreshed)) {
+    return null;
+  }
+  return mergePlaybackStatusSnapshot(
+    current: current,
+    incoming: snapshot!,
+    incomingHasTiming: false,
+  );
+}
+
 bool playbackSyncCorrectionRequired({
   required bool isLive,
   required bool targetIsPlaying,

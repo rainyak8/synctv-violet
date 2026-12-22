@@ -94,6 +94,7 @@ void main() {
     _FakeSyncPlayer player,
     SyncTvPlaybackStatus status, {
     bool forceSeek = false,
+    bool deferAutoSeek = false,
     PlaybackModeConfig config = const PlaybackModeConfig(),
     bool Function()? isCurrentSyncOverride,
     List<Object>? syncErrors,
@@ -105,6 +106,7 @@ void main() {
       status: status,
       config: config,
       forceSeek: forceSeek,
+      deferAutoSeek: deferAutoSeek,
       isCurrentSync: isCurrentSyncOverride ?? () => !player._stale,
       onPlayerMutated: () => mutations++,
       onSyncError: syncErrors == null ? (error) {} : syncErrors.add,
@@ -172,6 +174,29 @@ void main() {
 
     expect(player.ops, ['seek:10000']);
   });
+
+  test('buffering defers drift seeks but starts playback and resumes sync when ready', () async {
+    final player = _FakeSyncPlayer();
+    await run(player, status(playbackRate: 1.5), deferAutoSeek: true);
+    await run(
+      player,
+      status(currentTime: 12, playbackRate: 1.5),
+      deferAutoSeek: true,
+    );
+    expect(player.ops, ['speed:1.5', 'play']);
+    await run(player, status(currentTime: 14, playbackRate: 1.5));
+    expect(player.ops.last, 'seek:14000');
+  });
+
+  test(
+    'deferring drift correction preserves explicit seeks and pause',
+    () async {
+      final player = _FakeSyncPlayer(isPlaying: true);
+      await run(player, status(), deferAutoSeek: true, forceSeek: true);
+      await run(player, status(isPlaying: false), deferAutoSeek: true);
+      expect(player.ops, ['seek:10000', 'pause']);
+    },
+  );
 
   test('free mode never auto-seeks but honors explicit forced seeks', () async {
     final player = _FakeSyncPlayer(isPlaying: false, position: Duration.zero);

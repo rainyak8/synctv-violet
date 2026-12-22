@@ -1102,6 +1102,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get moreActions => '更多操作';
 
   @override
+  String get mildSharpening => '轻度锐化';
+
+  @override
   String get filterEventTypes => '筛选事件类型';
 
   @override
@@ -1457,6 +1460,9 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get alistStorage => 'AList 网盘';
+
+  @override
+  String get sharedBaiduLibrary => '百度网盘 · 影视';
 
   @override
   String get embyLibrary => 'Emby 媒体库';

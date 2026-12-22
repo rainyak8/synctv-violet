@@ -61,6 +61,16 @@ extension EmbeddedSubtitleController on VideoPlayerController {
   }
 }
 
+extension VideoSharpeningController on VideoPlayerController {
+  VideoSharpeningRuntime? get videoSharpening {
+    // ignore: invalid_use_of_visible_for_testing_member
+    final runtime = CancellableMediaKitVideoPlayer._runtimeFor(playerId);
+    if (runtime is! VideoSharpeningRuntime) return null;
+    final sharpening = runtime as VideoSharpeningRuntime;
+    return sharpening.sharpeningAvailable ? sharpening : null;
+  }
+}
+
 extension BrowserPictureInPictureController on VideoPlayerController {
   Stream<bool> get browserPictureInPictureEvents {
     // The backend session uses the same identifier assigned by video_player.

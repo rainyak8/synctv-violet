@@ -11,7 +11,7 @@ const MAX_OUTPUT = 48 * 1024 * 1024;
 function encode(args, header, data, signal) {
   return new Promise((resolve, reject) => {
     const child = spawn('ffmpeg', args, {
-      stdio: ['pipe', 'pipe', 'ignore'], signal, killSignal: 'SIGKILL',
+      stdio: ['pipe', 'pipe', 'ignore'], signal, killSignal: 'SIGKILL', windowsHide: true,
       env: {PATH: process.env.PATH, LC_ALL: 'C'},
     });
     const chunks = [];
@@ -35,7 +35,7 @@ function encode(args, header, data, signal) {
 // -muxdelay 0 gives a PES per AAC access unit. Discard warm-up units by
 // absolute presentation time, including the encoder's own delay. Do not
 // round each EXTINF to whole AAC frames independently (cumulative drift).
-function trimPreroll(ts, first, limit) {
+export function trimPreroll(ts, first, limit) {
   if (ts.length % 188) throw Error('incomplete transport packet');
   let dest = 0, keep = false, frames = 0, hasVideo = false;
   for (let i = 0; i < ts.length; i += 188) {
@@ -80,7 +80,8 @@ export async function mux(header, data, origin, start, end, signal) {
     '-threads','1','-f','matroska','-i','pipe:0','-map','0:v:0','-map','0:a:0',
     '-map_metadata','-1','-map_chapters','-1','-c:v','copy','-bsf:v','h264_mp4toannexb',
     '-af',`aresample=48000:async=1:first_pts=${sample},apad=whole_len=${count},atrim=end_sample=${count},asetpts=N+${sample}`,
-    '-c:a','aac','-ac','2','-ar','48000','-b:a','192k','-threads','1',
+    // Keep AAC quantization consistent across FFmpeg versions and cuts.
+    '-c:a','aac','-aac_coder','fast','-ac','2','-ar','48000','-b:a','192k','-threads','1',
     '-mpegts_start_pid','256','-muxdelay','0','-mpegts_copyts','1',
     '-output_ts_offset',(1-origin).toFixed(6),'-avoid_negative_ts','disabled',
     '-f','mpegts','pipe:1'

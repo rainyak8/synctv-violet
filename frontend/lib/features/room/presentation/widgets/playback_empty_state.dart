@@ -9,6 +9,7 @@ class PlaybackEmptyState extends StatelessWidget {
   final String? error;
   final bool loading;
   final bool hasPlayback;
+  final VoidCallback? onReload;
   final double iconSize;
   final double textSize;
 
@@ -18,6 +19,7 @@ class PlaybackEmptyState extends StatelessWidget {
     required this.error,
     required this.loading,
     required this.hasPlayback,
+    this.onReload,
     this.iconSize = 44,
     this.textSize = 16,
   });
@@ -71,6 +73,14 @@ class PlaybackEmptyState extends StatelessWidget {
                       ),
                     ),
                   ),
+                  if (error != null && !loading && onReload != null) ...[
+                    const SizedBox(height: 8),
+                    FilledButton.icon(
+                      onPressed: onReload,
+                      icon: const Icon(Icons.refresh_rounded),
+                      label: Text(context.l10n.reloadPlaybackSource),
+                    ),
+                  ],
                 ],
               ),
             ),

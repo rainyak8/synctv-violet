@@ -1,4 +1,4 @@
-// Range-only Matroska index. Accept a seekable, finite AVC/E-AC-3 movie.
+// Range-only Matroska index for seekable AVC movies with decodable audio.
 // Never infer timestamps from file length or scan media bytes for magic IDs.
 const SEGMENT = 0x18538067, SEEK = 0x114d9b74, INFO = 0x1549a966;
 const TRACKS = 0x1654ae6b, CUES = 0x1c53bb6b, CLUSTER = 0x1f43b675;
@@ -62,34 +62,81 @@ function string(b) {
   return b.toString('utf8').replace(/\0+$/, '');
 }
 
+// Codec IDs from Matroska, not the names used by FFmpeg's CLI. A codec
+// unavailable in the installed FFmpeg build can still fail at decode time.
+const audioCodecs = new Set([
+  'A_AAC','A_AC3','A_EAC3','A_DTS','A_TRUEHD','A_MLP',
+  'A_MPEG/L1','A_MPEG/L2','A_MPEG/L3','A_OPUS','A_FLAC','A_VORBIS',
+  'A_ALAC','A_PCM/INT/BIG','A_PCM/INT/LIT','A_PCM/FLOAT/IEEE','A_WAVPACK4',
+  'A_TTA1','A_MS/ACM',
+]);
+
+// Older mkvmerge versions strip a constant prefix from every frame. The
+// demuxer can restore that prefix from an unchanged TrackEntry. Do not
+// forward encryption, nested transforms or unbounded decompression.
+function headerStripping(encodings) {
+  const list = Array.from(children(encodings,8)).filter(([id])=>id===0x6240);
+  if (list.length !== 1) return false;
+  const f = fields(list[0][1]);
+  if (f.has(0x5035) || !f.has(0x5034) || (f.has(0x5033) && uint(f.get(0x5033)) !== 0) ||
+      (f.has(0x5032) && uint(f.get(0x5032)) !== 1)) return false;
+  const compression = fields(f.get(0x5034));
+  return compression.has(0x4254) && uint(compression.get(0x4254)) === 3 &&
+    compression.get(0x4255)?.length <= 4096;
+}
+
 function tracks(b) {
   const used = new Set(), subtitles = [];
   let video, audio;
-  for (const [id, data] of children(b, 128)) {
+  for (const [id, data, raw] of children(b, 128)) {
     if (id !== 0xae) continue;
     const f = fields(data), track = uint(f.get(0xd7)), type = uint(f.get(0x83));
     need(track && !used.has(track));
     used.add(track);
+    if (f.has(0xb9) && !uint(f.get(0xb9))) continue; // FlagEnabled
     const codec = string(f.get(0x86));
+    const mapped = (!f.has(0x6d80) || (type !== 17 && headerStripping(f.get(0x6d80)))) &&
+      (!f.has(0x537f) || f.get(0x537f).every(byte=>byte===0)) &&
+      (!f.has(0x23314f) || float(f.get(0x23314f)) === 1);
     if (type === 1) {
-      need(!video && codec === 'V_MPEG4/ISO/AVC' && f.get(0x63a2)?.[0] === 1,
-        'expected one H.264 video track');
-      video = track;
+      const avc = f.get(0x63a2);
+      need(!video && mapped && codec === 'V_MPEG4/ISO/AVC' && avc?.[0] === 1,
+        'expected one unencrypted H.264 video track');
+      // Leave High 10, High 4:2:2 and High 4:4:4 to the transcoding path.
+      need([66,77,88,100].includes(avc[1]), 'unsupported AVC profile');
+      video = {track,raw};
     } else if (type === 2) {
-      need(!audio && codec === 'A_EAC3' && f.has(0xe1) && uint(fields(f.get(0xe1)).get(0x9f)) === 6,
-        'expected one six-channel E-AC-3 audio track');
-      audio = track;
-    } else if (type === 17 && ['S_TEXT/UTF8','S_TEXT/ASS','S_TEXT/SSA'].includes(codec)) {
+      if (!mapped || !f.has(0xe1) || !(audioCodecs.has(codec) ||
+          /^A_(?:AAC|AC3|DTS)\//.test(codec))) continue;
+      const settings = fields(f.get(0xe1));
+      const channels = settings.has(0x9f) ? uint(settings.get(0x9f)) : 1;
+      const delay = f.has(0x56aa) ? uint(f.get(0x56aa))/1e9 : 0;
+      const preRoll = f.has(0x56bb) ? uint(f.get(0x56bb))/1e9 : 0;
+      if (channels<1 || channels>32 || delay>1 || preRoll>1) continue;
+      // FlagDefault is true if omitted. Respect file order for ties.
+      const preferred = !f.has(0x88) || uint(f.get(0x88)) === 1;
+      if (!audio || (preferred && !audio.preferred)) {
+        audio = {track,raw,codec,preferred,delay,preRoll};
+      }
+    } else if (type === 17 && mapped && ['S_TEXT/UTF8','S_TEXT/ASS','S_TEXT/SSA'].includes(codec)) {
       const language = f.get(0x22b59d) ?? f.get(0x22b59c);
       const name = language ? string(language) : 'und';
       const lang = /^[a-zA-Z0-9-]{1,32}$/.test(name) ? name : 'und';
       subtitles.push({track, lang, codec});
-    } else continue;
-    need(!f.has(0x6d80) && !f.has(0x537f) && (!f.has(0x23314f) || float(f.get(0x23314f)) === 1),
-      'unsupported track encoding or time mapping');
+    }
   }
-  need(video && audio, 'missing AVC/E-AC-3 track');
-  return {video, audio, subtitles};
+  need(video && audio, 'missing AVC or supported audio track');
+  // Send only the selected entries, with their original TrackNumber, codec
+  // private data and delay. The filtered blocks and FFmpeg's 0:a:0 now
+  // refer to the same track even if an earlier audio codec is unknown.
+  const header = Buffer.alloc(8);
+  header.writeUInt32BE(TRACKS);
+  header.writeUInt32BE(0x10000000 + video.raw.length + audio.raw.length,4);
+  return {
+    video:video.track, audio:audio.track, audioCodec:audio.codec, subtitles,
+    audioDelay:audio.delay, audioPreRoll:Math.max(0.20,audio.preRoll+0.1),
+    entries:Buffer.concat([header,video.raw,audio.raw]),
+  };
 }
 
 function parseCues(bytes, base, limit, index) {
@@ -143,7 +190,8 @@ export async function readIndex(read, size) {
   let firstCluster = base;
   // Only inspect top-level headers in the bounded prefix. Attachments,
   // padding and clusters need not be fetched to locate a trailing index.
-  for (let p = base; p+12 <= head.length;) {
+  let p = base;
+  while (p+12 <= head.length) {
     const {id, start, size: n} = tag(head,p);
     if (id === CLUSTER) { firstCluster = p; break; }
     need(n !== null && n <= size-start);
@@ -152,8 +200,12 @@ export async function readIndex(read, size) {
   }
   async function element(type, offset = locations.get(type)) {
     need(offset >= base && offset+5 <= size, 'missing seek index entry');
+    // A SeekHead can point straight to a short tail. Avoid a separate
+    // 12-byte probe there, but keep front metadata scans sparse.
+    const shortTail = type === CUES && boundaries.has(offset) &&
+      offset >= head.length && size-offset <= (512<<10);
     const prefix = offset+12 <= head.length ? head.subarray(offset) :
-      await range(offset, Math.min(size,offset+12));
+      await range(offset, shortTail ? size : Math.min(size,offset+12));
     const {id, size: n, start} = tag(prefix);
     need(id === type && n !== null && n <= limits.get(type) && start+n <= size-offset,
       'invalid or oversized index element');
@@ -178,12 +230,24 @@ export async function readIndex(read, size) {
     }
     if (locations.has(INFO) && locations.has(TRACKS) && locations.has(CUES)) break;
   }
+  // Without a complete SeekHead, a large attachment or Void can push
+  // front-loaded metadata past the prefix. Follow only element sizes and
+  // stop at the first media cluster. Never scan the movie for a cue table.
+  for (let count=0; count<12 && firstCluster===base && p+5<=size; count++) {
+    if (locations.has(INFO) && locations.has(TRACKS) && locations.has(CUES)) break;
+    const {id,start,size:n} = tag(await range(p,Math.min(size,p+12)));
+    if (id===CLUSTER) { firstCluster=p; break; }
+    need(n!==null && n<=size-p-start);
+    if (limits.has(id)) locations.set(id,p);
+    p+=start+n;
+  }
   const info = await element(INFO), trackList = await element(TRACKS);
   const f = fields(info.data);
   const scale = f.has(0x2ad7b1) ? uint(f.get(0x2ad7b1)) / 1e9 : 0.001;
   const duration = float(f.get(0x4489)) * scale;
   need(scale > 0 && scale <= 1 && duration > 0 && duration <= 86400, 'invalid movie duration');
-  const index = {scale, duration, ...tracks(trackList.data)};
+  const {entries,...selected} = tracks(trackList.data);
+  const index = {scale, duration, ...selected};
   const cueTable = await element(CUES);
   const {cues, subtitleOffsets} = parseCues(cueTable.data, base, size, index);
   const cuePos = locations.get(CUES);
@@ -200,7 +264,7 @@ export async function readIndex(read, size) {
   // Retain original codec private data. Do not pass stale SeekHead, tags
   // or absolute file-length information on the reconstructed FFmpeg pipe.
   const header = Buffer.concat([head.subarray(0,segment),
-    Buffer.from('1853806701ffffffffffffff','hex'), info.raw, trackList.raw]);
+    Buffer.from('1853806701ffffffffffffff','hex'), info.raw, entries]);
   return {...index, cues, subtitleOffsets, header, end};
 }
 
@@ -283,7 +347,11 @@ export function mediaWindow(buffer, index, start, end) {
           first = false;
         }
       } else if (b.track === index.audio) {
-        if (b.time < start-0.20 || b.time >= end+0.10) continue;
+        // Matroska stores presentation times before subtracting CodecDelay.
+        // Preserve laced packets as a unit, including their leading frames.
+        const time = b.time - index.audioDelay;
+        const preRoll = b.laced ? Math.max(1,index.audioPreRoll) : index.audioPreRoll;
+        if (time < start-preRoll || time >= end+0.10) continue;
         audio = true;
       } else continue;
       need(++count <= 65536, 'too many media blocks');

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use synctv_core::models::UserId;
 use synctv_core::provider::{
     AlistListRequest, AlistMeRequest, AlistProvider, AlistSearchRequest, ExecutionControl,
-    ProviderAccessService,
+    ProviderAccessService, ProviderError,
 };
 use synctv_proto::providers::alist::{
     BindInfo, FileItem, GetBindsResponse, GetMeRequest, GetMeResponse, ListRequest, ListResponse,
@@ -60,6 +60,18 @@ impl AlistApiImpl {
         server_id: &str,
         request_context: Option<&ExecutionControl>,
     ) -> Result<(String, String, Option<String>), synctv_core::provider::ProviderError> {
+        if AlistProvider::is_shared_server(server_id) {
+            let access = self
+                .provider
+                .shared_browse_access(
+                    *caller_user_id,
+                    server_id,
+                    self.access_service.as_ref(),
+                    request_context,
+                )
+                .await?;
+            return Ok((access.host, access.token, None));
+        }
         let access = self
             .access_service
             .alist_access(*caller_user_id, server_id, None, request_context)
@@ -133,6 +145,7 @@ impl AlistApiImpl {
         let server_id = req.server_id.clone();
         let path = req.path.clone();
         let password = req.password.clone();
+        let shared = validate_browse(&server_id, &path, &password)?;
         let (host, token, credential_instance_name) = self
             .resolve_credentials(caller_user_id, &req.server_id, request_context)
             .await?;
@@ -158,7 +171,8 @@ impl AlistApiImpl {
                 effective_instance_name.as_deref(),
                 request_context,
             )
-            .await?;
+            .await
+            .map_err(|error| browse_error(shared, error))?;
 
         let content: Vec<FileItem> = resp
             .content
@@ -170,16 +184,16 @@ impl AlistApiImpl {
                     size: item.size,
                     is_dir: item.is_dir,
                     modified: item.modified,
-                    sign: item.sign,
-                    thumb: item.thumb,
+                    sign: if shared { String::new() } else { item.sign },
+                    thumb: if shared { String::new() } else { item.thumb },
                     r#type: item.item_type,
-                    source: Some(alist_source(
+                    source: alist_source(
                         &server_id,
                         &item_path,
                         &password,
                         item.is_dir,
                         effective_instance_name.as_deref(),
-                    )),
+                    ),
                 }
             })
             .collect();
@@ -187,13 +201,13 @@ impl AlistApiImpl {
         Ok(ListResponse {
             content,
             total: resp.total,
-            source: Some(alist_source(
+            source: alist_source(
                 &server_id,
                 &path,
                 &password,
                 true,
                 effective_instance_name.as_deref(),
-            )),
+            ),
         })
     }
 
@@ -212,6 +226,7 @@ impl AlistApiImpl {
 
         let server_id = req.server_id.clone();
         let password = req.password.clone();
+        let shared = validate_browse(&server_id, &req.parent, &password)?;
         let (host, token, credential_instance_name) = self
             .resolve_credentials(caller_user_id, &req.server_id, request_context)
             .await?;
@@ -238,7 +253,8 @@ impl AlistApiImpl {
                 effective_instance_name.as_deref(),
                 request_context,
             )
-            .await?;
+            .await
+            .map_err(|error| browse_error(shared, error))?;
 
         let content = resp
             .content
@@ -251,13 +267,13 @@ impl AlistApiImpl {
                     is_dir: item.is_dir,
                     size: item.size,
                     r#type: item.item_type,
-                    source: Some(alist_source(
+                    source: alist_source(
                         &server_id,
                         &item_path,
                         &password,
                         item.is_dir,
                         effective_instance_name.as_deref(),
-                    )),
+                    ),
                 }
             })
             .collect();
@@ -284,11 +300,20 @@ impl AlistApiImpl {
         )?;
 
         let me_req = AlistMeRequest { host, token };
+        let shared = AlistProvider::is_shared_server(&req.server_id);
 
         let resp = self
             .provider
             .me_with_context(me_req, effective_instance_name.as_deref(), request_context)
-            .await?;
+            .await
+            .map_err(|error| browse_error(shared, error))?;
+
+        if shared {
+            return Ok(GetMeResponse {
+                username: "百度网盘".into(),
+                base_path: "/".into(),
+            });
+        }
 
         Ok(GetMeResponse {
             username: resp.username,
@@ -359,6 +384,24 @@ impl AlistApiImpl {
     }
 }
 
+fn validate_browse(server_id: &str, path: &str, password: &str) -> Result<bool, ProviderError> {
+    let shared = AlistProvider::is_shared_server(server_id);
+    if shared && (!AlistProvider::is_shared_path(path) || !password.is_empty()) {
+        return Err(ProviderError::InvalidConfig(
+            "Invalid shared AList path".into(),
+        ));
+    }
+    Ok(shared)
+}
+
+fn browse_error(shared: bool, error: ProviderError) -> ProviderError {
+    if shared {
+        ProviderError::ApiError("Shared AList request failed".into())
+    } else {
+        error
+    }
+}
+
 fn join_path(parent: &str, name: &str) -> String {
     let parent = parent.trim_end_matches('/');
     if parent.is_empty() {
@@ -374,9 +417,23 @@ fn alist_source(
     password: &str,
     playlist: bool,
     provider_instance_name: Option<&str>,
-) -> synctv_proto::providers::common::DiscoveredSource {
+) -> Option<synctv_proto::providers::common::DiscoveredSource> {
+    if AlistProvider::is_shared_server(server_id) {
+        if playlist || !AlistProvider::is_shared_media_path(path) {
+            return None;
+        }
+        return Some(discovered_media(
+            media_source_config::Provider::Alist(AlistMediaSourceConfig {
+                server_id: server_id.to_string(),
+                path: path.to_string(),
+                password: None,
+                proxy_mode: synctv_proto::source_config::PlaybackProxyMode::Only as i32,
+            }),
+            None,
+        ));
+    }
     let password = (!password.is_empty()).then(|| password.to_string());
-    if playlist {
+    Some(if playlist {
         discovered_playlist(
             playlist_source_config::Provider::Alist(AlistPlaylistSourceConfig {
                 server_id: server_id.to_string(),
@@ -396,7 +453,7 @@ fn alist_source(
             }),
             provider_instance_name,
         )
-    }
+    })
 }
 
 #[cfg(test)]
@@ -445,6 +502,46 @@ mod tests {
             Arc::new(provider.with_credential_repo(credential_repo)),
             runtime,
         ))
+    }
+
+    #[test]
+    fn shared_alist_discovery_exposes_only_proxy_files() -> TestResult {
+        use synctv_proto::providers::common::discovered_source::SourceConfig;
+        use synctv_proto::source_config::{PlaybackProxyMode, media_source_config::Provider};
+        let alias = "violet-baidu-room_3";
+        assert!(super::alist_source(alias, "/", "", true, None).is_none());
+        assert!(super::alist_source(alias, "/dir.mkv", "", true, None).is_none());
+        assert!(super::alist_source(alias, "/private.txt", "", false, None).is_none());
+        assert!(super::alist_source("own", "/", "", true, None).is_some());
+        let selected = super::alist_source(alias, "/file.mkv", "unused", false, Some("unused"))
+            .ok_or_else(|| test_error("missing shared selection"))?;
+        assert!(selected.provider_instance_name.is_empty());
+        let Some(SourceConfig::Media(media)) = selected.source_config else {
+            return Err(test_error("expected static media"));
+        };
+        let Some(Provider::Alist(file)) = media.provider else {
+            return Err(test_error("expected AList media"));
+        };
+        assert_eq!(file.server_id, alias);
+        assert_eq!(file.path, "/file.mkv");
+        assert!(file.password.is_none());
+        assert_eq!(file.proxy_mode, PlaybackProxyMode::Only as i32);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_alist_browse_rejects_traversal_passwords_and_private_diagnostics() {
+        let alias = "violet-baidu-room_3";
+        assert!(matches!(super::validate_browse(alias, "/", ""), Ok(true)));
+        assert!(super::validate_browse(alias, "/a/../b", "").is_err());
+        assert!(super::validate_browse(alias, "/a", "secret").is_err());
+        assert!(matches!(
+            super::validate_browse("personal", "/a", "secret"),
+            Ok(false)
+        ));
+        let error =
+            super::browse_error(true, ProviderError::NetworkError("private details".into()));
+        assert!(!error.to_string().contains("private details"));
     }
 
     #[test]

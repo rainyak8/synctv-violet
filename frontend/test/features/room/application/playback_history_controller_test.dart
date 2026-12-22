@@ -170,6 +170,10 @@ final class _ListCall {
 }
 
 final class _FakeRoomPlaybackGateway implements RoomPlaybackGateway {
+  @override
+  Future<SyncTvPlaybackStatus?> refreshPlaybackSource(String roomId) =>
+      throw UnimplementedError();
+
   final List<client.ListPlaybackHistoryResponse> pages = [];
   final List<_ListCall> listCalls = [];
 

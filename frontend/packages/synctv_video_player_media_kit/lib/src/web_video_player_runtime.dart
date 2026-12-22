@@ -39,6 +39,7 @@ class WebVideoPlayerRuntime
         AdaptiveAudioTrackRuntime,
         EmbeddedSubtitleRuntime,
         AdaptiveVideoTrackRuntime,
+        VideoSharpeningRuntime,
         WebVideoPlayerOptionsRuntime,
         PictureInPictureRuntime {
   WebVideoPlayerRuntime(int textureId)
@@ -106,6 +107,8 @@ class WebVideoPlayerRuntime
   JSObject? _engine;
   WebPlaybackEngine? _engineKind;
   bool _mkvHls = false;
+  bool _sharpeningEnabled = true;
+  web.SVGSVGElement? _sharpeningSvg;
   bool _initialized = false;
   bool _buffering = false;
   bool _disposed = false;
@@ -154,6 +157,57 @@ class WebVideoPlayerRuntime
   bool get hasActiveEngineForTesting => _engine != null;
 
   @override
+  bool get sharpeningAvailable => _mkvHls && !_disposed;
+
+  @override
+  bool get sharpeningEnabled => _sharpeningEnabled;
+
+  @override
+  set sharpeningEnabled(bool enabled) {
+    if (!sharpeningAvailable) return;
+    _sharpeningEnabled = enabled;
+    _updateSharpening();
+  }
+
+  void _updateSharpening() {
+    if (!sharpeningAvailable || !_sharpeningEnabled) {
+      if (_sharpeningSvg != null) {
+        _video.style.removeProperty('filter');
+        _sharpeningSvg?.remove();
+        _sharpeningSvg = null;
+      }
+      return;
+    }
+    if (_sharpeningSvg != null) return;
+    final body = web.document.body;
+    if (body == null) return;
+    final id = '$_viewType-sharpen';
+    final kernel = web.SVGFEConvolveMatrixElement()
+      ..setAttribute('order', '3')
+      ..setAttribute('kernelMatrix', '0 -0.1 0 -0.1 1.4 -0.1 0 -0.1 0')
+      ..setAttribute('divisor', '1')
+      ..setAttribute('edgeMode', 'duplicate')
+      ..setAttribute('preserveAlpha', 'true');
+    final filter = web.SVGFilterElement()
+      ..id = id
+      ..setAttribute('x', '0%')
+      ..setAttribute('y', '0%')
+      ..setAttribute('width', '100%')
+      ..setAttribute('height', '100%')
+      ..setAttribute('color-interpolation-filters', 'sRGB')
+      ..appendChild(kernel);
+    final svg = web.SVGSVGElement()
+      ..setAttribute('width', '0')
+      ..setAttribute('height', '0')
+      ..setAttribute('aria-hidden', 'true')
+      ..style.position = 'absolute'
+      ..appendChild(filter);
+    body.appendChild(svg);
+    _sharpeningSvg = svg;
+    _video.style.filter = 'url(#$id)';
+  }
+
+  @override
   Duration get position => Duration(
     milliseconds: (_video.currentTime * Duration.millisecondsPerSecond).round(),
   );
@@ -184,6 +238,7 @@ class WebVideoPlayerRuntime
         uri.path.contains('/api/violet-mkv/v1/') &&
         globalContext.has('MediaSource') &&
         web.MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E, mp4a.40.2"');
+    _updateSharpening();
     final engine = selectWebPlaybackEngine(
       transport: transport,
       nativeHls: !_mkvHls &&
@@ -232,8 +287,23 @@ class WebVideoPlayerRuntime
       'lowLatencyMode': !_mkvHls,
       'backBufferLength': _mkvHls ? 24 : 60,
       if (_mkvHls) ...{
-        'maxBufferLength': 12,
-        'maxMaxBufferLength': 24,
+          'maxBufferLength': 60,
+          'maxMaxBufferLength': 90,
+          // hls.js uses this byte target to extend the 60s buffer up to 90s.
+          'maxBufferSize': 48 * 1024 * 1024,
+        // A cold range read and audio conversion happen before the first
+        // response byte. Avoid restarting that work after just ten seconds.
+        for (final policy in ['manifestLoadPolicy', 'playlistLoadPolicy', 'fragLoadPolicy'])
+          policy: {
+            'default': {
+              // The master may need a cold head read and a trailing MKV
+              // index. Let the server finish it before starting a duplicate.
+              'maxTimeToFirstByteMs': policy == 'playlistLoadPolicy' ? 60000 : 145000,
+              'maxLoadTimeMs': policy == 'playlistLoadPolicy' ? 75000 : 180000,
+              'timeoutRetry': {'maxNumRetry': 1, 'retryDelayMs': 500, 'maxRetryDelayMs': 1000},
+              'errorRetry': {'maxNumRetry': 2, 'retryDelayMs': 1000, 'maxRetryDelayMs': 4000},
+            },
+          },
       },
     }.jsify();
     final hls = constructor.callAsConstructor<JSObject>(config);
@@ -929,7 +999,8 @@ class WebVideoPlayerRuntime
 
   void _scheduleInitializationTimeout() {
     _initializationTimeoutTimer?.cancel();
-    _initializationTimeoutTimer = Timer(const Duration(seconds: 15), () {
+    final timeout = Duration(seconds: _mkvHls ? 190 : 15);
+    _initializationTimeoutTimer = Timer(timeout, () {
       if (_initialized || _disposed) return;
       reportOpenError(
         PlatformException(
@@ -1114,6 +1185,7 @@ class WebVideoPlayerRuntime
     _engine = null;
     _engineKind = null;
     _mkvHls = false;
+    _updateSharpening();
     _engineCallbacks.clear();
     if (engine != null) {
       switch (engineKind) {

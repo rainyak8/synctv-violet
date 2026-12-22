@@ -3,6 +3,8 @@ import test from 'node:test';
 import {createServer} from 'node:http';
 import {once} from 'node:events';
 import {open} from 'node:fs/promises';
+import {setTimeout as delay} from 'node:timers/promises';
+import {readIndex} from './index.mjs';
 import {createHandler} from './service.mjs';
 
 const input=process.env.MKV_FIXTURE;
@@ -37,20 +39,117 @@ test('an origin without exact Range support fails closed',async t=>{
   assert.equal((await fetch(front+prefix+'master.m3u8'+path)).status,502);
 });
 
+test('a transient 503 retries only the same range once and honors denial',async t=>{
+  const responses=[503,403,503,503,429];
+  const calls=[];
+  const origin=await listen(t,(req,res)=>{
+    calls.push([req.url,req.headers.range]);
+    res.writeHead(responses.shift() ?? 500).end();
+  });
+  const front=await listen(t,createHandler(origin));
+  for(const status of [403,503,429]) {
+    assert.equal((await fetch(front+prefix+'master.m3u8'+path)).status,status);
+  }
+  assert.deepEqual(calls,Array(5).fill([path,'bytes=0-0']));
+});
+
+// Playlists need the Matroska index only. Put Chinese last so truncating
+// the advertised tracks would also drop the preferred language.
+function subtitleIndex(count) {
+  function el(hex,...parts) {
+    const data=Buffer.concat(parts.map(p=>Buffer.isBuffer(p)?p:Buffer.from(p)));
+    const size=Buffer.alloc(2);
+    size.writeUInt16BE(0x4000+data.length);
+    return Buffer.concat([Buffer.from(hex,'hex'),size,data]);
+  }
+  const duration=Buffer.alloc(8);
+  duration.writeDoubleBE(4000);
+  const info=el('1549a966',el('4489',duration));
+  const track=(id,type,codec,extra)=>el('ae',el('d7',[id]),el('83',[type]),el('86',codec),extra);
+  const tracks=el('1654ae6b',
+    track(1,1,'V_MPEG4/ISO/AVC',el('63a2',[1,100,0,31])),
+    track(2,2,'A_EAC3',el('e1',el('9f',[6]))),
+    ...Array.from({length:count},(_,i)=>
+      track(i+3,17,'S_TEXT/UTF8',el('22b59c',i===count-1?'zho':'eng'))));
+  const offset=Buffer.alloc(2);
+  const cues=()=>el('1c53bb6b',el('bb',el('b3',[0]),el('b7',el('f7',[1]),el('f1',offset))));
+  offset.writeUInt16BE(info.length+tracks.length+cues().length);
+  return Buffer.concat([el('1a45dfa3',el('4282','matroska')),
+    el('18538067',info,tracks,cues(),el('1f43b675',el('e7',[0])))]);
+}
+
+for (const count of [27,32,33]) {
+  test(`HLS subtitle track limit: ${count} text tracks`,async t=>{
+    const data=subtitleIndex(count);
+    const origin=await listen(t,(req,res)=>{
+      const [,a,b]=/^bytes=(\d+)-(\d+)$/.exec(req.headers.range).map(Number);
+      res.writeHead(206,{'Content-Range':`bytes ${a}-${b}/${data.length}`}).end(data.subarray(a,b+1));
+    });
+    const front=await listen(t,createHandler(origin));
+    const get=name=>fetch(front+prefix+name+path);
+    const response=await get('master.m3u8');
+    assert.equal(response.status,200);
+    const master=await response.text();
+    const subs=master.split('\n').filter(line=>line.startsWith('#EXT-X-MEDIA:TYPE=SUBTITLES'));
+    assert.equal(subs.length,Math.min(count,32));
+    const last=count+2;
+    const preferred=subs.filter(line=>line.includes('DEFAULT=YES'));
+    assert.equal(preferred.length,1);
+    assert.match(preferred[0],/LANGUAGE="zh"/);
+    assert(preferred[0].includes(`URI="${prefix}cc-${last}.m3u8${path}"`));
+    const playlist=await get(`cc-${last}.m3u8`);
+    assert.equal(playlist.status,200);
+    assert((await playlist.text()).includes(`${prefix}s-${last}-0.vtt${path}`));
+  });
+}
+
 test('cold 600 s seek, one worker per segment, permissions on cache hits', {skip:!input}, async t=>{
   const f=await open(input);
   t.after(()=>f.close());
   const {size}=await f.stat();
   let access=true, total=0, probes=0;
-  const events=[];
+  let stall=-1, active=0, peak=0;
+  const events=[], reads=[];
+  async function slice(a,z){
+    const data=Buffer.alloc(z-a);
+    assert.equal((await f.read(data,0,data.length,a)).bytesRead,data.length);
+    return data;
+  }
+  const {cues,end}=await readIndex(slice,size);
+  const at=i=>cues[i]?.offset ?? end;
+  // Segment 149 needs clusters 148..150. Compare the exact intervals,
+  // including both cluster cuts and provider boundaries, in any arrival order.
+  function checkReads(limit,until=151){
+    const expected=[];
+    function span(a,z){
+      for(let p=(Math.floor(a/limit)+1)*limit;p<z;p+=limit){
+        expected.push([a,p]);
+        a=p;
+      }
+      expected.push([a,z]);
+    }
+    span(0,65536);
+    for(let i=148;i<until;i++) span(at(i),at(i+1));
+    span(end,size);
+    assert.deepEqual(reads.slice().sort(([a],[b])=>a-b),expected);
+  }
   const origin=await listen(t,async (req,res)=>{
-    if (!access || req.url!==path) return res.writeHead(403).end();
+    if (!access || req.url!==path) {
+      assert.equal(req.headers.range,'bytes=0-0');
+      return res.writeHead(403).end();
+    }
     assert.equal(req.headers.authorization,undefined);
     assert.equal(req.headers.cookie,undefined);
     const [,a,b]=/^bytes=(\d+)-(\d+)$/.exec(req.headers.range).map(Number);
     if (!a && !b) probes++;
-    const data=Buffer.alloc(b-a+1);
-    assert.equal((await f.read(data,0,data.length,a)).bytesRead,data.length);
+    else reads.push([a,b+1]);
+    if(stall>=0 && a>=at(148) && a<end){
+      peak=Math.max(peak,++active);
+      res.once('close',()=>active--);
+      if(a===stall) return; // Let the actual job timeout abort this request.
+      await delay(20);
+    }
+    const data=await slice(a,b+1);
     total+=data.length;
     res.writeHead(206,{'Content-Range':`bytes ${a}-${b}/${size}`});
     res.end(data);
@@ -73,13 +172,65 @@ test('cold 600 s seek, one worker per segment, permissions on cache hits', {skip
     assert.equal(r.headers.get('content-type'),'video/mp2t');
     assert.match(r.headers.get('cache-control'),/no-store/);
   }
-  assert.deepEqual(await pair[0].arrayBuffer(),await pair[1].arrayBuffer());
+  const segment=await pair[0].arrayBuffer();
+  assert.deepEqual(segment,await pair[1].arrayBuffer());
   assert.equal(events.length,1);
   assert.equal(events[0].start,596.596);
   assert.equal(events[0].end,600.6);
   assert(total<size*0.03);
   assert.equal(probes,5);
+  checkReads(128<<10);
   t.diagnostic(JSON.stringify({size,metadata,coldSeekBytes:total,probes,job:events[0]}));
+  await t.test('small provider ranges reassemble the same cold segment',async t=>{
+    const rangeBytes=65536;
+    assert(reads.some(([a,z])=>z-a>rangeBytes));
+    reads.length=0;
+    // A separate handler starts with empty index, byte and segment caches.
+    const limited=await listen(t,createHandler(origin,undefined,{rangeBytes}));
+    const response=await fetch(limited+prefix+'v-149.ts'+path);
+    assert.equal(response.status,200);
+    assert.deepEqual(await response.arrayBuffer(),segment);
+    checkReads(rangeBytes);
+  });
+  await t.test('a timed-out part is the only read on an authorized retry',async t=>{
+    reads.length=0;
+    const retry=await listen(t,createHandler(origin,undefined,{jobMs:1000}));
+    const request=()=>fetch(retry+prefix+'v-149.ts'+path);
+    stall=at(149);
+    assert.equal((await request()).status,504);
+    assert.equal(peak,4);
+    checkReads(128<<10);
+    const failed=reads.find(([a])=>a===stall);
+    reads.length=0;
+    stall=-1;
+    access=false;
+    assert.equal((await request()).status,403);
+    assert.deepEqual(reads,[]);
+    access=true;
+    const response=await request();
+    assert.equal(response.status,200);
+    assert.deepEqual(await response.arrayBuffer(),segment);
+    assert.deepEqual(reads,[failed]);
+  });
+  await t.test('idle preload reads just the next cluster and reuses it after authorization',async t=>{
+    reads.length=0;
+    const jobs=[];
+    const warm=await listen(t,createHandler(origin,e=>jobs.push(e.n ?? e.status),{preload:true}));
+    const request=n=>fetch(warm+prefix+'v-'+n+'.ts'+path);
+    assert.deepEqual(await (await request(149)).arrayBuffer(),segment);
+    await t.waitFor(()=>assert(reads.some(([,z])=>z===at(152))));
+    checkReads(128<<10,152);
+    assert.deepEqual(jobs,[149]);
+    access=false;
+    assert.equal((await request(150)).status,403);
+    access=true;
+    const next=await request(150);
+    assert.equal(next.status,200);
+    assert((await next.arrayBuffer()).byteLength>0);
+    await t.waitFor(()=>assert(reads.some(([,z])=>z===end)));
+    checkReads(128<<10,153);
+    assert.deepEqual(jobs,[149,403,150]);
+  });
   assert.equal((await get('v-153.ts')).status,404);
   assert.equal((await get('s-999-149.vtt')).status,404);
   assert.equal((await fetch(front+prefix+'v-149.ts'+path.replace('actor','other'))).status,403);
