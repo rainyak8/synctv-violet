@@ -1,0 +1,303 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use super::id::{RoomId, UserId};
+use super::permission::{Role as RoomRole, RoomPermission, RoomPermissionSet};
+use super::query::SortDirection;
+use super::room::RoomStatus;
+
+/// Repository-level options for admitting a user into a room membership row.
+#[derive(Debug, Clone)]
+pub struct AddMemberOptions {
+    /// Check if room is active
+    pub check_room_active: bool,
+    /// Check for duplicate membership
+    pub check_duplicate: bool,
+    /// Check max members limit
+    pub check_max_members: bool,
+    /// Maximum number of members allowed (0 = no limit)
+    pub max_members: u64,
+    /// Invalidate permission cache after adding
+    pub invalidate_cache: bool,
+}
+
+impl AddMemberOptions {
+    /// Set max members limit (enables the check)
+    #[must_use]
+    pub const fn with_max_members(mut self, max: u64) -> Self {
+        self.max_members = max;
+        self.check_max_members = true;
+        self
+    }
+}
+
+impl Default for AddMemberOptions {
+    fn default() -> Self {
+        Self {
+            check_room_active: true,
+            check_duplicate: true,
+            check_max_members: false,
+            max_members: 0,
+            invalidate_cache: true,
+        }
+    }
+}
+
+sort_field_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum RoomMemberListSortBy {
+        Username => { display: "username", sql: "u.username" },
+        Role => { display: "role", sql: "rm.role" },
+        JoinedAt => { display: "joined_at", sql: "rm.joined_at" },
+    }
+    default = JoinedAt;
+    error = "Unknown room member list sort field";
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomMemberListQuery {
+    pub pagination: super::pagination::PageParams,
+    pub search: Option<String>,
+    pub role: Option<RoomRole>,
+    pub is_online: Option<bool>,
+    #[serde(default)]
+    pub sort_by: RoomMemberListSortBy,
+    #[serde(default)]
+    pub sort_direction: SortDirection,
+}
+
+impl Default for RoomMemberListQuery {
+    fn default() -> Self {
+        Self {
+            pagination: super::pagination::PageParams::default(),
+            search: None,
+            role: None,
+            is_online: None,
+            sort_by: RoomMemberListSortBy::JoinedAt,
+            sort_direction: SortDirection::Asc,
+        }
+    }
+}
+
+sort_field_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum MyRoomListSortBy {
+        Frequent => { display: "frequent", sql: "rm.visit_count" },
+        LastVisitedAt => {
+            display: "last_visited_at",
+            sql: "rm.last_visited_at"
+        },
+        Name => { display: "name", sql: "r.name" },
+        CreatedAt => { display: "created_at", sql: "r.created_at" },
+        UpdatedAt => { display: "updated_at", sql: "r.updated_at" },
+        LastActivityAt => {
+            display: "last_activity_at",
+            sql: "r.last_activity_at"
+        },
+        JoinedAt => { display: "joined_at", sql: "rm.joined_at" },
+    }
+    default = Frequent;
+    error = "Unknown related room list field";
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MyRoomRelation {
+    #[default]
+    All,
+    Created,
+    Participating,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MyRoomListQuery {
+    pub pagination: super::pagination::PageParams,
+    pub search: Option<String>,
+    pub status: Option<RoomStatus>,
+    #[serde(default)]
+    pub is_banned: Option<bool>,
+    #[serde(default)]
+    pub relation: MyRoomRelation,
+    #[serde(default)]
+    pub sort_by: MyRoomListSortBy,
+    #[serde(default)]
+    pub sort_direction: SortDirection,
+}
+
+impl Default for MyRoomListQuery {
+    fn default() -> Self {
+        Self {
+            pagination: super::pagination::PageParams::default(),
+            search: None,
+            status: None,
+            is_banned: None,
+            relation: MyRoomRelation::All,
+            sort_by: MyRoomListSortBy::Frequent,
+            sort_direction: SortDirection::Desc,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomMember {
+    pub room_id: RoomId,
+    pub user_id: UserId,
+    pub role: RoomRole,
+    pub added_permissions: u64,
+    pub removed_permissions: u64,
+    pub admin_added_permissions: u64,
+    pub admin_removed_permissions: u64,
+    pub remark_name: String,
+    pub display_tag: String,
+    pub joined_at: DateTime<Utc>,
+    pub version: i64,
+}
+
+impl RoomMember {
+    #[must_use]
+    pub fn new(room_id: RoomId, user_id: UserId, role: RoomRole) -> Self {
+        Self {
+            room_id,
+            user_id,
+            role,
+            added_permissions: 0,
+            removed_permissions: 0,
+            admin_added_permissions: 0,
+            admin_removed_permissions: 0,
+            remark_name: String::new(),
+            display_tag: String::new(),
+            joined_at: crate::SystemClock.now(),
+            version: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn effective_permissions(
+        &self,
+        role_default: RoomPermissionSet,
+    ) -> RoomPermissionSet {
+        RoomPermissionSet(self.role.effective_bits(
+            role_default.0,
+            self.added_permissions,
+            self.removed_permissions,
+            self.admin_added_permissions,
+            self.admin_removed_permissions,
+        ))
+    }
+
+    #[must_use]
+    pub const fn has_permission(
+        &self,
+        permission: RoomPermission,
+        role_default: RoomPermissionSet,
+    ) -> bool {
+        self.effective_permissions(role_default).has(permission)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomMemberWithUser {
+    pub room_id: RoomId,
+    pub user_id: UserId,
+    pub username: String,
+    pub role: RoomRole,
+    pub added_permissions: u64,
+    pub removed_permissions: u64,
+    pub admin_added_permissions: u64,
+    pub admin_removed_permissions: u64,
+    pub remark_name: String,
+    pub display_tag: String,
+    pub joined_at: DateTime<Utc>,
+    pub is_online: bool,
+}
+
+impl RoomMemberWithUser {
+    #[must_use]
+    pub fn effective_permissions(&self, role_default: RoomPermissionSet) -> RoomPermissionSet {
+        RoomPermissionSet(self.role.effective_bits(
+            role_default.0,
+            self.added_permissions,
+            self.removed_permissions,
+            self.admin_added_permissions,
+            self.admin_removed_permissions,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{
+        RoomAdminPermissionBits, RoomGuestPermissionBits, RoomMemberPermissionBits,
+    };
+
+    fn test_member(role: RoomRole) -> RoomMember {
+        RoomMember::new(RoomId::expect_positive(1), UserId::expect_positive(1), role)
+    }
+
+    #[test]
+    fn test_creator_always_has_all_permissions() {
+        let member = test_member(RoomRole::Creator);
+        let result = member.effective_permissions(RoomPermissionSet::empty());
+        assert_eq!(result.0, RoomPermissionSet::all().0);
+    }
+
+    #[test]
+    fn test_member_with_added_permissions() {
+        let mut member = test_member(RoomRole::Member);
+        member.added_permissions = RoomMemberPermissionBits::USE_VOICE_CHAT;
+        let default = RoomPermissionSet::default_member();
+        let result = member.effective_permissions(default);
+        assert!(result.has(crate::models::RoomPermission::USE_VOICE_CHAT));
+        assert!(result.has(crate::models::RoomPermission::SEND_CHAT_MESSAGES));
+    }
+
+    #[test]
+    fn test_member_with_removed_permissions() {
+        let mut member = test_member(RoomRole::Member);
+        member.removed_permissions = RoomMemberPermissionBits::SEND_CHAT_MESSAGES;
+        let default = RoomPermissionSet::default_member();
+        let result = member.effective_permissions(default);
+        assert!(!result.has(crate::models::RoomPermission::SEND_CHAT_MESSAGES));
+        assert!(result.has(crate::models::RoomPermission::MANAGE_OWN_MEDIA));
+    }
+
+    #[test]
+    fn test_admin_uses_admin_overrides() {
+        let mut member = test_member(RoomRole::Admin);
+        member.admin_added_permissions = RoomAdminPermissionBits::CONTROL_PLAYBACK_STATE;
+        member.admin_removed_permissions = RoomAdminPermissionBits::REMOVE_MEMBERS;
+        let default = RoomPermissionSet::default_member();
+        let result = member.effective_permissions(default);
+        assert!(result.has(crate::models::RoomPermission::CONTROL_PLAYBACK_STATE));
+        assert!(!result.has(crate::models::RoomPermission::REMOVE_MEMBERS));
+    }
+
+    #[test]
+    fn test_guest_rejects_added_chat() {
+        let mut member = test_member(RoomRole::Guest);
+        member.added_permissions = RoomMemberPermissionBits::SEND_CHAT_MESSAGES;
+        let default = RoomPermissionSet::default_guest();
+        let result = member.effective_permissions(default);
+        assert!(!result.has(crate::models::RoomPermission::SEND_CHAT_MESSAGES));
+        assert!(!result.has(crate::models::RoomPermission::BROWSE_LIBRARY));
+    }
+
+    #[test]
+    fn test_guest_accepts_guest_assignable_override() {
+        let mut member = test_member(RoomRole::Guest);
+        member.added_permissions = RoomGuestPermissionBits::USE_VOICE_CHAT;
+        let default = RoomPermissionSet::default_guest();
+        let result = member.effective_permissions(default);
+        assert!(result.has(crate::models::RoomPermission::USE_VOICE_CHAT));
+    }
+
+    #[test]
+    fn test_room_member_list_sort_by_as_sql() {
+        assert_eq!(RoomMemberListSortBy::JoinedAt.as_sql(), "rm.joined_at");
+        assert_eq!(RoomMemberListSortBy::Username.as_sql(), "u.username");
+        assert_eq!(RoomMemberListSortBy::Role.as_sql(), "rm.role");
+    }
+}

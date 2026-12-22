@@ -1,0 +1,29 @@
+target/
+target-*/
+**/target/
+**/**.local
+**/**.local.*
+.DS_Store
+.idea/
+.vscode/
+.claude/
+.tmp/
+logs/
+.dev-data/
+/.serena
+
+# Secrets and configuration
+*.pem
+*.key
+.env
+.env.postgres
+.env.redis
+.env.synctv
+synctv.yaml
+
+# Local Web UI source/build overrides
+synctv-web-ui/web-ui.local.toml
+synctv-web-ui/dist/*
+!synctv-web-ui/dist/.gitkeep
+
+AGENTS.md

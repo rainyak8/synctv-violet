@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO room_creation_requests (\n                requested_by, name, description, category_id, settings_payload, is_public, status, requested_at\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)\n            RETURNING id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "room_creation_requests",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text",
+        "Int8",
+        "Jsonb",
+        "Bool",
+        "Int2"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "38bc88534a0e6b03068792b88d42f7c062e088ba44d92e8f2a57435e8cefb7ba"
+}

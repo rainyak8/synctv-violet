@@ -1,0 +1,340 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      native-build-mode:
+        description: Use "skip" when the caller already builds release artifacts.
+        required: false
+        type: string
+        default: all
+
+permissions:
+  contents: read
+
+concurrency:
+  # Keep this group distinct from callers of the reusable workflow. GitHub
+  # treats concurrency group names as case-insensitive.
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: "3.47.9"
+  NODE_VERSION: "24"
+  PROTOC_VERSION: "35.1"
+  RUST_VERSION: "1.98.0"
+
+jobs:
+  quality:
+    name: Format, analyze, generate, and test
+    runs-on: ubuntu-24.04
+    # The full VM suite plus the browser-platform batch together can exceed
+    # 35 minutes on a cold-cache runner; keep enough headroom that slow
+    # runners finish instead of being cancelled mid-suite (a recent run
+    # needed 44m54s).
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        run: bash tool/ci/install_linux_build_dependencies.sh
+
+      - name: Set up build toolchain
+        uses: ./.github/actions/setup-build
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          rust-version: ${{ env.RUST_VERSION }}
+
+      - name: Set up Protobuf compiler
+        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+        with:
+          # install-action represents protoc 35.1 with its semver-compatible 3.35.1 alias.
+          tool: protoc@3.${{ env.PROTOC_VERSION }}
+          fallback: none
+
+      - name: Resolve Darwin Passkey package dependencies
+        working-directory: packages/passkeys_darwin
+        run: flutter pub get
+
+      - name: Install Dart Protobuf generator
+        run: |
+          test "$(protoc --version)" = "libprotoc $PROTOC_VERSION"
+          dart pub global activate protoc_plugin 25.0.0
+
+      - name: Check Dart formatting
+        run: dart format --output=none --set-exit-if-changed lib test tool packages
+
+      - name: Set up Node.js for Web runtime tests
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Test Web bootstrap, service worker and P2P bridge
+        run: node --test tool/web_bootstrap_test.mjs tool/web_service_worker_test.mjs tool/web_p2p_bridge_test.mjs
+
+      - name: Test browser and native-generated provider verification
+        env:
+          GEETEST_NATIVE_HTML: ${{ runner.temp }}/synctv-geetest.html
+        run: |
+          dart run tool/export_geetest_html.dart "$GEETEST_NATIVE_HTML"
+          node --test tool/provider_verification_test.mjs tool/native_provider_verification_test.mjs
+
+      - name: Check bundled UI font coverage
+        run: |
+          python3 -m venv build/font-tools
+          build/font-tools/bin/pip install fonttools==4.61.1
+          build/font-tools/bin/python tool/subset_ui_font.py --check
+
+      - name: Check automation scripts
+        run: |
+          find tool -type f -name '*.sh' -print0 | xargs -0 bash -n
+          find tool -type f -name '*.sh' -print0 | xargs -0 shellcheck
+
+      - name: Check GitHub Actions workflows
+        uses: raven-actions/actionlint@3d39aea434753780c3b3d4a1a31c854b4dbf49d7 # v2.2.0
+        with:
+          version: 1.7.12
+
+      - name: Analyze Dart and Flutter code
+        run: dart analyze --fatal-infos
+
+      - name: Run Flutter tests
+        run: flutter test
+
+      - name: Verify Android OAuth timeout contract
+        run: >-
+          flutter test
+          --dart-define=SYNCTV_OAUTH2_APP_LINK_ORIGIN=https://example.test
+          test/features/auth/infrastructure/oauth2_android_timeout_test.dart
+
+      - name: Run browser-platform test suites
+        run: >-
+          flutter test --platform chrome
+          test/contracts/room_permission_bits_test.dart
+          test/contracts/playback_client_profile_web_test.dart
+          test/features/auth/infrastructure/oauth2_web_callback_session_test.dart
+          test/features/media_p2p/infrastructure/p2p_media_engine_web_test.dart
+          test/features/media_playback/web_engine_loader_web_test.dart
+          test/features/media_playback/web_playback_runtime_web_test.dart
+          test/features/media_playback/web_video_mount_web_test.dart
+          test/features/media_playback/web_video_runtime_direct_test.dart
+          test/features/providers/infrastructure/desktop_web_verification_client_web_test.dart
+          test/features/voice/infrastructure/voice_cleanup_web_test.dart
+          test/features/voice/infrastructure/voice_remote_audio_playback_web_test.dart
+          test/packages/synctv_video_player_media_kit/web_video_player_runtime_test.dart
+
+      - name: Run Darwin Passkey package tests
+        working-directory: packages/passkeys_darwin
+        run: flutter test
+
+      - name: Run OPAQUE native tests
+        run: cargo test --locked --manifest-path packages/synctv_opaque/Cargo.toml
+
+      - name: Run WebTransport native tests
+        run: cargo test --locked --manifest-path packages/synctv_webtransport/Cargo.toml
+
+      - name: Verify generated localization and protobuf code
+        run: |
+          flutter gen-l10n
+          bash tool/generate_proto.sh
+          git diff --exit-code -- lib/l10n lib/src/generated
+
+  android-native:
+    name: Android native release
+    if: >-
+      inputs.native-build-mode != 'skip' &&
+      (github.event_name != 'push' ||
+      github.ref_name == github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Set up build toolchain
+        uses: ./.github/actions/setup-build
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          rust-version: ${{ env.RUST_VERSION }}
+          rust-targets: aarch64-linux-android
+
+      - name: Configure Android release plugins
+        # Work around flutter/flutter#169336 for --no-pub release builds.
+        run: flutter build apk --config-only
+
+      - name: Build Android release
+        run: >-
+          flutter build apk
+          --release
+          --no-pub
+          --target-platform android-arm64
+          --split-debug-info build/symbols/ci-android-arm64
+
+      - name: Verify Android manifest and launcher icon
+        run: bash tool/ci/verify_android_artifact.sh build/app/outputs/flutter-apk/app-release.apk
+
+  linux-native:
+    name: Linux ${{ matrix.architecture }} native release
+    if: >-
+      inputs.native-build-mode != 'skip' &&
+      (github.event_name != 'push' ||
+      github.ref_name == github.event.repository.default_branch)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: x64
+            runner: ubuntu-24.04
+            flutter-architecture: x64
+            flutter-target: linux-x64
+            rust-target: x86_64-unknown-linux-gnu
+          - architecture: arm64
+            runner: ubuntu-24.04-arm
+            flutter-architecture: arm64
+            flutter-target: linux-arm64
+            rust-target: aarch64-unknown-linux-gnu
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        run: bash tool/ci/install_linux_build_dependencies.sh
+
+      - name: Set up build toolchain
+        uses: ./.github/actions/setup-build
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          flutter-architecture: ${{ matrix.flutter-architecture }}
+          rust-version: ${{ env.RUST_VERSION }}
+          rust-targets: ${{ matrix.rust-target }}
+
+      - name: Build and package Linux release
+        run: |
+          flutter build linux \
+            --release \
+            --no-pub \
+            --target-platform "${{ matrix.flutter-target }}" \
+            --split-debug-info "build/symbols/linux-${{ matrix.architecture }}"
+          bash tool/ci/strip_linux_release.sh
+          bash tool/ci/package_release.sh linux \
+            "${{ matrix.architecture }}" "0.0.0+0-ci" dist
+          test -f "dist/SyncTV-0.0.0+0-ci-linux-${{ matrix.architecture }}.deb"
+
+  windows-native:
+    name: Windows x64 native release
+    if: >-
+      inputs.native-build-mode != 'skip' &&
+      (github.event_name != 'push' ||
+      github.ref_name == github.event.repository.default_branch)
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Enable long paths
+        shell: pwsh
+        run: git config --system core.longpaths true
+
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up build toolchain
+        uses: ./.github/actions/setup-build
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          flutter-architecture: x64
+          rust-version: ${{ env.RUST_VERSION }}
+          rust-targets: x86_64-pc-windows-msvc
+
+      - name: Build and package Windows release
+        shell: pwsh
+        run: |
+          flutter build windows `
+            --release `
+            --no-pub `
+            --split-debug-info build/symbols/windows-x64
+          ./tool/ci/verify_windows_architecture.ps1 -Architecture x64
+          ./tool/ci/package_release.ps1 `
+            -Version "0.0.0+0-ci" `
+            -Architecture x64 `
+            -OutputDirectory dist `
+            -RepositoryUrl "${{ github.server_url }}/${{ github.repository }}"
+
+  apple-native:
+    name: Apple native releases
+    if: >-
+      inputs.native-build-mode != 'skip' &&
+      (github.event_name != 'push' ||
+      github.ref_name == github.event.repository.default_branch)
+    runs-on: macos-26
+    timeout-minutes: 75
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up build toolchain
+        uses: ./.github/actions/setup-build
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          flutter-architecture: arm64
+          rust-version: ${{ env.RUST_VERSION }}
+          rust-targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios
+
+      - name: Set up Node.js for macOS packaging
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install macOS packaging dependencies
+        run: npm ci --prefix tool/ci/macos-dmg
+
+      - name: Build and package macOS release
+        run: |
+          flutter build macos \
+            --release \
+            --no-pub \
+            --dart-define SYNCTV_NATIVE_APPLE_SIGN_IN=false \
+            --split-debug-info build/symbols/macos-universal
+          bash tool/ci/verify_macos_architecture.sh \
+            build/macos/Build/Products/Release/SyncTV.app universal
+          bash tool/ci/package_release.sh macos universal "0.0.0+0-ci" dist/macos
+
+      - name: Build and package unsigned iOS release
+        run: |
+          bash tool/ci/verify_apple_app_icon.sh
+          flutter build ios \
+            --release \
+            --no-pub \
+            --no-codesign \
+            --split-debug-info build/symbols/ios-arm64
+          bash tool/ci/verify_apple_private_apis.sh \
+            build/ios/iphoneos/Runner.app
+          bash tool/ci/package_release.sh ios arm64 "0.0.0+0-ci" dist/ios

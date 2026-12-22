@@ -1,0 +1,1408 @@
+use async_trait::async_trait;
+use dashmap::DashMap;
+use futures::stream::{FuturesUnordered, StreamExt};
+use parking_lot::Mutex;
+use std::borrow::Borrow;
+use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+use synctv_core::{
+    RedisConnectionRuntime,
+    models::{RealtimeActor, RoomId},
+};
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+
+/// Timeout for delivering critical events to slow consumers.
+/// Critical events (kick, ban, room deletion) use a bounded wait instead of
+/// fire-and-forget spawn to ensure they are reliably delivered before the
+/// connection is closed.
+const CRITICAL_EVENT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+use super::runtime::RoomMessageRuntime;
+use super::{RealtimeEvent, SharedRealtimeEvent};
+
+/// Notification about room lifecycle changes (first subscriber / last unsubscribe).
+///
+/// Sent to the Redis Pub/Sub subscriber task so it can dynamically subscribe/unsubscribe
+/// to specific room channels instead of using a global `psubscribe("synctv:room:*")`.
+#[derive(Debug, Clone)]
+pub enum RoomLifecycleEvent {
+    /// First subscriber joined this room on the local node.
+    RoomActivated(RoomId),
+    /// Last subscriber left this room on the local node.
+    RoomDeactivated(RoomId),
+}
+
+/// Capacity for the room lifecycle broadcast channel.
+/// Large enough to avoid drops during room churn; events are small.
+const LIFECYCLE_CHANNEL_CAPACITY: usize = 1024;
+
+static PERSIST_REDIS_SUBSCRIPTION_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r"
+        local room_key = KEYS[1]
+        local conn_key = KEYS[2]
+        local room_index_key = KEYS[3]
+        local connection_id = ARGV[1]
+        local actor = ARGV[2]
+        local room_id = ARGV[3]
+        local ttl_secs = tonumber(ARGV[4])
+
+        redis.call('HSET', room_key, connection_id, actor)
+        redis.call('EXPIRE', room_key, ttl_secs)
+        redis.call('SADD', room_index_key, room_key)
+        redis.call('EXPIRE', room_index_key, ttl_secs)
+        redis.call('SET', conn_key, room_id, 'EX', ttl_secs)
+        return 1
+        ",
+    )
+});
+
+static CLEANUP_REDIS_SUBSCRIPTION_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r"
+        local room_key = KEYS[1]
+        local conn_key = KEYS[2]
+        local room_index_key = KEYS[3]
+        local connection_id = ARGV[1]
+
+        redis.call('HDEL', room_key, connection_id)
+        local remaining = redis.call('HLEN', room_key)
+        if remaining == 0 then
+            redis.call('DEL', room_key)
+            redis.call('SREM', room_index_key, room_key)
+        end
+        redis.call('DEL', conn_key)
+        return remaining
+        ",
+    )
+});
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ConnectionId(String);
+
+impl ConnectionId {
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl fmt::Display for ConnectionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<String> for ConnectionId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for ConnectionId {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl AsRef<str> for ConnectionId {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::ops::Deref for ConnectionId {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl Borrow<str> for ConnectionId {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+/// Capacity for per-subscriber message channels.
+/// Must be large enough to absorb bursts of playback state updates (seek, pause,
+/// play) without dropping critical synchronization messages.
+const SUBSCRIBER_CHANNEL_CAPACITY: usize = 512;
+
+/// Number of consecutive drops before automatically disconnecting a slow subscriber.
+/// Set higher to tolerate transient bursts (e.g., rapid seek operations) without
+/// prematurely disconnecting clients on slower networks.
+const MAX_CONSECUTIVE_DROPS: u32 = 50;
+const ROOM_INDEX_DIRECTORY_KEY_SUFFIX: &str = "room_hub:room_index";
+
+const fn requires_reliable_target_delivery(event: &RealtimeEvent) -> bool {
+    event.is_critical()
+        || matches!(
+            event,
+            RealtimeEvent::WebRTCVoiceSignaling { .. } | RealtimeEvent::WebRTCMediaSignaling { .. }
+        )
+}
+
+async fn run_room_hub_redis_op<T, F>(
+    timeout: Duration,
+    operation: &str,
+    future: F,
+) -> Result<T, String>
+where
+    F: Future<Output = redis::RedisResult<T>>,
+{
+    match tokio::time::timeout(timeout, future).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(format!("Redis {operation} failed: {error}")),
+        Err(_) => Err(format!(
+            "Redis {operation} timed out after {}ms",
+            timeout.as_millis()
+        )),
+    }
+}
+
+fn ttl_refresh_interval_secs(ttl_secs: i64) -> u64 {
+    let refresh_secs = ttl_secs.saturating_mul(2).div_euclid(5).clamp(30, 120);
+    u64::try_from(refresh_secs).unwrap_or(30)
+}
+
+fn ttl_secs_unsigned(ttl_secs: i64) -> u64 {
+    ttl_secs.max(0).cast_unsigned()
+}
+
+async fn deliver_reliable_event(
+    sender: mpsc::Sender<SharedRealtimeEvent>,
+    event: SharedRealtimeEvent,
+    room_id: RoomId,
+    connection_id: ConnectionId,
+) -> ReliableDeliveryOutcome {
+    let event_type = event.event_type().to_string();
+    match tokio::time::timeout(CRITICAL_EVENT_SEND_TIMEOUT, sender.send(event)).await {
+        Ok(Ok(())) => ReliableDeliveryOutcome::Delivered,
+        Ok(Err(e)) => {
+            warn!(
+                room_id = %room_id,
+                connection_id = %connection_id,
+                event_type = %event_type,
+                "Failed to deliver reliable event (channel closed): {e}"
+            );
+            ReliableDeliveryOutcome::Closed
+        }
+        Err(_) => {
+            warn!(
+                room_id = %room_id,
+                connection_id = %connection_id,
+                event_type = %event_type,
+                timeout_secs = CRITICAL_EVENT_SEND_TIMEOUT.as_secs(),
+                "Reliable event delivery timed out"
+            );
+            ReliableDeliveryOutcome::TimedOut
+        }
+    }
+}
+
+enum ReliableDeliveryOutcome {
+    Delivered,
+    Closed,
+    TimedOut,
+}
+
+fn try_spawn<F>(future: F) -> Option<JoinHandle<F::Output>>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::runtime::Handle::try_current()
+        .map(|handle| handle.spawn(future))
+        .ok()
+}
+
+/// Subscriber information
+#[derive(Debug)]
+pub struct Subscriber {
+    pub connection_id: ConnectionId,
+    pub actor: RealtimeActor,
+    pub sender: mpsc::Sender<SharedRealtimeEvent>,
+    /// Consecutive message drops due to a full channel
+    consecutive_drops: Arc<AtomicU32>,
+}
+
+impl Clone for Subscriber {
+    fn clone(&self) -> Self {
+        Self {
+            connection_id: self.connection_id.clone(),
+            actor: self.actor.clone(),
+            sender: self.sender.clone(),
+            consecutive_drops: self.consecutive_drops.clone(),
+        }
+    }
+}
+
+enum TargetedDelivery {
+    Delivered,
+    Dropped,
+    Closed(ConnectionId),
+    Retry {
+        sender: mpsc::Sender<SharedRealtimeEvent>,
+        event: SharedRealtimeEvent,
+        room_id: RoomId,
+        connection_id: ConnectionId,
+    },
+}
+
+/// In-memory hub for routing messages to connected clients in rooms
+/// This handles local message distribution (single node)
+///
+/// With Redis configured, subscription state is persisted for cross-replica visibility
+/// and recovery after restarts. Local DashMaps serve as a fast cache.
+#[derive(Clone)]
+pub struct RoomMessageHub {
+    /// Map of `room_id` -> subscribers indexed by connection_id (local cache)
+    rooms: Arc<DashMap<RoomId, HashMap<ConnectionId, Subscriber>>>,
+
+    /// Map of `connection_id` -> (`room_id`, actor) for cleanup (local cache)
+    connections: Arc<DashMap<ConnectionId, (RoomId, RealtimeActor)>>,
+
+    /// Self-reference for background critical-event deliveries, set by
+    /// [`Self::new_shared`]; hubs constructed bare degrade to delivering
+    /// without timeout eviction.
+    weak_self: std::sync::OnceLock<std::sync::Weak<Self>>,
+
+    /// Broadcast sender for room lifecycle events (first join / last leave).
+    /// The Redis Pub/Sub subscriber task listens on a receiver to dynamically
+    /// subscribe/unsubscribe to specific room channels.
+    lifecycle_tx: broadcast::Sender<RoomLifecycleEvent>,
+
+    /// Optional Redis connection for distributed subscription state.
+    /// When present, subscription relationships are persisted to Redis for
+    /// cross-replica visibility and recovery. When absent, operates local-only.
+    redis_conn: Option<Arc<dyn RedisConnectionRuntime>>,
+
+    /// Key prefix for Redis keys (e.g., "synctv:")
+    redis_key_prefix: String,
+
+    /// TTL in seconds for Redis subscription keys.
+    /// Acts as a crash-safety mechanism: if a node crashes without unsubscribing,
+    /// the stale keys will expire after this duration instead of accumulating forever.
+    /// Refreshed on each subscribe operation. Default: 300 seconds (5 minutes).
+    redis_key_ttl_secs: i64,
+
+    /// Cancellation token for the auto-spawned TTL refresh background task.
+    /// Replaced on restart so a hub can shut down and start again cleanly.
+    ttl_refresh_cancel: Arc<Mutex<tokio_util::sync::CancellationToken>>,
+
+    /// Guards idempotent startup of Redis-backed background tasks.
+    background_tasks_started: Arc<AtomicBool>,
+    ttl_refresh_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+}
+
+impl std::fmt::Debug for RoomMessageHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoomMessageHub")
+            .field("rooms", &self.rooms.len())
+            .field("connections", &self.connections.len())
+            .field("redis_enabled", &self.redis_conn.is_some())
+            .field("redis_key_prefix", &self.redis_key_prefix)
+            .field("redis_key_ttl_secs", &self.redis_key_ttl_secs)
+            .finish()
+    }
+}
+
+impl RoomMessageHub {
+    fn room_key(&self, room_id: &RoomId) -> String {
+        format!("{}room_hub:room:{room_id}", self.redis_key_prefix)
+    }
+
+    fn room_key_prefix(&self) -> String {
+        format!("{}room_hub:room:", self.redis_key_prefix)
+    }
+
+    fn conn_key(&self, connection_id: &str) -> String {
+        format!("{}room_hub:conn:{}", self.redis_key_prefix, connection_id)
+    }
+
+    fn room_index_directory_key(&self) -> String {
+        format!(
+            "{}{}",
+            self.redis_key_prefix, ROOM_INDEX_DIRECTORY_KEY_SUFFIX
+        )
+    }
+
+    fn remaining_shutdown_budget(deadline: tokio::time::Instant) -> Duration {
+        deadline.saturating_duration_since(tokio::time::Instant::now())
+    }
+
+    async fn await_shutdown_handle(
+        task_name: &'static str,
+        timeout: Duration,
+        mut handle: JoinHandle<()>,
+    ) {
+        if timeout.is_zero() {
+            warn!(
+                task = task_name,
+                "RoomMessageHub shutdown budget exhausted before task stopped; aborting immediately"
+            );
+            handle.abort();
+            match handle.await {
+                Ok(()) => {}
+                Err(error) if error.is_cancelled() => {}
+                Err(error) => {
+                    warn!(
+                        task = task_name,
+                        error = %error,
+                        "RoomMessageHub background task returned join error after immediate abort"
+                    );
+                }
+            }
+            return;
+        }
+
+        match tokio::time::timeout(timeout, &mut handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) if error.is_cancelled() => {}
+            Ok(Err(error)) => {
+                warn!(
+                    task = task_name,
+                    error = %error,
+                    "RoomMessageHub background task ended with join error during shutdown"
+                );
+            }
+            Err(_) => {
+                warn!(
+                    task = task_name,
+                    timeout_secs = timeout.as_secs(),
+                    "RoomMessageHub background task did not stop before shutdown timeout; aborting"
+                );
+                handle.abort();
+                match handle.await {
+                    Ok(()) => {}
+                    Err(error) if error.is_cancelled() => {}
+                    Err(error) => {
+                        warn!(
+                            task = task_name,
+                            error = %error,
+                            "RoomMessageHub background task returned join error after timeout abort"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Create a new `RoomMessageHub`
+    #[must_use]
+    pub fn new() -> Self {
+        let (lifecycle_tx, _) = broadcast::channel(LIFECYCLE_CHANNEL_CAPACITY);
+        Self {
+            rooms: Arc::new(DashMap::new()),
+            connections: Arc::new(DashMap::new()),
+            lifecycle_tx,
+            redis_conn: None,
+            redis_key_prefix: String::new(),
+            redis_key_ttl_secs: 180, // 3 minutes default
+            ttl_refresh_cancel: Arc::new(Mutex::new(tokio_util::sync::CancellationToken::new())),
+            background_tasks_started: Arc::new(AtomicBool::new(false)),
+            ttl_refresh_handle: Arc::new(Mutex::new(None)),
+            weak_self: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Creates the hub wrapped in an `Arc` with its self-reference
+    /// initialized, enabling critical-event background deliveries to evict
+    /// subscribers that time out (see [`Self::broadcast_critical_spawned`]).
+    #[must_use]
+    pub fn new_shared() -> Arc<Self> {
+        Self::new().into_shared()
+    }
+
+    /// Wraps a configured hub in an `Arc` with its self-reference
+    /// initialized (see [`Self::new_shared`]).
+    #[must_use]
+    pub fn into_shared(self) -> Arc<Self> {
+        let hub = Arc::new(self);
+        let _ = hub.weak_self.set(Arc::downgrade(&hub));
+        hub
+    }
+
+    /// Build a room message hub from an optional shared runtime.
+    ///
+    /// When no shared runtime is provided, the hub stays local-only.
+    #[must_use]
+    pub(crate) fn from_redis_runtime(
+        redis_runtime: Option<Arc<dyn RedisConnectionRuntime>>,
+        key_prefix: &str,
+    ) -> Self {
+        if let Some(redis_runtime) = redis_runtime {
+            Self::new_with_redis_runtime(redis_runtime, key_prefix)
+        } else {
+            Self::new()
+        }
+    }
+
+    /// Enable distributed subscription state via Redis.
+    ///
+    /// When Redis is configured, subscription relationships are persisted to Redis
+    /// for cross-replica visibility and recovery after restarts. Local DashMaps
+    /// remain as a fast cache for message routing.
+    ///
+    /// Automatically spawns a TTL refresh task at 40% of
+    /// `redis_key_ttl_secs` to prevent active subscription keys from expiring.
+    /// The task is cancelled when `shutdown()` is called.
+    #[must_use]
+    pub(crate) fn new_with_redis_runtime(
+        conn: Arc<dyn RedisConnectionRuntime>,
+        key_prefix: &str,
+    ) -> Self {
+        let mut hub = Self::new();
+        hub.redis_conn = Some(conn);
+        hub.redis_key_prefix = key_prefix.to_string();
+        hub.start();
+        hub
+    }
+
+    async fn redis_conn_clone(
+        &self,
+        operation: &str,
+    ) -> Result<Option<redis::aio::ConnectionManager>, String> {
+        let Some(conn) = &self.redis_conn else {
+            return Ok(None);
+        };
+        match tokio::time::timeout(conn.operation_timeout(), conn.snapshot()).await {
+            Ok(Ok(snapshot)) => Ok(Some(snapshot)),
+            Ok(Err(error)) => Err(format!(
+                "Redis {operation} connection snapshot failed: {error}"
+            )),
+            Err(_) => Err(format!(
+                "Redis {operation} connection snapshot timed out after {}ms",
+                conn.operation_timeout().as_millis()
+            )),
+        }
+    }
+
+    fn redis_operation_timeout(&self) -> Duration {
+        self.redis_conn.as_ref().map_or(
+            synctv_core::resilience::timeout::REDIS_OPERATION_TIMEOUT,
+            |conn| conn.operation_timeout(),
+        )
+    }
+
+    async fn redis_op<T, F>(&self, operation: &str, future: F) -> Result<T, String>
+    where
+        F: Future<Output = redis::RedisResult<T>>,
+    {
+        run_room_hub_redis_op(self.redis_operation_timeout(), operation, future).await
+    }
+
+    async fn persist_redis_subscription(
+        &self,
+        room_id: &RoomId,
+        actor: &RealtimeActor,
+        connection_id: &ConnectionId,
+    ) -> Result<(), String> {
+        let Some(mut conn_clone) = self.redis_conn_clone("persist room subscription").await? else {
+            return Ok(());
+        };
+
+        let room_key = self.room_key(room_id);
+        let conn_key = self.conn_key(connection_id.as_str());
+        let room_index_directory_key = self.room_index_directory_key();
+        let ttl_secs = self.redis_key_ttl_secs;
+
+        let actor = serde_json::to_string(actor)
+            .map_err(|error| format!("Failed to serialize realtime actor: {error}"))?;
+        self.redis_op(
+            "persist room subscription atomically",
+            PERSIST_REDIS_SUBSCRIPTION_SCRIPT
+                .key(&room_key)
+                .key(&conn_key)
+                .key(&room_index_directory_key)
+                .arg(connection_id.as_str())
+                .arg(actor)
+                .arg(room_id.get())
+                .arg(ttl_secs_unsigned(ttl_secs))
+                .invoke_async::<i64>(&mut conn_clone),
+        )
+        .await
+        .map_err(|e| format!("Failed to persist room subscription to Redis: {e}"))?;
+
+        Ok(())
+    }
+
+    /// Start Redis-backed background tasks if Redis is configured and a Tokio runtime exists.
+    ///
+    /// Safe to call multiple times. When called without a Tokio runtime, no
+    /// tasks are started and the hub remains usable; the next call from within
+    /// an async runtime will start the tasks.
+    pub fn start(&self) {
+        if self.redis_conn.is_none() {
+            return;
+        }
+
+        if self.background_tasks_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
+        if tokio::runtime::Handle::try_current().is_err() {
+            self.background_tasks_started
+                .store(false, Ordering::Release);
+            warn!(
+                "RoomMessageHub::start() called without Tokio runtime; deferring background task startup"
+            );
+            return;
+        }
+
+        let ttl_cancel = {
+            let mut cancel = self.ttl_refresh_cancel.lock();
+            if cancel.is_cancelled() {
+                *cancel = tokio_util::sync::CancellationToken::new();
+            }
+            cancel.clone()
+        };
+        // Use 40% of TTL as the refresh interval (at most 120s, at least 30s)
+        let refresh_interval_secs = ttl_refresh_interval_secs(self.redis_key_ttl_secs);
+        let Some(ttl_handle) =
+            self.spawn_ttl_refresh_task(Duration::from_secs(refresh_interval_secs), ttl_cancel)
+        else {
+            self.background_tasks_started
+                .store(false, Ordering::Release);
+            warn!(
+                "RoomMessageHub TTL refresh task spawn failed; background tasks were not started"
+            );
+            return;
+        };
+
+        *self.ttl_refresh_handle.lock() = Some(ttl_handle);
+    }
+
+    /// Cancel the auto-spawned TTL refresh task and wait for it to exit.
+    pub async fn shutdown(&self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        self.ttl_refresh_cancel.lock().cancel();
+
+        let ttl_handle = self.ttl_refresh_handle.lock().take();
+        if let Some(handle) = ttl_handle {
+            Self::await_shutdown_handle(
+                "ttl refresh",
+                Self::remaining_shutdown_budget(deadline),
+                handle,
+            )
+            .await;
+        }
+        self.background_tasks_started
+            .store(false, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn background_shutdown_requested(&self) -> bool {
+        self.ttl_refresh_cancel.lock().is_cancelled()
+    }
+
+    /// Subscribe to room lifecycle events (room activated / deactivated).
+    /// Used by the Redis Pub/Sub subscriber task.
+    #[must_use]
+    pub fn subscribe_lifecycle(&self) -> broadcast::Receiver<RoomLifecycleEvent> {
+        self.lifecycle_tx.subscribe()
+    }
+
+    fn publish_lifecycle_event(&self, event: &RoomLifecycleEvent) {
+        match self.lifecycle_tx.send(event.clone()) {
+            Ok(_) => {}
+            Err(_) => {
+                debug!(
+                    event = ?event,
+                    "room lifecycle event published with no active subscribers"
+                );
+            }
+        }
+    }
+
+    /// Subscribe a client to room events.
+    ///
+    /// Returns a receiver for messages.
+    ///
+    /// With Redis configured, persists the subscription relationship for cross-replica
+    /// visibility and recovery. Redis-backed subscriptions fail closed when the
+    /// shared state write is unavailable so a successful join is visible to peers.
+    pub async fn subscribe(
+        &self,
+        room_id: RoomId,
+        actor: RealtimeActor,
+        connection_id: ConnectionId,
+    ) -> crate::Result<mpsc::Receiver<SharedRealtimeEvent>> {
+        self.start();
+        let (tx, rx) = mpsc::channel(SUBSCRIBER_CHANNEL_CAPACITY);
+
+        let subscriber = Subscriber {
+            connection_id: connection_id.clone(),
+            actor: actor.clone(),
+            sender: tx,
+            consecutive_drops: Arc::new(AtomicU32::new(0)),
+        };
+
+        // Atomically check-and-insert using DashMap's entry API.
+        // This avoids the TOCTOU race between `contains_key` + `entry().or_default()`
+        // where two concurrent subscribes could both see the room as new.
+        let is_new_room = match self.rooms.entry(room_id) {
+            dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                entry.get_mut().insert(connection_id.clone(), subscriber);
+                false
+            }
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                let mut map = HashMap::new();
+                map.insert(connection_id.clone(), subscriber);
+                entry.insert(map);
+                true
+            }
+        };
+
+        // Track connection for cleanup
+        self.connections
+            .insert(connection_id.clone(), (room_id, actor.clone()));
+
+        if let Err(e) = self
+            .persist_redis_subscription(&room_id, &actor, &connection_id)
+            .await
+        {
+            self.rollback_local_subscription(&room_id, &connection_id);
+            return Err(crate::error::Error::Redis(e));
+        }
+
+        if is_new_room {
+            self.publish_lifecycle_event(&RoomLifecycleEvent::RoomActivated(room_id));
+        }
+
+        info!(
+            room_id = %room_id,
+            actor = %actor,
+            connection_id = %connection_id,
+            "Client subscribed to room"
+        );
+
+        Ok(rx)
+    }
+
+    fn rollback_local_subscription(&self, room_id: &RoomId, connection_id: &str) {
+        self.connections.remove(connection_id);
+        if let Some(mut subscribers) = self.rooms.get_mut(room_id) {
+            subscribers.remove(connection_id);
+            drop(subscribers);
+        }
+        self.rooms
+            .remove_if(room_id, |_, subscribers| subscribers.is_empty());
+    }
+
+    /// Unsubscribe a client from room events
+    ///
+    /// Removes subscription from both local cache and Redis (if configured).
+    pub fn unsubscribe(&self, connection_id: &str) {
+        if let Some((removed_connection_id, (room_id, actor))) =
+            self.connections.remove(connection_id)
+        {
+            let mut room_deactivated = false;
+
+            // Remove the subscriber by connection_id (O(1) HashMap lookup).
+            // We must drop the RefMut before calling remove_if, since both
+            // acquire the same shard lock and would deadlock.
+            if let Some(mut subscribers) = self.rooms.get_mut(&room_id) {
+                subscribers.remove(connection_id);
+                drop(subscribers);
+            }
+
+            // Atomically remove the room entry only if it's still empty.
+            // If a concurrent subscribe added a new subscriber between the
+            // retain and this call, the entry won't be empty and won't be removed.
+            if self
+                .rooms
+                .remove_if(&room_id, |_, subscribers| subscribers.is_empty())
+                .is_some()
+            {
+                room_deactivated = true;
+                debug!(room_id = %room_id, "Room has no more subscribers, removed");
+            }
+
+            self.schedule_redis_cleanup(&removed_connection_id, room_id);
+
+            if room_deactivated {
+                self.publish_lifecycle_event(&RoomLifecycleEvent::RoomDeactivated(room_id));
+            }
+
+            info!(
+                room_id = %room_id,
+                actor = %actor,
+                connection_id = %connection_id,
+                "Client unsubscribed from room"
+            );
+        } else {
+            debug!(
+                connection_id = %connection_id,
+                "Attempted to unsubscribe unknown connection"
+            );
+        }
+    }
+
+    /// Broadcast an event to all subscribers in a room.
+    ///
+    /// Subscribers that fail to receive messages for `MAX_CONSECUTIVE_DROPS`
+    /// consecutive broadcasts are automatically disconnected to prevent
+    /// unbounded backpressure from a single slow client.
+    ///
+    /// This synchronous path is non-blocking. Call [`Self::broadcast_reliably`]
+    /// for critical events that must wait for subscriber queue space before
+    /// destructive follow-up work continues.
+    pub fn broadcast(&self, room_id: &RoomId, event: &RealtimeEvent) -> usize {
+        let mut sent_count = 0;
+        let mut failed_connections = Vec::new();
+        let shared_event = Arc::new(event.clone());
+
+        // LOCK ORDERING: Acquire `rooms` read guard in a scoped block. The guard
+        // MUST be dropped before calling `unsubscribe()`, which acquires write
+        // guards on both `rooms` (via `get_mut` / `remove_if`) and `connections`.
+        // Holding the read guard across the `unsubscribe` call would deadlock on
+        // the same DashMap shard.
+        {
+            let subscribers_guard = self.rooms.get(room_id);
+            if let Some(subscribers) = &subscribers_guard {
+                failed_connections.reserve(subscribers.len());
+                for subscriber in subscribers.values() {
+                    match subscriber.sender.try_send(Arc::clone(&shared_event)) {
+                        Ok(()) => {
+                            // Reset consecutive drop counter on successful send
+                            subscriber.consecutive_drops.store(0, Ordering::Relaxed);
+                            sent_count += 1;
+                            debug!(
+                                room_id = %room_id,
+                                actor = %subscriber.actor,
+                                connection_id = %subscriber.connection_id,
+                                event_type = %event.event_type(),
+                                "Event sent to client"
+                            );
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            let drops =
+                                subscriber.consecutive_drops.fetch_add(1, Ordering::Relaxed) + 1;
+                            if drops >= MAX_CONSECUTIVE_DROPS {
+                                warn!(
+                                    room_id = %room_id,
+                                    actor = %subscriber.actor,
+                                    connection_id = %subscriber.connection_id,
+                                    consecutive_drops = drops,
+                                    "Disconnecting persistently slow subscriber after {} consecutive drops",
+                                    MAX_CONSECUTIVE_DROPS
+                                );
+                                failed_connections.push(subscriber.connection_id.clone());
+                            } else {
+                                warn!(
+                                    room_id = %room_id,
+                                    actor = %subscriber.actor,
+                                    connection_id = %subscriber.connection_id,
+                                    event_type = %event.event_type(),
+                                    consecutive_drops = drops,
+                                    "Subscriber channel full, dropping event for slow consumer"
+                                );
+                            }
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            warn!(
+                                room_id = %room_id,
+                                actor = %subscriber.actor,
+                                connection_id = %subscriber.connection_id,
+                                "Subscriber channel closed, marking for cleanup"
+                            );
+                            failed_connections.push(subscriber.connection_id.clone());
+                        }
+                    }
+                }
+            }
+            // `subscribers_guard` (rooms read guard) is explicitly dropped here
+            // before the cleanup loop below.
+        }
+
+        // Clean up failed/slow connections (rooms read guard already dropped above)
+        for conn_id in failed_connections {
+            self.unsubscribe(&conn_id);
+        }
+
+        if sent_count > 0 {
+            debug!(
+                room_id = %room_id,
+                sent_count = sent_count,
+                event_type = %event.event_type(),
+                "Event broadcast complete"
+            );
+        }
+
+        sent_count
+    }
+
+    /// Broadcast an event to all subscribers in a room and await reliable
+    /// delivery for critical events whose senders must remain alive until the
+    /// message is queued.
+    ///
+    /// This is used for destructive follow-up actions such as `RoomDeleted`,
+    /// where callers need to know that critical notifications were either
+    /// queued or timed out before they tear down the room state.
+    pub async fn broadcast_reliably(&self, room_id: &RoomId, event: RealtimeEvent) -> usize {
+        let mut sent_count = 0;
+        let mut failed_connections = Vec::new();
+        let is_critical = event.is_critical();
+        let shared_event = Arc::new(event);
+        let mut reliable_deliveries = FuturesUnordered::new();
+
+        {
+            let subscribers_guard = self.rooms.get(room_id);
+            if let Some(subscribers) = &subscribers_guard {
+                failed_connections.reserve(subscribers.len());
+                for subscriber in subscribers.values() {
+                    match subscriber.sender.try_send(Arc::clone(&shared_event)) {
+                        Ok(()) => {
+                            subscriber.consecutive_drops.store(0, Ordering::Relaxed);
+                            sent_count += 1;
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            if is_critical {
+                                let sender = subscriber.sender.clone();
+                                let event = Arc::clone(&shared_event);
+                                let room_id = *room_id;
+                                let connection_id = subscriber.connection_id.clone();
+                                reliable_deliveries.push(async move {
+                                    let outcome = deliver_reliable_event(
+                                        sender,
+                                        event,
+                                        room_id,
+                                        connection_id.clone(),
+                                    )
+                                    .await;
+                                    (connection_id, outcome)
+                                });
+                            } else {
+                                let drops =
+                                    subscriber.consecutive_drops.fetch_add(1, Ordering::Relaxed)
+                                        + 1;
+                                if drops >= MAX_CONSECUTIVE_DROPS {
+                                    failed_connections.push(subscriber.connection_id.clone());
+                                }
+                            }
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            failed_connections.push(subscriber.connection_id.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        while let Some((connection_id, delivery)) = reliable_deliveries.next().await {
+            match delivery {
+                ReliableDeliveryOutcome::Delivered => {
+                    sent_count += 1;
+                }
+                ReliableDeliveryOutcome::Closed | ReliableDeliveryOutcome::TimedOut => {
+                    failed_connections.push(connection_id);
+                }
+            }
+        }
+
+        for conn_id in failed_connections {
+            self.unsubscribe(&conn_id);
+        }
+
+        sent_count
+    }
+
+    /// Critical-event delivery for synchronous call sites: mirrors
+    /// [`Self::broadcast_reliably`]'s first pass, and for a full subscriber
+    /// queue spawns the same bounded wait (`CRITICAL_EVENT_SEND_TIMEOUT`) in a
+    /// background task instead of blocking the caller, so the sync
+    /// `broadcast`-style signatures can still honor the `is_critical`
+    /// must-not-be-silently-dropped contract. Timed-out or closed deliveries
+    /// evict the subscriber when the hub's self-reference is available
+    /// (see [`Self::new_shared`]).
+    ///
+    /// Returns the number of subscribers the event was immediately queued
+    /// for; background deliveries that succeed later are not counted.
+    pub fn broadcast_critical_spawned(&self, room_id: &RoomId, event: &RealtimeEvent) -> usize {
+        let mut sent_count = 0;
+        let shared_event = Arc::new(event.clone());
+        let weak_hub = self.weak_self.get().cloned();
+        // Closed receivers are collected and unsubscribed after the guard
+        // drops: `unsubscribe` takes the same shard's write lock, so calling
+        // it under this read guard self-deadlocks.
+        let mut closed_connections = Vec::new();
+
+        let subscribers_guard = self.rooms.get(room_id);
+        if let Some(subscribers) = &subscribers_guard {
+            for subscriber in subscribers.values() {
+                match subscriber.sender.try_send(Arc::clone(&shared_event)) {
+                    Ok(()) => {
+                        subscriber.consecutive_drops.store(0, Ordering::Relaxed);
+                        sent_count += 1;
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        let sender = subscriber.sender.clone();
+                        let event = Arc::clone(&shared_event);
+                        let room_id = *room_id;
+                        let connection_id = subscriber.connection_id.clone();
+                        let weak_hub = weak_hub.clone();
+                        tokio::spawn(async move {
+                            match deliver_reliable_event(
+                                sender,
+                                event,
+                                room_id,
+                                connection_id.clone(),
+                            )
+                            .await
+                            {
+                                ReliableDeliveryOutcome::Delivered => {}
+                                ReliableDeliveryOutcome::Closed
+                                | ReliableDeliveryOutcome::TimedOut => {
+                                    if let Some(hub) =
+                                        weak_hub.as_ref().and_then(std::sync::Weak::upgrade)
+                                    {
+                                        warn!(
+                                            connection_id = %connection_id,
+                                            "Disconnecting subscriber after critical background delivery failure"
+                                        );
+                                        hub.unsubscribe(&connection_id);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        closed_connections.push(subscriber.connection_id.clone());
+                    }
+                }
+            }
+        }
+        drop(subscribers_guard);
+
+        for connection_id in closed_connections {
+            self.unsubscribe(&connection_id);
+        }
+
+        sent_count
+    }
+
+    /// Broadcast an event to a specific connection in a room.
+    ///
+    /// Used for targeted delivery (e.g., WebRTC signaling to a specific peer).
+    /// Returns 1 if sent, 0 if the connection was not found or the channel was full.
+    pub async fn broadcast_to_connection(
+        &self,
+        room_id: &RoomId,
+        connection_id: &str,
+        event: RealtimeEvent,
+    ) -> usize {
+        let reliable_target_delivery = requires_reliable_target_delivery(&event);
+        let shared_event = Arc::new(event);
+        let delivery = self
+            .rooms
+            .get(room_id)
+            .and_then(|subscribers| {
+                subscribers.get(connection_id).map(|subscriber| {
+                    let event_type = shared_event.event_type().to_string();
+                    match subscriber.sender.try_send(Arc::clone(&shared_event)) {
+                        Ok(()) => {
+                            debug!(
+                                room_id = %room_id,
+                                connection_id = %connection_id,
+                                event_type = %event_type,
+                                "Event sent to specific connection"
+                            );
+                            TargetedDelivery::Delivered
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            if reliable_target_delivery {
+                                TargetedDelivery::Retry {
+                                    sender: subscriber.sender.clone(),
+                                    event: Arc::clone(&shared_event),
+                                    room_id: *room_id,
+                                    connection_id: subscriber.connection_id.clone(),
+                                }
+                            } else {
+                                warn!(
+                                    room_id = %room_id,
+                                    connection_id = %connection_id,
+                                    event_type = %event_type,
+                                    "Subscriber channel full, dropping targeted event"
+                                );
+                                TargetedDelivery::Dropped
+                            }
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            warn!(
+                                room_id = %room_id,
+                                connection_id = %connection_id,
+                                "Subscriber channel closed for targeted event"
+                            );
+                            TargetedDelivery::Closed(subscriber.connection_id.clone())
+                        }
+                    }
+                })
+            })
+            .unwrap_or(TargetedDelivery::Dropped);
+
+        match delivery {
+            TargetedDelivery::Delivered => 1,
+            TargetedDelivery::Dropped => 0,
+            TargetedDelivery::Closed(conn_id) => {
+                self.unsubscribe(&conn_id);
+                0
+            }
+            TargetedDelivery::Retry {
+                sender,
+                event,
+                room_id,
+                connection_id,
+            } => {
+                match deliver_reliable_event(sender, event, room_id, connection_id.clone()).await {
+                    ReliableDeliveryOutcome::Delivered => 1,
+                    ReliableDeliveryOutcome::Closed | ReliableDeliveryOutcome::TimedOut => {
+                        self.unsubscribe(connection_id.as_str());
+                        0
+                    }
+                }
+            }
+        }
+    }
+
+    /// Get the number of subscribers in a room
+    #[must_use]
+    pub fn subscriber_count(&self, room_id: &RoomId) -> usize {
+        self.rooms
+            .get(room_id)
+            .map_or(0, |subscribers| subscribers.len())
+    }
+
+    /// Get the number of active rooms
+    #[must_use]
+    pub fn room_count(&self) -> usize {
+        self.rooms.len()
+    }
+
+    /// Get all active room IDs (rooms with at least one local subscriber).
+    ///
+    /// This is local runtime state. Playback lifecycle schedulers use it as a
+    /// process-scoped input and rely on durable storage for duplicate-work
+    /// convergence when several nodes host subscribers for the same room.
+    #[must_use]
+    pub fn active_room_ids(&self) -> Vec<RoomId> {
+        self.rooms.iter().map(|entry| *entry.key()).collect()
+    }
+
+    /// Get total number of active connections
+    #[must_use]
+    pub fn connection_count(&self) -> usize {
+        self.connections.len()
+    }
+
+    /// Remove all subscribers for a room and clean up connection tracking.
+    ///
+    /// Used when a room is deleted on another replica: after broadcasting the
+    /// `RoomDeleted` event, the hub removes the room so senders are dropped and
+    /// WebSocket read loops terminate.
+    pub fn remove_room(&self, room_id: &RoomId) {
+        if let Some((_, subscribers)) = self.rooms.remove(room_id) {
+            let removed_subscribers: Vec<(ConnectionId, RoomId)> = subscribers
+                .values()
+                .map(|sub| {
+                    self.connections.remove(&sub.connection_id);
+                    (sub.connection_id.clone(), *room_id)
+                })
+                .collect();
+
+            for (connection_id, room_id) in &removed_subscribers {
+                self.schedule_redis_cleanup(connection_id, *room_id);
+            }
+            self.publish_lifecycle_event(&RoomLifecycleEvent::RoomDeactivated(*room_id));
+            info!(
+                room_id = %room_id,
+                removed_connections = subscribers.len(),
+                "Removed all subscribers for deleted room"
+            );
+        }
+    }
+
+    fn schedule_redis_cleanup(&self, connection_id: &ConnectionId, room_id: RoomId) {
+        let Some(redis_conn) = self.redis_conn.clone() else {
+            return;
+        };
+
+        let room_key = self.room_key(&room_id);
+        let conn_key = self.conn_key(connection_id.as_str());
+        let room_index_directory_key = self.room_index_directory_key();
+        let connection_id_for_log = connection_id.clone();
+        let room_id_for_log = room_id;
+        let redis_key_ttl_secs = self.redis_key_ttl_secs;
+        let cleanup_connection_id = connection_id.clone();
+
+        let cleanup_fut = async move {
+            let timeout = redis_conn.operation_timeout();
+            let mut conn_clone = match tokio::time::timeout(timeout, redis_conn.snapshot()).await {
+                Ok(Ok(conn)) => conn,
+                Ok(Err(error)) => {
+                    warn!(
+                        error = %error,
+                        "Failed to acquire Redis connection for scheduled room cleanup"
+                    );
+                    return;
+                }
+                Err(_) => {
+                    warn!(
+                        timeout_ms = timeout.as_millis(),
+                        "Timed out acquiring Redis connection for scheduled room cleanup"
+                    );
+                    return;
+                }
+            };
+            if let Err(e) = run_room_hub_redis_op(
+                timeout,
+                "cleanup room subscription atomically",
+                CLEANUP_REDIS_SUBSCRIPTION_SCRIPT
+                    .key(&room_key)
+                    .key(&conn_key)
+                    .key(&room_index_directory_key)
+                    .arg(cleanup_connection_id.as_str())
+                    .invoke_async::<i64>(&mut conn_clone),
+            )
+            .await
+            {
+                warn!(
+                    connection_id = %cleanup_connection_id,
+                    room_id = %room_id_for_log,
+                    ttl_secs = redis_key_ttl_secs,
+                    "Redis room cleanup failed; subscription keys will expire by TTL: {e}"
+                );
+            }
+        };
+
+        if try_spawn(cleanup_fut).is_none() {
+            warn!(
+                connection_id = %connection_id_for_log,
+                room_id = %room_id_for_log,
+                "No Tokio runtime available for Redis room cleanup; subscription keys will expire by TTL"
+            );
+        }
+    }
+
+    /// Get all subscribers in a room (for debugging/monitoring)
+    #[must_use]
+    pub fn get_room_subscribers(&self, room_id: &RoomId) -> Vec<(RealtimeActor, ConnectionId)> {
+        self.rooms.get(room_id).map_or_default(|subscribers| {
+            subscribers
+                .values()
+                .map(|sub| (sub.actor.clone(), sub.connection_id.clone()))
+                .collect()
+        })
+    }
+
+    /// Refresh TTLs on all active Redis subscription keys.
+    ///
+    /// Redis keys for room subscriptions (`room_hub:room:*`) and connection
+    /// mappings (`room_hub:conn:*`) are set with a TTL as a crash-safety
+    /// mechanism. Long-lived subscriptions can outlive this TTL if it is not
+    /// periodically refreshed, causing cross-replica visibility to silently
+    /// stop working.
+    async fn refresh_redis_key_ttls(&self) {
+        let mut conn = match self
+            .redis_conn_clone("refresh room subscription TTLs")
+            .await
+        {
+            Ok(Some(conn)) => conn,
+            Ok(None) => return,
+            Err(error) => {
+                warn!(
+                    error = %error,
+                    "Failed to acquire Redis connection for room subscription TTL refresh"
+                );
+                return;
+            }
+        };
+        let ttl_secs = self.redis_key_ttl_secs;
+
+        let mut keys_to_refresh = Vec::with_capacity(self.rooms.len() + 1);
+
+        // Collect room keys for all active rooms
+        for entry in self.rooms.iter() {
+            let room_key = self.room_key(entry.key());
+            keys_to_refresh.push(room_key);
+        }
+
+        if !self.rooms.is_empty() {
+            keys_to_refresh.push(self.room_index_directory_key());
+        }
+
+        // Collect connection keys for all active connections
+        for entry in self.connections.iter() {
+            let conn_key = self.conn_key(entry.key());
+            keys_to_refresh.push(conn_key);
+        }
+
+        if keys_to_refresh.is_empty() {
+            return;
+        }
+
+        let mut pipe = redis::pipe();
+        for key in &keys_to_refresh {
+            pipe.expire(key, ttl_secs).ignore();
+        }
+
+        if let Err(e) = self
+            .redis_op(
+                "refresh room_hub Redis key TTLs via pipeline",
+                pipe.query_async::<()>(&mut conn),
+            )
+            .await
+        {
+            warn!(
+                total_keys = keys_to_refresh.len(),
+                "Failed to refresh room_hub Redis key TTLs via pipeline: {e}"
+            );
+        } else {
+            debug!(
+                refreshed_keys = keys_to_refresh.len(),
+                "Refreshed TTLs on room_hub Redis subscription keys"
+            );
+        }
+    }
+
+    /// Spawn a background task that periodically refreshes TTLs on Redis
+    /// subscription keys to prevent them from expiring while subscriptions
+    /// are still active.
+    ///
+    /// The refresh interval should be less than half the TTL to ensure keys
+    /// are always refreshed before expiration.
+    #[must_use]
+    pub fn spawn_ttl_refresh_task(
+        &self,
+        interval: Duration,
+        cancel_token: tokio_util::sync::CancellationToken,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let hub = self.clone();
+        try_spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            // Skip the first immediate tick
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    () = cancel_token.cancelled() => {
+                        info!("Room hub TTL refresh task shutting down");
+                        return;
+                    }
+                    _ = ticker.tick() => {
+                        hub.refresh_redis_key_ttls().await;
+                    }
+                }
+            }
+        })
+    }
+}
+
+impl Default for RoomMessageHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl RoomMessageRuntime for RoomMessageHub {
+    fn subscribe_lifecycle(&self) -> broadcast::Receiver<RoomLifecycleEvent> {
+        RoomMessageHub::subscribe_lifecycle(self)
+    }
+
+    async fn subscribe(
+        &self,
+        room_id: RoomId,
+        actor: RealtimeActor,
+        connection_id: ConnectionId,
+    ) -> crate::error::Result<mpsc::Receiver<SharedRealtimeEvent>> {
+        RoomMessageHub::subscribe(self, room_id, actor, connection_id).await
+    }
+
+    fn unsubscribe(&self, connection_id: &str) {
+        RoomMessageHub::unsubscribe(self, connection_id);
+    }
+
+    fn broadcast(&self, room_id: &RoomId, event: &RealtimeEvent) -> usize {
+        RoomMessageHub::broadcast(self, room_id, event)
+    }
+
+    fn broadcast_critical_background(&self, room_id: &RoomId, event: &RealtimeEvent) -> usize {
+        RoomMessageHub::broadcast_critical_spawned(self, room_id, event)
+    }
+
+    async fn broadcast_reliably(&self, room_id: &RoomId, event: RealtimeEvent) -> usize {
+        RoomMessageHub::broadcast_reliably(self, room_id, event).await
+    }
+
+    async fn broadcast_to_connection(
+        &self,
+        room_id: &RoomId,
+        connection_id: &str,
+        event: RealtimeEvent,
+    ) -> usize {
+        RoomMessageHub::broadcast_to_connection(self, room_id, connection_id, event).await
+    }
+
+    fn room_count(&self) -> usize {
+        RoomMessageHub::room_count(self)
+    }
+
+    fn active_room_ids(&self) -> Vec<RoomId> {
+        RoomMessageHub::active_room_ids(self)
+    }
+
+    fn connection_count(&self) -> usize {
+        RoomMessageHub::connection_count(self)
+    }
+
+    fn remove_room(&self, room_id: &RoomId) {
+        RoomMessageHub::remove_room(self, room_id);
+    }
+
+    fn get_room_subscribers(&self, room_id: &RoomId) -> Vec<(RealtimeActor, ConnectionId)> {
+        RoomMessageHub::get_room_subscribers(self, room_id)
+    }
+
+    async fn get_room_subscribers_replicas_wide(
+        &self,
+        room_id: &RoomId,
+    ) -> crate::Result<Vec<(RealtimeActor, ConnectionId)>> {
+        RoomMessageHub::get_room_subscribers_distributed(self, room_id).await
+    }
+
+    async fn audit_shared_subscriptions(&self) -> std::result::Result<usize, String> {
+        RoomMessageHub::audit_redis_subscriptions(self).await
+    }
+
+    async fn shutdown(&self) {
+        RoomMessageHub::shutdown(self).await;
+    }
+
+    #[cfg(test)]
+    fn background_shutdown_requested(&self) -> bool {
+        RoomMessageHub::background_shutdown_requested(self)
+    }
+}
+
+mod redis_subscribers;
+
+#[cfg(test)]
+mod tests;

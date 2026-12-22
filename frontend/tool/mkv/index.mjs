@@ -1,0 +1,346 @@
+// Range-only Matroska index. Accept a seekable, finite AVC/E-AC-3 movie.
+// Never infer timestamps from file length or scan media bytes for magic IDs.
+const SEGMENT = 0x18538067, SEEK = 0x114d9b74, INFO = 0x1549a966;
+const TRACKS = 0x1654ae6b, CUES = 0x1c53bb6b, CLUSTER = 0x1f43b675;
+const limits = new Map([[SEEK, 65536], [INFO, 65536], [TRACKS, 2<<20], [CUES, 8<<20]]);
+
+function need(ok, message = 'malformed Matroska') {
+  if (!ok) throw new Error(message);
+}
+
+// Variable-width integer. Preserve the marker for element IDs, strip it
+// for sizes and track numbers. Unknown length is legal only for Segment.
+function vint(b, pos, id = false) {
+  const n = Math.clz32(b[pos]) - 23;
+  need(n <= (id ? 4 : 8) && pos + n <= b.length);
+  const mask = 0xff >> n;
+  let value = id ? b[pos] : b[pos] & mask;
+  let unknown = !id && value === mask;
+  for (let i = 1; i < n; i++) {
+    value = value * 256 + b[pos+i];
+    unknown = unknown && b[pos+i] === 255;
+  }
+  need(unknown || Number.isSafeInteger(value));
+  return [unknown ? null : value, pos+n];
+}
+
+function tag(b, pos = 0) {
+  const [id, afterId] = vint(b, pos, true);
+  const [size, start] = vint(b, afterId);
+  return {id, size, start};
+}
+
+function* children(b, max = 200000) {
+  for (let pos = 0; pos < b.length;) {
+    const {id, size, start} = tag(b, pos);
+    need(--max >= 0 && size !== null && size <= b.length-start);
+    const raw = b.subarray(pos,start+size);
+    pos = start + size;
+    yield [id, b.subarray(start,pos), raw];
+  }
+}
+
+function fields(b) {
+  return new Map(children(b, 256));
+}
+
+function uint(b) {
+  need(b && b.length > 0 && b.length <= 8);
+  let x = 0;
+  for (const byte of b) x = x * 256 + byte;
+  need(Number.isSafeInteger(x));
+  return x;
+}
+
+function float(b) {
+  need(b && (b.length === 4 || b.length === 8));
+  return b.length === 4 ? b.readFloatBE() : b.readDoubleBE();
+}
+
+function string(b) {
+  need(b && b.length <= 128);
+  return b.toString('utf8').replace(/\0+$/, '');
+}
+
+function tracks(b) {
+  const used = new Set(), subtitles = [];
+  let video, audio;
+  for (const [id, data] of children(b, 128)) {
+    if (id !== 0xae) continue;
+    const f = fields(data), track = uint(f.get(0xd7)), type = uint(f.get(0x83));
+    need(track && !used.has(track));
+    used.add(track);
+    const codec = string(f.get(0x86));
+    if (type === 1) {
+      need(!video && codec === 'V_MPEG4/ISO/AVC' && f.get(0x63a2)?.[0] === 1,
+        'expected one H.264 video track');
+      video = track;
+    } else if (type === 2) {
+      need(!audio && codec === 'A_EAC3' && f.has(0xe1) && uint(fields(f.get(0xe1)).get(0x9f)) === 6,
+        'expected one six-channel E-AC-3 audio track');
+      audio = track;
+    } else if (type === 17 && ['S_TEXT/UTF8','S_TEXT/ASS','S_TEXT/SSA'].includes(codec)) {
+      const language = f.get(0x22b59d) ?? f.get(0x22b59c);
+      const name = language ? string(language) : 'und';
+      const lang = /^[a-zA-Z0-9-]{1,32}$/.test(name) ? name : 'und';
+      subtitles.push({track, lang, codec});
+    } else continue;
+    need(!f.has(0x6d80) && !f.has(0x537f) && (!f.has(0x23314f) || float(f.get(0x23314f)) === 1),
+      'unsupported track encoding or time mapping');
+  }
+  need(video && audio, 'missing AVC/E-AC-3 track');
+  return {video, audio, subtitles};
+}
+
+function parseCues(bytes, base, limit, index) {
+  const {scale, duration, video, subtitles} = index;
+  const cues = [], subtitleOffsets = [];
+  const text = new Set(subtitles.map(s => s.track));
+  for (const [id, point] of children(bytes)) {
+    if (id !== 0xbb) continue;
+    const data = Array.from(children(point, 128));
+    const time = uint(data.find(([key]) => key === 0xb3)?.[1]) * scale;
+    for (const [key, value] of data) {
+      if (key !== 0xb7) continue;
+      const pos = fields(value), track = uint(pos.get(0xf7));
+      if (track !== video && !text.has(track)) continue;
+      const offset = base + uint(pos.get(0xf1));
+      need(offset >= base && offset < limit && time < duration, 'out-of-bounds cue');
+      if (track === video) {
+        need(cues.length < 50000, 'too many video cues');
+        cues.push({time, offset});
+      } else {
+        need(subtitleOffsets.length < 100000, 'too many subtitle cues');
+        const length = pos.has(0xb2) ? uint(pos.get(0xb2)) * scale : null;
+        subtitleOffsets.push({track, time, offset, duration: length});
+      }
+    }
+  }
+  need(cues.length, 'no video keyframes');
+  cues.sort((a,b) => a.time-b.time);
+  for (let i = 1; i < cues.length; i++) {
+    need(cues[i].time > cues[i-1].time && cues[i].offset >= cues[i-1].offset, 'inconsistent video cues');
+  }
+  return {cues, subtitleOffsets};
+}
+
+export async function readIndex(read, size) {
+  need(Number.isSafeInteger(size) && size > 0);
+  async function range(start, end) {
+    need(start >= 0 && start < end && end <= size);
+    const b = await read(start,end);
+    need(Buffer.isBuffer(b) && b.length === end-start, 'short metadata range');
+    return b;
+  }
+  const head = await range(0, Math.min(size, 65536));
+  const ebml = tag(head);
+  need(ebml.id === 0x1a45dfa3 && ebml.size !== null && ebml.size <= 4096);
+  const segment = ebml.start + ebml.size;
+  need(string(fields(head.subarray(ebml.start,segment)).get(0x4282)) === 'matroska');
+  const {id, size: length, start: base} = tag(head,segment);
+  need(id === SEGMENT && (length === null || length === size-base), 'invalid segment');
+  const locations = new Map(), boundaries = new Set(), metadata = [];
+  let firstCluster = base;
+  // Only inspect top-level headers in the bounded prefix. Attachments,
+  // padding and clusters need not be fetched to locate a trailing index.
+  for (let p = base; p+12 <= head.length;) {
+    const {id, start, size: n} = tag(head,p);
+    if (id === CLUSTER) { firstCluster = p; break; }
+    need(n !== null && n <= size-start);
+    if (limits.has(id)) locations.set(id,p);
+    p = start+n;
+  }
+  async function element(type, offset = locations.get(type)) {
+    need(offset >= base && offset+5 <= size, 'missing seek index entry');
+    const prefix = offset+12 <= head.length ? head.subarray(offset) :
+      await range(offset, Math.min(size,offset+12));
+    const {id, size: n, start} = tag(prefix);
+    need(id === type && n !== null && n <= limits.get(type) && start+n <= size-offset,
+      'invalid or oversized index element');
+    const raw = start+n <= prefix.length ? prefix.subarray(0,start+n) :
+      await range(offset,offset+start+n);
+    metadata.push([offset,offset+raw.length]);
+    return {raw, data: raw.subarray(start)};
+  }
+  let seek = locations.get(SEEK);
+  for (let count = 0; seek != null && count < 2; count++) {
+    const {data} = await element(SEEK,seek);
+    seek = null;
+    for (const [id, value] of children(data,256)) {
+      if (id !== 0x4dbb) continue;
+      const f = fields(value), type = uint(f.get(0x53ab));
+      const offset = base + uint(f.get(0x53ac));
+      need(offset >= base && offset < size);
+      if (type === CLUSTER) continue;
+      boundaries.add(offset);
+      if (type === SEEK) seek = offset;
+      else if (limits.has(type)) locations.set(type,offset);
+    }
+    if (locations.has(INFO) && locations.has(TRACKS) && locations.has(CUES)) break;
+  }
+  const info = await element(INFO), trackList = await element(TRACKS);
+  const f = fields(info.data);
+  const scale = f.has(0x2ad7b1) ? uint(f.get(0x2ad7b1)) / 1e9 : 0.001;
+  const duration = float(f.get(0x4489)) * scale;
+  need(scale > 0 && scale <= 1 && duration > 0 && duration <= 86400, 'invalid movie duration');
+  const index = {scale, duration, ...tracks(trackList.data)};
+  const cueTable = await element(CUES);
+  const {cues, subtitleOffsets} = parseCues(cueTable.data, base, size, index);
+  const cuePos = locations.get(CUES);
+  need(cuePos+cueTable.raw.length <= cues[0].offset || cuePos > cues.at(-1).offset, 'overlapping Cues');
+  boundaries.add(cuePos);
+  const end = Math.min(size,...[...boundaries].filter(p => p > cues.at(-1).offset));
+  for (const list of [cues, subtitleOffsets]) {
+    for (const {offset} of list) {
+      need(offset >= firstCluster && offset+5 <= end &&
+        metadata.every(([lo,hi]) => offset < lo || offset >= hi), 'invalid Cluster offset');
+      if (offset+4 <= head.length) need(head.readUInt32BE(offset) === CLUSTER, 'invalid Cluster prefix');
+    }
+  }
+  // Retain original codec private data. Do not pass stale SeekHead, tags
+  // or absolute file-length information on the reconstructed FFmpeg pipe.
+  const header = Buffer.concat([head.subarray(0,segment),
+    Buffer.from('1853806701ffffffffffffff','hex'), info.raw, trackList.raw]);
+  return {...index, cues, subtitleOffsets, header, end};
+}
+
+// A BlockGroup is independently decodable when it has no ReferenceBlock.
+// SimpleBlock carries a separate keyframe bit. PTS can move backwards in
+// decode order. Do not stop parsing when an earlier packet crosses end.
+function* blocks(cluster, scale) {
+  let timestamp;
+  for (const [id, payload, raw] of children(cluster, 32768)) {
+    if (id === 0xe7) {
+      need(!timestamp);
+      timestamp = {value: uint(payload), raw};
+      continue;
+    }
+    if (id !== 0xa3 && id !== 0xa0) continue;
+    const group = id === 0xa0 ? fields(payload) : null;
+    const data = group ? group.get(0xa1) : payload;
+    need(timestamp && data);
+    const [track, p] = vint(data,0);
+    need(track && p+3 < data.length);
+    const tick = timestamp.value + data.readInt16BE(p);
+    const flags = data[p+2];
+    yield {
+      track, time: tick * scale, timestamp: timestamp.raw, raw,
+      key: group ? !group.has(0xfb) : !!(flags & 0x80),
+      laced: !!(flags & 6),
+      duration: group?.has(0x9b) ? uint(group.get(0x9b))*scale : 0,
+      data: data.subarray(p+3),
+    };
+  }
+}
+
+// A subtitle may start several GOPs before a random seek. Read only the
+// indexed Cluster containing the start. Bound both count and total bytes.
+export async function earlierText(index, span, track, read) {
+  const offsets = new Set();
+  for (const cue of index.subtitleOffsets) {
+    if (cue.track === track && cue.offset < span.lo && cue.duration &&
+        cue.time < span.end && cue.time + cue.duration > span.start) {
+      offsets.add(cue.offset);
+      need(offsets.size <= 4, 'too many overlapping subtitle clusters');
+    }
+  }
+  const parts = [];
+  let budget = 16 << 20;
+  for (const offset of offsets) {
+    const prefix = await read(offset, Math.min(offset+12, span.lo));
+    const {id, start, size} = tag(prefix);
+    need(id === CLUSTER && size !== null && start+size <= budget &&
+      offset+start+size <= span.lo, 'invalid subtitle cluster');
+    parts.push(await read(offset, offset+start+size));
+    budget -= start+size;
+  }
+  return parts;
+}
+
+function* clusters(buffer) {
+  need(Buffer.isBuffer(buffer) && buffer.length <= (128<<20), 'oversized Matroska window');
+  need(buffer.length >= 5 && buffer.readUInt32BE(0) === CLUSTER, 'expected Cluster at range start');
+  for (const [id, data] of children(buffer, 512)) {
+    if (id === CLUSTER) yield data;
+  }
+}
+
+// Return just the selected Clusters. The caller prepends index.header.
+// Preserve each block in decode order with its original relative timecode.
+export function mediaWindow(buffer, index, start, end) {
+  need(start >= 0 && end > start && end <= index.duration+0.001);
+  let first = true, audio = false, count = 0;
+  const out = [];
+  for (const cluster of clusters(buffer)) {
+    const parts = [];
+    let length = 0;
+    for (const b of blocks(cluster,index.scale)) {
+      if (b.track === index.video) {
+        if (b.time < start-0.0005 || b.time >= end-0.0005) continue;
+        need(!b.laced, 'unsupported laced video');
+        if (first) {
+          need(b.key && Math.abs(b.time-start) <= 0.002, 'segment must begin on the indexed keyframe');
+          first = false;
+        }
+      } else if (b.track === index.audio) {
+        if (b.time < start-0.20 || b.time >= end+0.10) continue;
+        audio = true;
+      } else continue;
+      need(++count <= 65536, 'too many media blocks');
+      if (!parts.length) {
+        parts.push(b.timestamp);
+        length += b.timestamp.length;
+      }
+      parts.push(b.raw);
+      length += b.raw.length;
+    }
+    if (parts.length) {
+      const head = Buffer.alloc(8);
+      head.writeUInt32BE(CLUSTER);
+      head.writeUInt32BE(0x10000000 + length, 4);
+      out.push(head, ...parts);
+    }
+  }
+  need(!first && audio, 'missing audio or video in indexed range');
+  return Buffer.concat(out);
+}
+
+function cueText(bytes, codec) {
+  need(bytes.length <= 65536, 'oversized subtitle');
+  let s = bytes.toString('utf8');
+  if (codec !== 'S_TEXT/UTF8') {
+    // Matroska ASS/SSA payloads omit Dialogue's start/end fields. Skip the
+    // eight metadata fields and retain any further commas inside the text.
+    let pos = 0;
+    for (let i = 0; i < 8; i++) {
+      pos = s.indexOf(',', pos) + 1;
+      if (!pos) return '';
+    }
+    s = s.slice(pos).replace(/\{[^{}]*\}/g, '').replace(/\\[Nn]/g, '\n').replace(/\\h/g,' ');
+  }
+  // A blank line ends a WebVTT cue. Do not allow payloads to introduce
+  // a second cue, timestamp tags or arbitrary markup.
+  return s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g,'')
+    .split(/[\r\n]/).map(line => line.trim()).filter(Boolean).join('\n')
+    .replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+}
+
+export function subtitleCues(buffer, index, track) {
+  const sub = index.subtitles.find(s => s.track === track);
+  need(sub, 'unknown subtitle track');
+  const cues = [];
+  let bytes = 0;
+  for (const cluster of clusters(buffer)) {
+    for (const b of blocks(cluster,index.scale)) {
+      if (b.track !== track || !b.duration || b.laced) continue;
+      const start = Math.max(0,b.time), end = Math.min(index.duration,b.time+b.duration);
+      if (end <= start) continue;
+      const text = cueText(b.data,sub.codec);
+      if (!text) continue;
+      bytes += Buffer.byteLength(text);
+      need(bytes <= (4<<20) && cues.length < 8192, 'too many subtitle bytes');
+      cues.push({start,end,text});
+    }
+  }
+  return cues.sort((a,b) => a.start-b.start);
+}

@@ -1,0 +1,106 @@
+import 'dart:async';
+import 'dart:js_interop';
+import 'dart:math' as math;
+import 'dart:typed_data';
+
+import 'package:web/web.dart' as web;
+
+import 'spotlight_frame_format.dart';
+
+typedef StillPixels = ({Uint8List rgba, int width, int height});
+
+/// This decoder only receives bounded bytes. The detached element is never
+/// given a network URL, added to the document, or asked to play.
+Future<StillPixels?> decodeVideoStill(
+  Uint8List bytes,
+  String mimeType,
+  double seconds, {
+  web.AbortSignal? signal,
+}) async {
+  if (signal?.aborted == true ||
+      !seconds.isFinite ||
+      seconds < 0 ||
+      !isInlineVideo(bytes, mimeType)) {
+    return null;
+  }
+  final video = web.HTMLVideoElement()
+    ..preload = 'auto'
+    ..muted = true
+    ..playsInline = true;
+  final result = Completer<StillPixels?>();
+  final listeners = <StreamSubscription<web.Event>>[];
+  void finish([StillPixels? pixels]) {
+    if (!result.isCompleted) result.complete(pixels);
+  }
+
+  void capture() {
+    if (result.isCompleted || video.seeking || video.readyState < 2) return;
+    try {
+      if (video.videoWidth < 1 || video.videoHeight < 1) return finish();
+      final scale = math.min(
+        1.0,
+        math.min(1280 / video.videoWidth, 720 / video.videoHeight),
+      );
+      final width = (video.videoWidth * scale).round();
+      final height = (video.videoHeight * scale).round();
+      final canvas = web.HTMLCanvasElement()
+        ..width = width
+        ..height = height;
+      final ctx = canvas.getContext('2d') as web.CanvasRenderingContext2D;
+      ctx.drawImage(video, 0, 0, width.toDouble(), height.toDouble());
+      final pixels = ctx.getImageData(0, 0, width, height).data.toDart;
+      finish((
+        rgba: pixels.buffer.asUint8List(
+          pixels.offsetInBytes,
+          pixels.lengthInBytes,
+        ),
+        width: width,
+        height: height,
+      ));
+    } catch (_) {
+      finish();
+    }
+  }
+
+  final abort = ((web.Event _) => finish()).toJS;
+  final url = web.URL.createObjectURL(
+    web.Blob([bytes.toJS].toJS, web.BlobPropertyBag(type: mimeType)),
+  );
+  final deadline = Timer(const Duration(seconds: 4), finish);
+  try {
+    signal?.addEventListener('abort', abort);
+    listeners.add(video.onError.listen((_) => finish()));
+    listeners.add(video.onSeeked.listen((_) => capture()));
+    listeners.add(
+      video.onLoadedData.listen((_) {
+        // Prefer the requested position only when locally buffered. Otherwise
+        // sample near the start, without asking for a second range.
+        try {
+          final buffered = video.buffered;
+          if (buffered.length > 0) {
+            final end = buffered.end(0);
+            final target = seconds < end ? seconds : math.min(1.0, end / 2);
+            if (target > 0 && target > buffered.start(0)) {
+              video.currentTime = target;
+              return;
+            }
+          }
+        } catch (_) {
+          // The first decoded frame may still be available.
+        }
+        capture();
+      }),
+    );
+    video.src = url;
+    return await result.future;
+  } finally {
+    deadline.cancel();
+    signal?.removeEventListener('abort', abort);
+    for (final listener in listeners) {
+      unawaited(listener.cancel());
+    }
+    web.URL.revokeObjectURL(url);
+    video.removeAttribute('src');
+    video.load();
+  }
+}
