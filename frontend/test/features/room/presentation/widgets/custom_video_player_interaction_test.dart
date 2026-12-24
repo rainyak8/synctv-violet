@@ -2759,6 +2759,145 @@ void main() {
     );
   });
 
+  group('narrow mobile playback', () {
+    final overflow = find.byKey(const Key('playback_overflow_button'));
+    final menu = find.byKey(const Key('playback_overflow_controls'));
+
+    Future<_RecordingVideoPlayerController> mount(
+      WidgetTester tester, {
+      VoidCallback? onSurfaceFullScreen,
+      VoidCallback? onTrueFullScreen,
+      VoidCallback? onUseProxy,
+      bool canControlPlayback = true,
+      ValueChanged<bool>? onUserPlaybackStateChanged,
+    }) async {
+      await tester.binding.setSurfaceSize(const Size(375, 812));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final controller = _RecordingVideoPlayerController(
+        const VideoPlayerValue(
+          duration: Duration(minutes: 1),
+          position: Duration(seconds: 15),
+          isInitialized: true,
+          size: Size(1920, 1080),
+        ),
+      );
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          builder: buildThemedTestApp,
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: AspectRatio(
+              aspectRatio: 16 / 9,
+              child: CustomVideoPlayer(
+                volumePreferences: _volumePreferences(),
+                subtitleSource: const _EmptySubtitleSource(),
+                controller: controller,
+                title: 'Video',
+                interactionMode: VideoPlayerInteractionMode.mobile,
+                onToggleFullScreen: () => fail('Unexpected fullscreen toggle'),
+                onSurfaceFullScreen: onSurfaceFullScreen,
+                onTrueFullScreen: onTrueFullScreen,
+                onUseProxy: onUseProxy,
+                canControlPlayback: canControlPlayback,
+                isPlaybackExpectedToBePlaying: () => true,
+                onUserPlaybackStateChanged: onUserPlaybackStateChanged,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      return controller;
+    }
+
+    testWidgets(
+      'true fullscreen stays inline and web fullscreen moves to More',
+      (tester) async {
+        final actions = <String>[];
+        await mount(
+          tester,
+          onTrueFullScreen: () => actions.add('native'),
+          onSurfaceFullScreen: () => actions.add('web'),
+        );
+        final l10n = AppLocalizations.of(
+          tester.element(find.byType(CustomVideoPlayer)),
+        );
+        expect(
+          find.byKey(const Key('playback_surface_fullscreen_button')),
+          findsNothing,
+        );
+        expect(find.byIcon(Icons.smart_display_rounded), findsNothing);
+        await tester.tap(find.byKey(const Key('playback_fullscreen_button')));
+        // Safari's native fullscreen call needs the original tap gesture.
+        expect(actions, ['native']);
+
+        await tester.tap(overflow);
+        await tester.pumpAndSettle();
+        final web = find.descendant(
+          of: menu,
+          matching: find.text(l10n.webFullscreen),
+        );
+        expect(web, findsOneWidget);
+        expect(
+          find.descendant(
+            of: menu,
+            matching: find.byIcon(Icons.smart_display_rounded),
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(web);
+        await tester.pumpAndSettle();
+        expect(actions, ['native', 'web']);
+        expect(menu, findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets('More lets a direct viewer switch to the proxy', (
+      tester,
+    ) async {
+      var calls = 0;
+      await mount(tester, onUseProxy: () => calls++);
+      final action = find.byKey(const Key('playback_route_action'));
+      expect(action, findsNothing);
+      await tester.tap(overflow);
+      await tester.pumpAndSettle();
+      expect(find.descendant(of: menu, matching: action), findsOneWidget);
+      final l10n = AppLocalizations.of(tester.element(action));
+      expect(
+        find.descendant(
+          of: action,
+          matching: find.text(l10n.baiduDirectPlaybackAction),
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(action);
+      await tester.pumpAndSettle();
+      expect(calls, 1);
+      expect(menu, findsNothing);
+    });
+
+    testWidgets('a viewer can resume locally without controlling the room', (
+      tester,
+    ) async {
+      final reported = <bool>[];
+      final controller = await mount(
+        tester,
+        canControlPlayback: false,
+        onUserPlaybackStateChanged: reported.add,
+      );
+      expect(controller.value.isPlaying, isFalse);
+      await tester.tap(find.byIcon(Icons.play_arrow_rounded));
+      await tester.pump();
+      expect(controller.playCalls, 1);
+      expect(controller.value.isPlaying, isTrue);
+      expect(controller.seekPositions, isEmpty);
+      expect(reported, isEmpty);
+    });
+  });
+
   testWidgets('web build shows separate web and true fullscreen buttons', (
     tester,
   ) async {

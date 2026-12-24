@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:synctv_app/contracts/synctv_models.dart';
 import 'package:synctv_app/features/room/domain/playback_mode_config.dart';
 import 'package:synctv_app/features/room/domain/playback_sync_executor.dart';
+import 'package:synctv_app/features/room/domain/playback_sync_target.dart';
 
 /// Records every command the sync loop issues, in order, and lets a test
 /// flip staleness or throw from any step.
@@ -197,6 +198,85 @@ void main() {
       expect(player.ops, ['seek:10000', 'pause']);
     },
   );
+
+  test('a remote jump interrupts buffering exactly once', () async {
+    final player = _FakeSyncPlayer(isPlaying: true);
+    final previous = status(currentTime: 20)
+        .copyWith(generatedAtMillis: 58000, version: 1);
+    final jump = status(currentTime: 180)
+        .copyWith(version: 2, clientOperationId: 'host-seek');
+    bool jumped(SyncTvPlaybackStatus old, SyncTvPlaybackStatus next) =>
+        roomPositionJumped(
+          previous: old,
+          next: next,
+          driftThresholdSeconds:
+              PlaybackModeConfig.defaults.manualSeekDriftThresholdSeconds,
+        );
+    await run(
+      player,
+      jump,
+      deferAutoSeek: true,
+      forceSeek: jumped(previous, jump),
+    );
+    expect(player.ops, ['seek:180000']);
+    // While waiting for the network, the old position can still be reported.
+    player.position = Duration.zero;
+    await run(player, jump, deferAutoSeek: true, forceSeek: jumped(jump, jump));
+    expect(player.ops, ['seek:180000']);
+    expect(jumped(previous, jump.copyWith(clientOperationId: '')), isTrue);
+    expect(jumped(previous, jump.copyWith(version: 1)), isTrue);
+    expect(jumped(jump, jump.copyWith(currentTime: 3)), isFalse);
+  });
+
+  test('clock progress and rate changes are not remote seeks', () {
+    final previous = status(
+      currentTime: 20,
+      playbackRate: 1.5,
+    ).copyWith(generatedAtMillis: 58000, version: 1);
+    for (final position in [23.0, 23.1]) {
+      final next = status(
+        currentTime: position,
+        playbackRate: 2,
+      ).copyWith(clientOperationId: 'host-speed', version: 2);
+      expect(
+        roomPositionJumped(
+          previous: previous,
+          next: next,
+          driftThresholdSeconds: 0.2,
+        ),
+        isFalse,
+      );
+    }
+  });
+
+  test('a paused room can resume or rewind without replaying a stale jump', () {
+    final previous = status(isPlaying: false, currentTime: 120).copyWith(
+      generatedAtMillis: 1000,
+      version: 3,
+      playingMediaId: 'episode-1',
+    );
+    final resume = status(currentTime: 120).copyWith(
+      version: 4,
+      playingMediaId: 'episode-1',
+      clientOperationId: 'resume',
+    );
+    bool jumped(SyncTvPlaybackStatus? old, SyncTvPlaybackStatus next) =>
+        roomPositionJumped(
+          previous: old,
+          next: next,
+          driftThresholdSeconds: 0.2,
+        );
+    // No elapsed playback time accrues during the 59 second pause.
+    expect(jumped(previous, resume), isFalse);
+    final rewind = resume.copyWith(currentTime: 45, clientOperationId: 'seek');
+    expect(jumped(previous, rewind), isTrue);
+    expect(jumped(null, rewind), isFalse);
+    expect(
+      jumped(previous, rewind.copyWith(playingMediaId: 'episode-2')),
+      isFalse,
+    );
+    expect(jumped(rewind, rewind), isFalse);
+  });
 
   test('free mode never auto-seeks but honors explicit forced seeks', () async {
     final player = _FakeSyncPlayer(isPlaying: false, position: Duration.zero);

@@ -1,0 +1,200 @@
+//! OpenList progressive MP4 reads: one small first slice, then at most two
+//! 1 MiB windows. Keep the original slice boundaries for seeks and reuse.
+
+use std::collections::VecDeque;
+use std::io;
+use std::sync::Arc;
+
+use anyhow::ensure;
+use axum::body::Body;
+use axum::http::StatusCode;
+use axum::response::Response;
+use bytes::{Bytes, BytesMut};
+use futures::TryStreamExt as _;
+use tokio::sync::mpsc;
+use tokio_util::task::AbortOnDropHandle;
+
+use super::{
+    CacheStatus, FetchedSlice, ProxyRequestContext, RANGE_EAGER_ASSEMBLY_MAX_BYTES,
+    RangeAssemblyError, SliceCache, apply_cached_slice_response_headers, check_stream_active,
+    crop_slice_for_range, format_content_range, stream_existing_response_with_status,
+    upstream_client_error_should_pass_through,
+};
+use crate::slice_cache::types::SliceFetchRequest;
+
+const WINDOW_BYTES: usize = 1024 * 1024;
+
+pub(super) fn eligible(cache: &SliceCache, url: &str) -> bool {
+    let size = cache.config().slice_size;
+    (128 * 1024..WINDOW_BYTES).contains(&size)
+        && size.is_power_of_two()
+        && url::Url::parse(url).is_ok_and(|url| {
+            let path = url.path();
+            path.starts_with("/p/")
+                && path.rsplit_once('.').is_some_and(|(_, ext)| {
+                    ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("m4v")
+                })
+        })
+}
+
+// Keep the task attached to the response. Dropping the body during a seek
+// cancels pending network reads and releases any unfilled slice locks.
+struct Window {
+    chunks: mpsc::Receiver<Bytes>,
+    task: AbortOnDropHandle<anyhow::Result<Option<reqwest::Response>>>,
+}
+
+impl Window {
+    async fn finish(self) -> Result<(), RangeAssemblyError> {
+        let response = self
+            .task
+            .await
+            .map_err(|e| RangeAssemblyError::Fetch(e.into()))?
+            .map_err(RangeAssemblyError::Fetch)?;
+        if let Some(response) = response {
+            if upstream_client_error_should_pass_through(response.status()) {
+                return Err(RangeAssemblyError::UpstreamRejected(Box::new(response)));
+            }
+            return Err(RangeAssemblyError::Fetch(anyhow::anyhow!(
+                "Upstream returned {} while reading cached range",
+                response.status()
+            )));
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn respond(
+    cache: &SliceCache,
+    context: ProxyRequestContext<'_>,
+    first: FetchedSlice,
+    range_start: u64,
+    range_end: u64,
+) -> anyhow::Result<Response> {
+    let size = cache.config().slice_size as u64;
+    let width = WINDOW_BYTES as u64 / size;
+    let total = first.slice.total_size;
+    let length = range_end - range_start + 1;
+    let mut builder = Response::builder()
+        .header("Content-Length", length.to_string())
+        .header("Accept-Ranges", "bytes")
+        .header("X-Cache-Status", first.status.as_str());
+    if context.range_header.is_some() {
+        builder = builder.status(StatusCode::PARTIAL_CONTENT).header(
+            "Content-Range",
+            format_content_range(range_start, range_end, total),
+        );
+    }
+    builder = apply_cached_slice_response_headers(builder, &first.slice);
+
+    let first_index = range_start / size;
+    let last_index = range_end / size;
+    let first = crop_slice_for_range(
+        &first.slice.data,
+        first_index * size,
+        range_start,
+        range_end,
+    )?;
+    let cache = cache.clone();
+    let url = Arc::<str>::from(context.url);
+    let headers = Arc::new(context.provider_headers.clone());
+    let control = context.request_control.cloned();
+    let timeout = context.upstream_header_timeout;
+    let eager = context.range_header.is_some() && length <= RANGE_EAGER_ASSEMBLY_MAX_BYTES;
+    let concurrency = if eager {
+        cache.config().range_fetch_concurrency.clamp(1, 2)
+    } else {
+        2
+    };
+    let mut next = first_index + 1;
+    let window_control = control.clone();
+    let mut windows = std::iter::from_fn(move || {
+        if next > last_index {
+            return None;
+        }
+        let start = next;
+        let end = (start + width - 1 - start % width).min(last_index);
+        next = end + 1;
+        let (tx, chunks) = mpsc::channel(WINDOW_BYTES / cache.config().slice_size);
+        let cache = cache.clone();
+        let url = url.clone();
+        let headers = headers.clone();
+        let control = window_control.clone();
+        let task = AbortOnDropHandle::new(tokio::spawn(async move {
+            cache
+                .fetch_window(
+                    SliceFetchRequest {
+                        url: &url,
+                        provider_headers: &headers,
+                        slice_index: start,
+                        known_total_size: Some(total),
+                        request_control: control.as_ref(),
+                        upstream_header_timeout: timeout,
+                        bypass_on_non_partial: true,
+                    },
+                    end,
+                    tx,
+                )
+                .await
+        }));
+        Some(Window { chunks, task })
+    });
+
+    // Launch the first window before the caller starts polling the body.
+    let pending: VecDeque<_> = windows.by_ref().take(1).collect();
+    let state = (Some(first), pending, windows, first_index + 1);
+    let chunks =
+        futures::stream::try_unfold(state, move |(first, mut pending, mut windows, index)| {
+            let control = control.clone();
+            async move {
+                loop {
+                    check_stream_active(control.as_ref())
+                        .map_err(|e| RangeAssemblyError::Fetch(e.into()))?;
+                    pending.extend(windows.by_ref().take(concurrency - pending.len()));
+                    if let Some(data) = first {
+                        return Ok(Some((data, (None, pending, windows, index))));
+                    }
+                    let Some(window) = pending.front_mut() else {
+                        return Ok(None);
+                    };
+                    if let Some(data) = window.chunks.recv().await {
+                        let data =
+                            crop_slice_for_range(&data, index * size, range_start, range_end)
+                                .map_err(|e| RangeAssemblyError::Fetch(e.into()))?;
+                        return Ok(Some((data, (None, pending, windows, index + 1))));
+                    }
+                    if let Some(done) = pending.pop_front() {
+                        done.finish().await?;
+                    }
+                }
+            }
+        });
+    if eager {
+        // As for ordinary short ranges, relay errors before committing a 206.
+        let mut body = BytesMut::with_capacity(usize::try_from(length)?);
+        futures::pin_mut!(chunks);
+        loop {
+            match chunks.try_next().await {
+                Ok(Some(data)) => body.extend_from_slice(&data),
+                Ok(None) => break,
+                Err(RangeAssemblyError::Fetch(error)) => return Err(error),
+                Err(RangeAssemblyError::UpstreamRejected(response)) => {
+                    return stream_existing_response_with_status(*response, CacheStatus::Bypass);
+                }
+            }
+        }
+        ensure!(
+            body.len() as u64 == length,
+            "Incomplete assembled MP4 range"
+        );
+        return Ok(builder.body(Body::from(body.freeze()))?);
+    }
+    let stream = chunks.map_err(|error| match error {
+        RangeAssemblyError::Fetch(error) => io::Error::other(error),
+        RangeAssemblyError::UpstreamRejected(response) => io::Error::other(format!(
+            "Upstream returned {} while streaming",
+            response.status()
+        )),
+    });
+    Ok(builder.body(Body::from_stream(stream))?)
+}

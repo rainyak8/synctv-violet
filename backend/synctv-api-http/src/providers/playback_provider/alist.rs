@@ -1,8 +1,12 @@
 use axum::{
+    Json,
     extract::{Path, RawQuery, State},
-    http::{HeaderMap, Method},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    response::{IntoResponse, Response},
 };
 use futures::FutureExt;
+use synctv_api_common::impls::EndpointRateLimitCategory;
+use synctv_core::provider::AlistProvider;
 use synctv_proto::playback_provider::alist::{
     AlistFileStreamResponse, AlistHlsResourceKind, AlistSubtitleResponse, AlistThumbnailResponse,
     AlistTranscodedHlsManifestResponse, AlistTranscodedHlsResourceResponse,
@@ -85,12 +89,15 @@ impl PlaybackProviderHttpResponse for AlistThumbnailResponse {
             ("version" = String, Path),
             ("modeName" = String, Path),
             ("urlIndex" = u32, Path),
+            ("X-Violet-Direct" = Option<String>, Header, description = "Set to 1 with Range bytes=0-0 to request a temporary browser playback URL"),
+            ("Range" = Option<String>, Header),
             ("sig" = String, Query),
             ("uid" = String, Query),
             ("exp" = i64, Query)
         ),
         responses(
-            (status = 200, description = "Alist file stream"),
+            (status = 200, description = "Alist file stream or requested browser playback URL and format as JSON"),
+            (status = 204, description = "No browser playback URL available"),
             (status = 401, description = "Authentication required", body = crate::openapi::GoogleRpcStatusSchema),
             (status = 404, description = "Playback provider resource not found", body = crate::openapi::GoogleRpcStatusSchema)
         )
@@ -152,6 +159,38 @@ pub fn head_alist_file_stream(
     )
 }
 
+fn browser_direct_probe(headers: &HeaderMap, req: &GetAlistFileStreamRequest) -> bool {
+    !req.head
+        && req.url_index == 0
+        && matches!(
+            req.mode_name.as_str(),
+            "direct" | AlistProvider::WEB_MKV_HLS_MODE
+        )
+        && headers.get_all("x-violet-direct").iter().eq(["1"])
+        && headers.get_all(header::RANGE).iter().eq(["bytes=0-0"])
+}
+
+fn vary_direct(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .append(header::VARY, HeaderValue::from_static("X-Violet-Direct"));
+    response
+}
+
+fn browser_direct_response(candidate: Option<(String, String)>) -> Response {
+    let mut response = match candidate {
+        Some((url, format)) => {
+            Json(serde_json::json!({ "url": url, "format": format })).into_response()
+        }
+        None => StatusCode::NO_CONTENT.into_response(),
+    };
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    vary_direct(response)
+}
+
 async fn alist_file_stream(
     path: AlistIndexedPath,
     state: AppState,
@@ -173,6 +212,24 @@ async fn alist_file_stream(
         range: range_header(&headers).map_err(crate::http::error::map_api_error)?,
         head: method == Method::HEAD,
     };
+    if browser_direct_probe(&headers, &req) {
+        let executor = state.shared_api_runtime.request_executor.clone();
+        let candidate = executor
+            .execute_public_with_control(
+                &request_meta.0,
+                EndpointRateLimitCategory::Streaming,
+                move |control| async move {
+                    synctv_api_common::playback_provider::alist::get_alist_browser_direct_link(
+                        alist_deps(&state, Some(&control)),
+                        req,
+                    )
+                    .await
+                },
+            )
+            .await
+            .map_err(crate::http::error::map_api_error)?;
+        return Ok(browser_direct_response(candidate));
+    }
     let state_for_stream = state.clone();
     stream_http_response::<AlistFileStreamResponse, _>(
         state,
@@ -191,6 +248,7 @@ async fn alist_file_stream(
         },
     )
     .await
+    .map(vary_direct)
 }
 
 #[cfg_attr(
@@ -508,5 +566,64 @@ fn alist_deps<'a>(
         playback_provider_service: &state.shared_api_runtime.alist_playback_provider_service,
         runtime: super::playback_provider_api_runtime(state),
         request_control,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_probe_requires_opt_in_and_exact_file_range() {
+        let mut headers = HeaderMap::new();
+        let mut req = GetAlistFileStreamRequest {
+            mode_name: "direct".into(),
+            ..Default::default()
+        };
+        headers.insert(header::RANGE, HeaderValue::from_static("bytes=0-0"));
+        assert!(!browser_direct_probe(&headers, &req));
+        headers.insert("x-violet-direct", HeaderValue::from_static("1"));
+        assert!(browser_direct_probe(&headers, &req));
+        req.mode_name = "violet_mkv".into();
+        assert!(browser_direct_probe(&headers, &req));
+        req.head = true;
+        assert!(!browser_direct_probe(&headers, &req));
+        req.head = false;
+        req.url_index = 1;
+        assert!(!browser_direct_probe(&headers, &req));
+        req.url_index = 0;
+        req.mode_name = "transcoded".into();
+        assert!(!browser_direct_probe(&headers, &req));
+        req.mode_name = "direct".into();
+        headers.append(header::RANGE, HeaderValue::from_static("bytes=0-"));
+        assert!(!browser_direct_probe(&headers, &req));
+        headers.remove(header::RANGE);
+        assert!(!browser_direct_probe(&headers, &req));
+    }
+
+    #[tokio::test]
+    async fn direct_responses_are_private_and_distinct_from_media() -> anyhow::Result<()> {
+        let url = "https://cdn.example.test/video";
+        let direct = browser_direct_response(Some((url.into(), "mp4".into())));
+        let empty = browser_direct_response(None);
+        let media = vary_direct(StatusCode::PARTIAL_CONTENT.into_response());
+        for response in [&direct, &empty, &media] {
+            assert_eq!(response.headers()[header::VARY], "X-Violet-Direct");
+        }
+        for response in [&direct, &empty] {
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "private, no-store"
+            );
+        }
+        assert_eq!(empty.status(), StatusCode::NO_CONTENT);
+        assert_eq!(direct.status(), StatusCode::OK);
+        assert_eq!(direct.headers()[header::CONTENT_TYPE], "application/json");
+        let body = axum::body::to_bytes(direct.into_body(), 1024).await?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body)?,
+            serde_json::json!({ "url": url, "format": "mp4" })
+        );
+        Ok(())
     }
 }

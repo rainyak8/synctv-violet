@@ -1,5 +1,5 @@
 use futures::StreamExt;
-use synctv_core::provider::ExecutionControl;
+use synctv_core::provider::{AlistFileStreamRequest, ExecutionControl, ProviderStore};
 use synctv_core::service::AlistPlaybackProviderService;
 use synctv_proto::playback_provider::alist::{
     AlistFileStreamResponse, AlistHlsResourceKind, AlistSubtitleResponse, AlistThumbnailResponse,
@@ -123,14 +123,13 @@ where
     ))
 }
 
-pub async fn get_alist_file_stream(
-    deps: AlistPlaybackProviderDeps<'_>,
-    req: GetAlistFileStreamRequest,
-) -> Result<AlistFileStreamResponseStream, ApiError> {
-    crate::impls::validate_proto_request(&req)?;
-    let head = req.head;
+async fn verify_alist_file_access(
+    deps: &AlistPlaybackProviderDeps<'_>,
+    req: &GetAlistFileStreamRequest,
+) -> Result<std::sync::Arc<dyn ProviderStore>, ApiError> {
+    crate::impls::validate_proto_request(req)?;
     let (store, _) = verify_alist_access(
-        &deps,
+        deps,
         PlaybackProviderAccessRequest {
             version: &req.version,
             resource: format!("files/{}/{}", req.mode_name, req.url_index),
@@ -142,12 +141,43 @@ pub async fn get_alist_file_stream(
         },
     )
     .await?;
+    Ok(store)
+}
+
+pub async fn get_alist_browser_direct_link(
+    deps: AlistPlaybackProviderDeps<'_>,
+    req: GetAlistFileStreamRequest,
+) -> Result<Option<(String, String)>, ApiError> {
+    let store = verify_alist_file_access(&deps, &req).await?;
+    // Only resolution is optional. Keep signature, room and generation failures
+    // intact, and never return an upstream error containing a private URL.
+    Ok(deps
+        .playback_provider_service
+        .browser_direct_link(
+            AlistFileStreamRequest {
+                version: &req.version,
+                mode_name: &req.mode_name,
+                url_index: req.url_index as usize,
+                range_header: req.range.as_deref(),
+            },
+            store,
+            deps.request_control,
+        )
+        .await
+        .unwrap_or_default())
+}
+
+pub async fn get_alist_file_stream(
+    deps: AlistPlaybackProviderDeps<'_>,
+    req: GetAlistFileStreamRequest,
+) -> Result<AlistFileStreamResponseStream, ApiError> {
+    let store = verify_alist_file_access(&deps, &req).await?;
     let stream = Box::pin(execute_alist_action_with_auth_retry(
         &deps,
         store,
         &req.version,
         deps.chunk_deps(),
-        head,
+        req.head,
         |store| async {
             deps.playback_provider_service
                 .file_stream_action(

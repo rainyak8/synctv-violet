@@ -6,6 +6,8 @@
 //! These correspond to nginx's header/body filter chain -- the top-level
 //! request handling that decides whether to use slice caching or passthrough.
 
+mod progressive;
+
 use std::io;
 use std::time::Duration;
 
@@ -186,10 +188,7 @@ impl SliceCache {
 struct RangeSliceRequest<'a> {
     cache: &'a SliceCache,
     range_str: &'a str,
-    url: &'a str,
-    provider_headers: &'a ProviderHeaders,
-    request_control: Option<&'a ExecutionControl>,
-    upstream_header_timeout: Option<Duration>,
+    context: ProxyRequestContext<'a>,
     plan: ClientRangePlan,
     known_total_size: Option<u64>,
 }
@@ -519,15 +518,7 @@ async fn proxy_slice_cache(
     }
 
     let Some(range_str) = range_header else {
-        return no_range_slice_cache_path(
-            cache,
-            url,
-            provider_headers,
-            request_control,
-            upstream_header_timeout,
-            range_probe_fallback,
-        )
-        .await;
+        return no_range_slice_cache_path(cache, request, range_probe_fallback).await;
     };
 
     let plan = parse_client_range_plan(range_str).map_err(proxy_error_from_client_range_error)?;
@@ -575,10 +566,7 @@ async fn proxy_slice_cache(
     range_slice_cache_path(RangeSliceRequest {
         cache,
         range_str,
-        url,
-        provider_headers,
-        request_control,
-        upstream_header_timeout,
+        context: request,
         plan,
         known_total_size,
     })
@@ -724,13 +712,17 @@ async fn range_slice_cache_path(request: RangeSliceRequest<'_>) -> Result<Respon
     let RangeSliceRequest {
         cache,
         range_str,
+        context,
+        plan,
+        known_total_size,
+    } = request;
+    let ProxyRequestContext {
         url,
         provider_headers,
         request_control,
         upstream_header_timeout,
-        plan,
-        known_total_size,
-    } = request;
+        ..
+    } = context;
 
     let first_byte = match plan {
         ClientRangePlan::Explicit { start, .. } | ClientRangePlan::OpenEnded { start } => start,
@@ -795,6 +787,10 @@ async fn range_slice_cache_path(request: RangeSliceRequest<'_>) -> Result<Respon
         .checked_sub(range_start)
         .and_then(|len| len.checked_add(1))
         .ok_or_else(|| anyhow::anyhow!("Range content length overflow"))?;
+
+    if last_slice_index > first_slice_index && progressive::eligible(cache, url) {
+        return progressive::respond(cache, context, first_slice, range_start, range_end).await;
+    }
 
     if content_length <= RANGE_EAGER_ASSEMBLY_MAX_BYTES {
         return assemble_range_response(AssembleRangeRequest {
@@ -935,7 +931,7 @@ enum RangeAssemblyError {
     Fetch(anyhow::Error),
     /// The upstream answered a slice fetch with a client error; the response
     /// is carried back so it can be relayed to the client.
-    UpstreamRejected(reqwest::Response),
+    UpstreamRejected(Box<reqwest::Response>),
 }
 
 /// Client errors are the upstream's own verdict on this exact resource URL —
@@ -1035,7 +1031,9 @@ async fn assemble_range_response(
                             SliceFetchResult::Slice(fetched) => Ok((position, fetched)),
                             SliceFetchResult::Bypass(resp) => {
                                 if upstream_client_error_should_pass_through(resp.status()) {
-                                    return Err(RangeAssemblyError::UpstreamRejected(resp));
+                                    return Err(RangeAssemblyError::UpstreamRejected(Box::new(
+                                        resp,
+                                    )));
                                 }
                                 Err(RangeAssemblyError::Fetch(anyhow::anyhow!(
                                     "Upstream returned {} while assembling cached range",
@@ -1055,7 +1053,7 @@ async fn assemble_range_response(
                     // example a signed-URL authorization or risk-control
                     // rejection) is more useful to the client than a synthetic
                     // proxy failure; relay it before the response is committed.
-                    return stream_existing_response_with_status(resp, CacheStatus::Bypass);
+                    return stream_existing_response_with_status(*resp, CacheStatus::Bypass);
                 }
                 Err(RangeAssemblyError::Fetch(error)) => return Err(error),
             };
@@ -1105,12 +1103,16 @@ async fn assemble_range_response(
 /// streamed through without caching.
 async fn no_range_slice_cache_path(
     cache: &SliceCache,
-    url: &str,
-    provider_headers: &ProviderHeaders,
-    request_control: Option<&ExecutionControl>,
-    upstream_header_timeout: Option<Duration>,
+    context: ProxyRequestContext<'_>,
     range_probe_fallback: Option<&dyn SliceRangeProbeFallback>,
 ) -> Result<Response, anyhow::Error> {
+    let ProxyRequestContext {
+        url,
+        provider_headers,
+        request_control,
+        upstream_header_timeout,
+        ..
+    } = context;
     let first_slice = match cache
         .get_or_fetch_slice_or_bypass_with_control(
             url,
@@ -1147,6 +1149,10 @@ async fn no_range_slice_cache_path(
     let total_size = first_slice.slice.total_size;
     let slice_size = cache.config().slice_size as u64;
     let total_slices = total_size.div_ceil(slice_size);
+
+    if total_slices > 1 && progressive::eligible(cache, url) {
+        return progressive::respond(cache, context, first_slice, 0, total_size - 1).await;
+    }
 
     let mut builder = Response::builder()
         .status(StatusCode::OK)

@@ -231,6 +231,56 @@ test('cold 600 s seek, one worker per segment, permissions on cache hits', {skip
     checkReads(128<<10,153);
     assert.deepEqual(jobs,[149,403,150]);
   });
+  await t.test('seek and disconnect cancel only unneeded provider reads',async t=>{
+    let hold=at(151), closed=0, authorizations=0;
+    const held=[];
+    const upstream=await listen(t,async (req,res)=>{
+      const [,a,b]=/^bytes=(\d+)-(\d+)$/.exec(req.headers.range).map(Number);
+      if (!a && !b) authorizations++;
+      const send=async ()=>{
+        const data=await slice(a,b+1);
+        res.writeHead(206,{'Content-Range':`bytes ${a}-${b}/${size}`}).end(data);
+      };
+      if(a!==hold) return send();
+      res.once('close',()=>{if(!res.writableFinished) closed++;});
+      held.push(send);
+    });
+    const warm=await listen(t,createHandler(upstream,undefined,{preload:true}));
+    const getVideo=(base,n,signal)=>fetch(base+prefix+'v-'+n+'.ts'+path,{signal});
+    assert.deepEqual(await (await getVideo(warm,149)).arrayBuffer(),segment);
+    await t.waitFor(()=>assert.equal(held.length,1));
+    const seek=await getVideo(warm,12);
+    assert.equal(seek.status,200);
+    await seek.arrayBuffer();
+    await t.waitFor(()=>assert.equal(closed,1));
+
+    hold=at(149);
+    const fresh=await listen(t,createHandler(upstream));
+    const one=new AbortController();
+    const obsolete=getVideo(fresh,149,one.signal);
+    await t.waitFor(()=>assert.equal(held.length,2));
+    one.abort();
+    await assert.rejects(obsolete,{name:'AbortError'});
+    await t.waitFor(()=>assert.equal(closed,2));
+
+    const two=new AbortController();
+    const first=getVideo(fresh,149,two.signal);
+    await t.waitFor(()=>assert.equal(held.length,3));
+    const previous=authorizations;
+    const second=getVideo(fresh,149);
+    await t.waitFor(()=>assert.equal(authorizations,previous+1));
+    await delay(40);
+    two.abort();
+    await assert.rejects(first,{name:'AbortError'});
+    await delay(40);
+    assert.equal(closed,2);
+    hold=-1;
+    await held[2]();
+    assert.deepEqual(await (await second).arrayBuffer(),segment);
+    assert.deepEqual(await (await getVideo(fresh,149)).arrayBuffer(),segment);
+    assert.equal(held.length,3);
+    assert.equal(closed,2);
+  });
   assert.equal((await get('v-153.ts')).status,404);
   assert.equal((await get('s-999-149.vtt')).status,404);
   assert.equal((await fetch(front+prefix+'v-149.ts'+path.replace('actor','other'))).status,403);

@@ -8,6 +8,7 @@ enum PlaybackContextMenuAction {
   toggleShuffle,
   sync,
   reloadSource,
+  useProxy,
   pictureInPicture,
   copyDebugInfo,
   toggleDetailedStatistics,
@@ -23,6 +24,7 @@ class PlaybackContextMenuState {
     required this.detailedStatisticsVisible,
     this.canSync = false,
     this.canReloadSource = false,
+    this.canUseProxy = false,
     this.canEnterPictureInPicture = false,
   });
 
@@ -33,6 +35,7 @@ class PlaybackContextMenuState {
   final bool detailedStatisticsVisible;
   final bool canSync;
   final bool canReloadSource;
+  final bool canUseProxy;
   final bool canEnterPictureInPicture;
 }
 
@@ -76,6 +79,12 @@ Future<PlaybackContextMenuAction?> showPlaybackContextMenu({
         icon: Icons.restart_alt_rounded,
         label: context.l10n.reloadPlaybackSource,
       ),
+    if (state.canUseProxy)
+      _menuItem(
+        action: PlaybackContextMenuAction.useProxy,
+        icon: Icons.swap_horiz_rounded,
+        label: context.l10n.useProxyPlayback,
+      ),
     if (state.canEnterPictureInPicture)
       _menuItem(
         action: PlaybackContextMenuAction.pictureInPicture,
@@ -83,6 +92,7 @@ Future<PlaybackContextMenuAction?> showPlaybackContextMenu({
         label: context.l10n.pictureInPicture,
       ),
     if (state.canSync ||
+        state.canUseProxy ||
         (state.canReloadSource && !(state.isLive && state.canSync)) ||
         state.canEnterPictureInPicture)
       const PopupMenuDivider(height: 9),

@@ -71,6 +71,37 @@ extension VideoSharpeningController on VideoPlayerController {
   }
 }
 
+extension BrowserNativeFullscreenController on VideoPlayerController {
+  NativeVideoFullscreenRuntime? get _nativeFullscreen {
+    // ignore: invalid_use_of_visible_for_testing_member
+    final runtime = CancellableMediaKitVideoPlayer._runtimeFor(playerId);
+    if (runtime is! NativeVideoFullscreenRuntime) return null;
+    return runtime as NativeVideoFullscreenRuntime;
+  }
+
+  bool get supportsNativeFullscreen =>
+      _nativeFullscreen?.supportsNativeFullscreen ?? false;
+
+  bool get nativeFullscreenInteractionPending =>
+      _nativeFullscreen?.nativeFullscreenInteractionPending ?? false;
+
+  /// Invoke directly in the tap handler. A false result allows immediate
+  /// inline fallback. WebKit can also decline silently after the initial tap.
+  bool enterNativeFullscreen({
+    VoidCallback? onUnavailable,
+    void Function(bool)? onPlaybackChanged,
+    void Function(Duration)? onSeek,
+    VoidCallback? onExit,
+  }) =>
+      _nativeFullscreen?.enterNativeFullscreen(
+        onUnavailable: onUnavailable,
+        onPlaybackChanged: onPlaybackChanged,
+        onSeek: onSeek,
+        onExit: onExit,
+      ) ??
+      false;
+}
+
 extension BrowserPictureInPictureController on VideoPlayerController {
   Stream<bool> get browserPictureInPictureEvents {
     // The backend session uses the same identifier assigned by video_player.

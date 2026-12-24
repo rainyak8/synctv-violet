@@ -33,7 +33,8 @@ class Cache {
   pending = new Map();
   bytes = 0;
   constructor(cap, ttl) { this.cap = cap; this.ttl = ttl; }
-  get(key, fill, weight = x=>x.length) {
+  async get(key, signal, fill, weight = x=>x.length) {
+    signal.throwIfAborted();
     const now = Date.now();
     for (const [k,item] of this.entries) {
       if (item.until > now) break;
@@ -41,9 +42,36 @@ class Cache {
       this.bytes -= item.bytes;
     }
     const hit = this.entries.get(key);
-    if (hit) return Promise.resolve(hit.value);
-    if (this.pending.has(key)) return this.pending.get(key);
-    const promise = fill().then(value=>{
+    if (hit) return hit.value;
+    let load = this.pending.get(key);
+    if (!load) {
+      load = {controller:new AbortController(), readers:0};
+      this.pending.set(key,load);
+      load.promise = this.fill(key,load,fill,weight);
+    }
+    // A seek may cancel a background reader while a foreground request
+    // already needs the same range. Only the final reader stops the work.
+    load.readers++;
+    const leave = ()=>{
+      if (--load.readers===0 && this.pending.get(key)===load) {
+        this.pending.delete(key);
+        load.controller.abort();
+      }
+    };
+    signal.addEventListener('abort',leave,{once:true});
+    try {
+      const value=await load.promise;
+      signal.throwIfAborted();
+      return value;
+    } finally {
+      signal.removeEventListener('abort',leave);
+      if (!signal.aborted) leave();
+    }
+  }
+  async fill(key,load,fill,weight) {
+    try {
+      const value=await fill(load.controller.signal);
+      load.controller.signal.throwIfAborted();
       const bytes = weight(value);
       if (bytes <= this.cap) {
         while (this.bytes + bytes > this.cap || this.entries.size >= 512) {
@@ -55,19 +83,34 @@ class Cache {
         this.bytes += bytes;
       }
       return value;
-    }).finally(()=>this.pending.delete(key));
-    this.pending.set(key,promise);
-    return promise;
+    } finally {
+      if (this.pending.get(key)===load) this.pending.delete(key);
+    }
   }
 }
 
 function workers(slots, timeoutMs) {
   const waiting = [];
-  const run = async job=>{
+  const run = async (signal,job)=>{
+    signal.throwIfAborted();
     requireThat(waiting.length < 10,503,'queue busy');
-    if (!slots) await new Promise(resolve=>waiting.push(resolve));
+    if (!slots) await new Promise((resolve,reject)=>{
+      const cancel=()=>{
+        waiting.splice(waiting.indexOf(start),1);
+        reject(signal.reason);
+      };
+      const start=()=>{
+        signal.removeEventListener('abort',cancel);
+        resolve();
+      };
+      signal.addEventListener('abort',cancel,{once:true});
+      waiting.push(start);
+    });
     else slots--;
-    try { return await job(timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined); }
+    try {
+      signal.throwIfAborted();
+      return await job(timeoutMs ? AbortSignal.any([signal,AbortSignal.timeout(timeoutMs)]) : signal);
+    }
     finally {
       if (waiting.length) waiting.shift()();
       else slots++;
@@ -202,7 +245,7 @@ export function createHandler(origin, report=()=>{}, {jobMs=105000, probeMs=3000
   const metadata=workers(2,jobMs);
   const schedule=workers(2,jobMs);
   const encode=workers(1,jobMs);
-  let warming=false;
+  let warming;
   let requests=0;
 
   async function serve(req,res) {
@@ -211,7 +254,9 @@ export function createHandler(origin, report=()=>{}, {jobMs=105000, probeMs=3000
     const url=base.origin+source;
     // A one-byte GET exercises the same access and Range path as all
     // subsequent reads. A stale or revoked URL cannot hit a warm cache.
-    const auth=await range(url,0,1,AbortSignal.timeout(probeMs));
+    const client=new AbortController();
+    res.once('close',()=>{ if(!res.writableFinished) client.abort(); });
+    const auth=await range(url,0,1,AbortSignal.any([client.signal,AbortSignal.timeout(probeMs)]));
     const key=createHash('sha256').update(JSON.stringify([source,auth.size,auth.validator])).digest('hex');
     // Align requests with the provider's slice boundaries. Cache each
     // successful part independently, even if its neighbor times out.
@@ -230,9 +275,8 @@ export function createHandler(origin, report=()=>{}, {jobMs=105000, probeMs=3000
           signal.throwIfAborted();
           if(background && (io.available()<4 || (res.destroyed && !res.writableFinished))) return;
           const i=next++, [a,b]=ranges[i];
-          parts[i]=await chunks.get(key+':'+a+'-'+b,()=>io(async ()=>{
-            signal.throwIfAborted();
-            return (await range(url,a,b,signal,auth)).data;
+          parts[i]=await chunks.get(key+':'+a+'-'+b,signal,shared=>io(shared,async ()=>{
+            return (await range(url,a,b,shared,auth)).data;
           }));
         }
       }
@@ -245,7 +289,7 @@ export function createHandler(origin, report=()=>{}, {jobMs=105000, probeMs=3000
     };
     const read=(a,b,signal)=>readParts([a,b],signal);
     const file={size:auth.size,block:read};
-    const index=await indexes.get(key,()=>metadata(async signal=>{
+    const index=await indexes.get(key,client.signal,shared=>metadata(shared,async signal=>{
       let readError;
       try {
         const ix=await readIndex(async (a,b)=>{
@@ -284,7 +328,7 @@ export function createHandler(origin, report=()=>{}, {jobMs=105000, probeMs=3000
     const span=index.segments[n];
     requireThat(span,404,'unknown segment');
     if (index.compat) {
-      const body=await results.get(key+':compat:'+n,()=>encode(async signal=>{
+      const body=await results.get(key+':compat:'+n,client.signal,shared=>encode(shared,async signal=>{
         const ts=await convertSegment(file,index,span,signal);
         report({n,start:span.start,end:span.end,bytes:ts.length,compat:true});
         return ts;
@@ -293,8 +337,11 @@ export function createHandler(origin, report=()=>{}, {jobMs=105000, probeMs=3000
     }
     // Adjacent GOPs share pre-roll and look-ahead. Cache individual
     // ranges rather than fetching overlapping windows for every request.
+    if (!track && warming?.key===key && n!==warming.next && n!==warming.next-1) {
+      warming.controller.abort();
+    }
     const readSpan=({cuts},signal)=>readParts(cuts,signal);
-    const video=i=>results.get(key+':video:'+i,()=>schedule(async signal=>{
+    const video=i=>results.get(key+':video:'+i,client.signal,shared=>schedule(shared,async signal=>{
       const segment=index.segments[i];
       const {start,end}=segment;
       const window=mediaWindow(await readSpan(segment,signal),index,start,end);
@@ -306,7 +353,7 @@ export function createHandler(origin, report=()=>{}, {jobMs=105000, probeMs=3000
     // Acquire the mapping before reserving a worker, including when the
     // subtitle playlist wins the initial load race.
     if (track && index.anchor==null) index.anchor=subtitleAnchor(await video(0));
-    const body=track ? await results.get(key+':'+name,()=>schedule(async signal=>{
+    const body=track ? await results.get(key+':'+name,client.signal,shared=>schedule(shared,async signal=>{
       const early=await earlierText(index,span,track,(a,b)=>read(a,b,signal));
       const current=await readSpan(span,signal);
       return vtt(early.length?Buffer.concat([...early,current]):current,index,span,track);
@@ -318,9 +365,10 @@ export function createHandler(origin, report=()=>{}, {jobMs=105000, probeMs=3000
     if(preload && !track && following && !warming && io.available()===4 && !res.destroyed){
       const cuts=[span.hi,...following.cuts.filter(pos=>pos>span.hi)];
       if(cuts.length>1 && following.hi-span.hi<=8*MiB){
-        warming=true;
-        readParts(cuts,AbortSignal.timeout(jobMs),true)
-          .catch(()=>{}).finally(()=>{warming=false;});
+        const controller=new AbortController();
+        warming={key,next:n+1,controller};
+        readParts(cuts,AbortSignal.any([controller.signal,AbortSignal.timeout(jobMs)]),true)
+          .catch(()=>{}).finally(()=>{warming=undefined;});
       }
     }
   }
@@ -333,6 +381,7 @@ export function createHandler(origin, report=()=>{}, {jobMs=105000, probeMs=3000
       requireThat(requests<=24,503,'service busy');
       await serve(req,res);
     } catch(error) {
+      if (res.destroyed) return;
       const status=error.status || (['TimeoutError','AbortError'].includes(error.name)?504:502);
       report({status,reason:error.message});
       if (!res.headersSent) res.writeHead(status,{'Content-Type':'text/plain'});

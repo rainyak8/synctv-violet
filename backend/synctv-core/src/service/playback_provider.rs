@@ -49,6 +49,24 @@ impl AlistPlaybackProviderService {
             .await
     }
 
+    pub async fn browser_direct_link(
+        &self,
+        request: AlistFileStreamRequest<'_>,
+        store: Arc<dyn ProviderStore>,
+        request_control: Option<&ExecutionControl>,
+    ) -> Result<Option<(String, String)>, ProviderError> {
+        self.runtime
+            .providers
+            .alist
+            .browser_direct_link(
+                request,
+                Some(&store),
+                self.runtime.provider_access_service.as_ref(),
+                request_control,
+            )
+            .await
+    }
+
     pub async fn transcoded_hls_manifest_action(
         &self,
         version: &str,

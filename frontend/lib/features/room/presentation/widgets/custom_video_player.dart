@@ -60,7 +60,7 @@ class CustomVideoPlayer extends StatefulWidget {
   /// fills the app's own surface — the browser viewport on web (theater
   /// mode, like bilibili's web fullscreen) or the app window on desktop.
   /// The room screen only provides it on web and desktop builds, so the
-  /// player renders the second fullscreen button when it is non-null.
+  /// mobile player keeps this option in the overflow menu.
   final VoidCallback? onSurfaceFullScreen;
 
   /// Enters true fullscreen — the browser document on web, the OS window on
@@ -95,6 +95,8 @@ class CustomVideoPlayer extends StatefulWidget {
   final Future<bool> Function(bool enabled)? onLoopPlaybackChanged;
   final Future<bool> Function(bool enabled)? onShufflePlaybackChanged;
   final VoidCallback? onReloadPlayback;
+  final VoidCallback? onUseProxy;
+  final bool usingOpenListProxy;
   final VideoPlayerInteractionMode interactionMode;
   final ResourceUrlResolver resourceUrlResolver;
   final PlayerVolumePreferencesController volumePreferences;
@@ -149,6 +151,8 @@ class CustomVideoPlayer extends StatefulWidget {
     this.onLoopPlaybackChanged,
     this.onShufflePlaybackChanged,
     this.onReloadPlayback,
+    this.onUseProxy,
+    this.usingOpenListProxy = false,
     this.interactionMode = VideoPlayerInteractionMode.mobile,
     this.resourceUrlResolver = const IdentityResourceUrlResolver(),
   });
@@ -382,6 +386,7 @@ class _PlayerOverflowSwitchRow extends StatelessWidget {
 
 class _PlayerOverflowActionRow extends StatelessWidget {
   const _PlayerOverflowActionRow({
+    super.key,
     required this.icon,
     required this.label,
     required this.onPressed,
@@ -2070,8 +2075,20 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     if (_showControls) _startHideTimer();
   }
 
+  bool get _canResumeLocally =>
+      !widget.controller.value.isPlaying &&
+      !widget.controller.value.isCompleted &&
+      widget.isPlaybackExpectedToBePlaying?.call() == true;
+
   Future<void> _togglePlayPause() async {
-    if (!widget.canControlPlayback) return;
+    if (!widget.canControlPlayback) {
+      if (!_canResumeLocally) return;
+      await _restoreAutoplayAudio();
+      if (!mounted || !_canResumeLocally) return;
+      await (widget.browserAutoplay?.play(widget.controller) ??
+          widget.controller.play());
+      return;
+    }
     final nextIsPlaying = !widget.controller.value.isPlaying;
     if (widget.controller.value.isPlaying) {
       await widget.controller.pause();
@@ -2284,6 +2301,11 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     );
   }
 
+  bool get _surfaceInMenu =>
+      !_isDesktopMode &&
+      !widget.isFullScreen &&
+      widget.onSurfaceFullScreen != null;
+
   Future<void> _openOverflowMenu(
     BuildContext anchorContext,
     List<
@@ -2322,8 +2344,17 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
       0,
       (height, control) => height + (control.onSwitchChanged == null ? 40 : 52),
     );
+    final direct = widget.onUseProxy != null;
+    final showRoute = direct || widget.usingOpenListProxy;
+    final showSurface = _surfaceInMenu;
+    void dismissAndRun(BuildContext menu, VoidCallback? action) {
+      Navigator.of(menu).pop();
+      action?.call();
+    }
     final contentHeight =
         8.0 +
+        (showRoute ? 40.0 : 0.0) +
+        (showSurface ? 40.0 : 0.0) +
         (widget.onFreeModeChanged == null ? 0 : 52.0) +
         (controls.isEmpty
             ? 0
@@ -2357,6 +2388,33 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  if (showRoute)
+                    SizedBox(
+                      height: 40,
+                      child: _PlayerOverflowActionRow(
+                        key: const Key('playback_route_action'),
+                        icon: direct
+                            ? Icons.cloud_done_outlined
+                            : Icons.dns_outlined,
+                        label: direct
+                            ? context.l10n.baiduDirectPlaybackAction
+                            : context.l10n.openListProxyPlaybackAction,
+                        onPressed: () => dismissAndRun(
+                          context,
+                          direct ? widget.onUseProxy : widget.onReloadPlayback,
+                        ),
+                      ),
+                    ),
+                  if (showSurface)
+                    SizedBox(
+                      height: 40,
+                      child: _PlayerOverflowActionRow(
+                        icon: Icons.smart_display_rounded,
+                        label: context.l10n.webFullscreen,
+                        onPressed: () =>
+                            dismissAndRun(context, widget.onSurfaceFullScreen),
+                      ),
+                    ),
                   if (widget.onFreeModeChanged != null)
                     _PlayerOverflowSwitchRow(
                       key: const Key('free_mode_toggle'),
@@ -2485,7 +2543,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     // Inline surface fullscreen: separate buttons for surface fullscreen
     // (the browser viewport on web, the app window on desktop) and true
     // fullscreen (browser Fullscreen API / OS window fullscreen).
-    if (!widget.isFullScreen && surfaceFullScreen != null) {
+    if (!widget.isFullScreen && surfaceFullScreen != null && !_surfaceInMenu) {
       return Row(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -2518,8 +2576,10 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
       tooltip: widget.isFullScreen
           ? context.l10n.exitFullscreen
           : context.l10n.fullscreen,
-      onPressed: widget.onToggleFullScreen,
-      iconSize: widget.isFullScreen ? 24 : iconSize,
+      onPressed: widget.isFullScreen
+          ? widget.onToggleFullScreen
+          : widget.onTrueFullScreen ?? widget.onToggleFullScreen,
+      iconSize: widget.isFullScreen || _surfaceInMenu ? 24 : iconSize,
     );
   }
 
@@ -3698,6 +3758,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
         detailedStatisticsVisible: _showDetailedStatistics,
         canSync: widget.onSync != null,
         canReloadSource: widget.onReloadPlayback != null,
+        canUseProxy: widget.onUseProxy != null,
         canEnterPictureInPicture: widget.onPictureInPictureChanged != null,
       ),
     );
@@ -3725,6 +3786,9 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
         break;
       case PlaybackContextMenuAction.reloadSource:
         widget.onReloadPlayback?.call();
+        break;
+      case PlaybackContextMenuAction.useProxy:
+        widget.onUseProxy?.call();
         break;
       case PlaybackContextMenuAction.pictureInPicture:
         widget.onPictureInPictureChanged?.call(!_pictureInPictureActive);
@@ -3850,10 +3914,6 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                       ? null
                       : _togglePlayPause)
                 : _toggleControls,
-            onDoubleTap:
-                _isDesktopMode || !widget.canControlPlayback || widget.isLive
-                ? null
-                : _togglePlayPause,
             onHorizontalDragStart: _isDesktopMode
                 ? null
                 : _onHorizontalDragStart,
@@ -3868,7 +3928,17 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
             child: Stack(
               alignment: Alignment.center,
               children: [
-                _buildVideoContent(videoValue),
+                // Only the picture should wait for a possible second tap.
+                // Safari needs the fullscreen button's original tap gesture.
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  excludeFromSemantics: true,
+                  onDoubleTap:
+                      _isDesktopMode || !widget.canControlPlayback || widget.isLive
+                      ? null
+                      : _togglePlayPause,
+                  child: _buildVideoContent(videoValue),
+                ),
                 if (temporarilyMuted)
                   Positioned(
                     top: 12,
@@ -4033,7 +4103,8 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                                     ? 0.0
                                     : 4.0;
                                 final playPauseControl = _PlayerIconButton(
-                                  onPressed: widget.canControlPlayback
+                                  onPressed:
+                                      widget.canControlPlayback || _canResumeLocally
                                       ? _togglePlayPause
                                       : null,
                                   tooltip: videoValue.isPlaying
@@ -4363,6 +4434,9 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                                     : _buildFullscreenControl(iconSize);
                                 final showOverflow =
                                     hiddenControls.isNotEmpty ||
+                                    _surfaceInMenu ||
+                                    widget.onUseProxy != null ||
+                                    widget.usingOpenListProxy ||
                                     widget.onFreeModeChanged != null;
 
                                 return Column(

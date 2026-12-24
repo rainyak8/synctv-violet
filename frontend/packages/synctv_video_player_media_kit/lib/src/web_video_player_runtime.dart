@@ -12,6 +12,7 @@ import 'package:web/web.dart' as web;
 import 'video_player_runtime.dart';
 import 'web_engine_loader.dart';
 import 'web_playback_engine.dart';
+import 'web_video_fullscreen.dart';
 import 'web_video_playback_controller.dart';
 
 const bool usesPlatformWebVideoPlayerRuntime = true;
@@ -41,6 +42,7 @@ class WebVideoPlayerRuntime
         AdaptiveVideoTrackRuntime,
         VideoSharpeningRuntime,
         WebVideoPlayerOptionsRuntime,
+        NativeVideoFullscreenRuntime,
         PictureInPictureRuntime {
   WebVideoPlayerRuntime(int textureId)
     : _viewType = 'synctv-video-player-$textureId',
@@ -90,6 +92,7 @@ class WebVideoPlayerRuntime
 
   final String _viewType;
   final web.HTMLVideoElement _video;
+  late final _fullscreen = WebVideoFullscreen(_video);
   late final _playback = WebVideoPlaybackController(
     _video,
     onError: reportOpenError,
@@ -114,6 +117,8 @@ class WebVideoPlayerRuntime
   bool _disposed = false;
   int _mediaGeneration = 0;
   Timer? _initializationTimeoutTimer;
+  Timer? _directMonitor;
+  int _directProgress = 0;
   web.EventHandler? _onContextMenu;
   web.EventHandler? _onEnterPictureInPicture;
   web.EventHandler? _onLeavePictureInPicture;
@@ -227,22 +232,33 @@ class WebVideoPlayerRuntime
     if (!_isCurrentMediaGeneration(generation)) return;
     final resolvedUri = _resolveMediaUri(media.uri);
     final uri = Uri.parse(resolvedUri);
-    final transport = detectWebPlaybackTransport(
-      formatHint: media.extras?['formatHint'] as String?,
-      uri: uri,
-    );
+    final hint = media.extras?['formatHint'] as String?;
+    if (hint != null && hint.startsWith('violet-direct-')) {
+      _engineKind = WebPlaybackEngine.progressive;
+      _monitorDirectFile(generation, mkv: hint == 'violet-direct-mkv');
+      _openNative(resolvedUri);
+      return;
+    }
+    final transport = detectWebPlaybackTransport(formatHint: hint, uri: uri);
     final isLive = media.extras?['isLive'] == 'true';
-    // Native HLS can report playable but expose no VTT tracks in Chrome.
-    // Only opt this provider route into our bundled MSE player.
-    _mkvHls = transport == WebPlaybackTransport.hls &&
+    // Apple's system video player needs the native HLS pipeline. Chrome
+    // may claim native HLS but hide VTT tracks, so keep MSE elsewhere.
+    final nativeHls =
+        _video.canPlayType('application/vnd.apple.mpegurl').isNotEmpty ||
+        (isMobileAppleWebKit &&
+            _video.canPlayType('application/x-mpegURL').isNotEmpty);
+    _mkvHls =
+        transport == WebPlaybackTransport.hls &&
         uri.path.contains('/api/violet-mkv/v1/') &&
+        !(isMobileAppleWebKit && nativeHls) &&
         globalContext.has('MediaSource') &&
-        web.MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E, mp4a.40.2"');
+        web.MediaSource.isTypeSupported(
+          'video/mp4; codecs="avc1.42E01E, mp4a.40.2"',
+        );
     _updateSharpening();
     final engine = selectWebPlaybackEngine(
       transport: transport,
-      nativeHls: !_mkvHls &&
-          _video.canPlayType('application/vnd.apple.mpegurl').isNotEmpty,
+      nativeHls: !_mkvHls && nativeHls,
     );
     _engineKind = engine;
 
@@ -272,6 +288,70 @@ class WebVideoPlayerRuntime
     _video.load();
   }
 
+  // Browsers can silently skip an unsupported MKV audio track while continuing
+  // to play video. Inspect the actual element, without requiring CORS access
+  // to the media or interpreting autoplay muting as a missing track.
+  void _monitorDirectFile(int generation, {required bool mkv}) {
+    final before = _readInt(_video, 'webkitAudioDecodedByteCount') ?? 0;
+    var last = 0.0;
+    var stalled = 0;
+    var playing = 0;
+    var progress = 0;
+    var idle = 0;
+    _directMonitor = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!_isCurrentMediaGeneration(generation)) {
+        timer.cancel();
+        return;
+      }
+      final now = _video.currentTime;
+      final advancing = now > last && !_video.seeking && _video.readyState >= 2;
+      final seeking = _video.seeking && now != last;
+      last = now;
+      idle = progress == _directProgress ? idle + 1 : 0;
+      progress = _directProgress;
+      if (!_initialized) {
+        // Allow the normal seven-second startup budget while metadata is
+        // arriving. Fail sooner for a silent connection with no media data.
+        if (_video.readyState == 0 && idle >= 4) {
+          reportOpenError(
+            PlatformException(code: 'direct_no_data'),
+            StackTrace.current,
+          );
+        }
+        return;
+      }
+      if (_video.paused || _video.ended || seeking) {
+        stalled = 0;
+        idle = 0;
+        return;
+      }
+      if (advancing) {
+        stalled = 0;
+        idle = 0;
+        if (++playing != 2) return;
+        final bytes = _readInt(_video, 'webkitAudioDecodedByteCount');
+        final tracks = _readInt(
+          _video.getProperty<JSAny?>('audioTracks'.toJS),
+          'length',
+        );
+        final audio = bytes != null
+            ? bytes > before
+            : _readBool(_video, 'mozHasAudio') ??
+                  (tracks != null ? tracks > 0 : null);
+        if (audio ?? !mkv) return;
+      } else {
+        final noData = !_video.seeking && _video.readyState < 2 && idle >= 6;
+        if (++stalled < 12 && !noData) return;
+      }
+      reportOpenError(
+        PlatformException(
+          code: advancing ? 'direct_audio_unavailable' : 'direct_stalled',
+        ),
+        StackTrace.current,
+      );
+    });
+  }
+
   Future<bool> _openHls(String uri, int generation) async {
     final constructor = await _engineLoader.load(_hlsBundle) as JSFunction;
     if (!_isCurrentMediaGeneration(generation)) return false;
@@ -287,21 +367,35 @@ class WebVideoPlayerRuntime
       'lowLatencyMode': !_mkvHls,
       'backBufferLength': _mkvHls ? 24 : 60,
       if (_mkvHls) ...{
-          'maxBufferLength': 60,
-          'maxMaxBufferLength': 90,
-          // hls.js uses this byte target to extend the 60s buffer up to 90s.
-          'maxBufferSize': 48 * 1024 * 1024,
+        'maxBufferLength': 60,
+        'maxMaxBufferLength': 90,
+        // hls.js uses this byte target to extend the 60s buffer up to 90s.
+        'maxBufferSize': 48 * 1024 * 1024,
         // A cold range read and audio conversion happen before the first
         // response byte. Avoid restarting that work after just ten seconds.
-        for (final policy in ['manifestLoadPolicy', 'playlistLoadPolicy', 'fragLoadPolicy'])
+        for (final policy in [
+          'manifestLoadPolicy',
+          'playlistLoadPolicy',
+          'fragLoadPolicy',
+        ])
           policy: {
             'default': {
               // The master may need a cold head read and a trailing MKV
               // index. Let the server finish it before starting a duplicate.
-              'maxTimeToFirstByteMs': policy == 'playlistLoadPolicy' ? 60000 : 145000,
+              'maxTimeToFirstByteMs': policy == 'playlistLoadPolicy'
+                  ? 60000
+                  : 145000,
               'maxLoadTimeMs': policy == 'playlistLoadPolicy' ? 75000 : 180000,
-              'timeoutRetry': {'maxNumRetry': 1, 'retryDelayMs': 500, 'maxRetryDelayMs': 1000},
-              'errorRetry': {'maxNumRetry': 2, 'retryDelayMs': 1000, 'maxRetryDelayMs': 4000},
+              'timeoutRetry': {
+                'maxNumRetry': 1,
+                'retryDelayMs': 500,
+                'maxRetryDelayMs': 1000,
+              },
+              'errorRetry': {
+                'maxNumRetry': 2,
+                'retryDelayMs': 1000,
+                'maxRetryDelayMs': 4000,
+              },
             },
           },
       },
@@ -561,7 +655,8 @@ class WebVideoPlayerRuntime
       for (final (index, track) in tracks.indexed)
         EmbeddedSubtitleTrack(
           id: 'hls:$index',
-          label: _readString(track, 'name') ??
+          label:
+              _readString(track, 'name') ??
               _readString(track, 'lang') ??
               '${index + 1}',
         ),
@@ -908,14 +1003,25 @@ class WebVideoPlayerRuntime
     _video.addEventListener('leavepictureinpicture', _onLeavePictureInPicture);
     _subscriptions.addAll([
       _video.onLoadedMetadata.listen(_notifyInitialized),
-      _video.onCanPlay.listen(_notifyInitialized),
+      _video.onCanPlay.listen((event) {
+        _notifyInitialized(event);
+        _setBuffering(false);
+      }),
       _video.onCanPlayThrough.listen((_) => _setBuffering(false)),
       _video.onPlaying.listen((_) => _setBuffering(false)),
+      const web.EventStreamProvider<web.Event>('progress')
+          .forTarget(_video)
+          .listen((_) {
+            if (_directMonitor != null) _directProgress++;
+          }),
       _video.onWaiting.listen((_) {
         _setBuffering(true);
         _sendBufferingRanges();
       }),
-      _video.onStalled.listen((_) => _setBuffering(true)),
+      _video.onStalled.listen((_) {
+        // A network stall can occur while the player has plenty buffered.
+        if (_video.readyState < 3) _setBuffering(true);
+      }),
       _video.onPlay.listen((_) {
         _sendEvent(
           VideoEvent(
@@ -970,6 +1076,12 @@ class WebVideoPlayerRuntime
 
   void _notifyInitialized(Object? _) {
     if (_disposed || _initialized) return;
+    if (_directMonitor != null &&
+        (_video.videoWidth == 0 ||
+            !_video.duration.isFinite ||
+            _video.duration <= 0)) {
+      return;
+    }
     final duration = _video.duration.isFinite && _video.duration >= 0
         ? Duration(
             milliseconds: (_video.duration * Duration.millisecondsPerSecond)
@@ -1053,10 +1165,28 @@ class WebVideoPlayerRuntime
   }
 
   @override
-  Future<void> play() => _playback.play();
+  Future<void> play() async {
+    final generation = _mediaGeneration;
+    _fullscreen.playbackCommand(true);
+    try {
+      await _playback.play();
+    } on PlatformException catch (error, stack) {
+      if (!_isCurrentMediaGeneration(generation)) return;
+      _fullscreen.playbackCommand(!_video.paused);
+      if (_directMonitor == null) rethrow;
+      if (error.code == 'NotAllowedError' || error.code == 'AbortError') {
+        // Keep browser autoplay handling local to the controller.
+        throw PlatformException(code: error.code);
+      }
+      reportOpenError(error, stack);
+    }
+  }
 
   @override
-  Future<void> pause() async => _playback.pause();
+  Future<void> pause() async {
+    _fullscreen.playbackCommand(false);
+    _playback.pause();
+  }
 
   @override
   Future<void> setLooping(bool looping) async => _video.loop = looping;
@@ -1071,6 +1201,7 @@ class WebVideoPlayerRuntime
   Future<void> seekTo(Duration position) async {
     final seconds = position.inMilliseconds / Duration.millisecondsPerSecond;
     if ((_video.currentTime - seconds).abs() > 0.001) {
+      _fullscreen.seekCommand(seconds);
       _video.currentTime = seconds;
     }
   }
@@ -1099,6 +1230,30 @@ class WebVideoPlayerRuntime
     if (!options.allowRemotePlayback) _video.disableRemotePlayback = true;
     if (options.poster != null) _video.poster = options.poster.toString();
   }
+
+  @override
+  bool get supportsNativeFullscreen =>
+      !_disposed && _initialized && _fullscreen.supported;
+
+  @override
+  bool get nativeFullscreenInteractionPending =>
+      !_disposed && _fullscreen.interactionPending;
+
+  @override
+  bool enterNativeFullscreen({
+    VoidCallback? onUnavailable,
+    void Function(bool)? onPlaybackChanged,
+    void Function(Duration)? onSeek,
+    VoidCallback? onExit,
+  }) =>
+      !_disposed &&
+      _initialized &&
+      _fullscreen.enter(
+        onUnavailable: onUnavailable,
+        onPlaybackChanged: onPlaybackChanged,
+        onSeek: onSeek,
+        onExit: onExit,
+      );
 
   @override
   Future<bool> enterPictureInPicture() async {
@@ -1152,6 +1307,15 @@ class WebVideoPlayerRuntime
   @override
   void reportOpenError(Object error, StackTrace stackTrace) {
     if (_disposed || _events.isClosed) return;
+    if (_directMonitor != null) {
+      if (!_directMonitor!.isActive) return;
+      _directMonitor?.cancel();
+      // Browser errors may include a signed download URL.
+      error = PlatformException(
+        code: error is PlatformException ? error.code : 'direct_media_error',
+        message: 'The direct media source is unavailable.',
+      );
+    }
     _initializationTimeoutTimer?.cancel();
     _initializationTimeoutTimer = null;
     _events.addError(
@@ -1163,6 +1327,10 @@ class WebVideoPlayerRuntime
   }
 
   Future<void> _resetMedia() async {
+    _fullscreen.reset();
+    _directMonitor?.cancel();
+    _directMonitor = null;
+    _directProgress = 0;
     _playback.pause();
     _initialized = false;
     _initializationTimeoutTimer?.cancel();

@@ -9,6 +9,7 @@
 //! behavior.
 
 mod full_response;
+mod window;
 
 use std::collections::BinaryHeap;
 use std::sync::Arc;
@@ -915,6 +916,38 @@ impl SliceCache {
             request_control,
         } = context;
 
+        let (total_size, expected_len, meta) = self
+            .validate_slice_response(
+                &resp,
+                meta_key,
+                slice_index,
+                known_total_size,
+                range_start,
+                self.config.slice_size,
+            )
+            .await?;
+        let data = read_exact_slice_body(resp, expected_len, request_control).await?;
+        let fetched =
+            Self::fetched_slice_from_meta(total_size, Some(&meta), data.clone(), cache_status);
+        self.put_resource_meta_by_key(meta_key.to_owned(), meta);
+        self.backend
+            .put(key, StoredEntry::new(data, self.config.segment_ttl))
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to store slice in cache: {e}"))?;
+        Ok(fetched)
+    }
+
+    /// A single cache entry and a merged read must obey the same range and
+    /// resource-version checks before accepting any bytes from the origin.
+    async fn validate_slice_response(
+        &self,
+        resp: &reqwest::Response,
+        meta_key: &str,
+        slice_index: u64,
+        known_total_size: Option<u64>,
+        range_start: u64,
+        width: usize,
+    ) -> anyhow::Result<(u64, usize, CachedResourceMeta)> {
         if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
             return Err(anyhow::anyhow!(
                 "Upstream returned {} for slice {} (expected 206 Partial Content)",
@@ -933,14 +966,13 @@ impl SliceCache {
         let cr = parse_content_range(content_range)?;
         let (total_size, expected_len) = response_extent(
             range_start,
-            self.config.slice_size,
+            width,
             cr.start,
             cr.end,
             cr.complete_length,
             known_total_size,
         ).with_context(|| format!(
-            "Content-Range mismatch: got {content_range}, requested slice at {range_start} with width {} and known total {known_total_size:?}",
-            self.config.slice_size
+            "Content-Range mismatch: got {content_range}, requested slice at {range_start} with width {width} and known total {known_total_size:?}"
         ))?;
 
         // Extract headers for metadata before consuming body.
@@ -1012,41 +1044,21 @@ impl SliceCache {
             ));
         }
 
-        let data = read_exact_slice_body(resp, expected_len, request_control).await?;
-
-        self.put_resource_meta_by_key(
-            meta_key.to_owned(),
+        Ok((
+            total_size,
+            expected_len,
             CachedResourceMeta {
                 status: Some(reqwest::StatusCode::PARTIAL_CONTENT.as_u16()),
-                etag: resp_etag.clone(),
-                last_modified: resp_last_modified.clone(),
+                etag: resp_etag,
+                last_modified: resp_last_modified,
                 total_size: Some(total_size),
                 supports_ranges: true,
-                content_type: resp_content_type.clone(),
-                content_encoding: resp_content_encoding.clone(),
+                content_type: resp_content_type,
+                content_encoding: resp_content_encoding,
                 validated_at: std::time::SystemTime::now(),
                 last_accessed: std::time::SystemTime::now(),
             },
-        );
-
-        // Insert into cache with TTL.
-        let entry = StoredEntry::new(data.clone(), self.config.segment_ttl);
-        self.backend
-            .put(key, entry)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to store slice in cache: {e}"))?;
-
-        Ok(FetchedSlice {
-            slice: CachedSlice {
-                total_size,
-                content_type: resp_content_type,
-                content_encoding: resp_content_encoding,
-                etag: resp_etag,
-                last_modified: resp_last_modified,
-                data,
-            },
-            status: cache_status,
-        })
+        ))
     }
 
     /// Removes the cached slices of a resource and keeps its metadata.

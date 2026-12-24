@@ -42,3 +42,29 @@ bool shouldAutoSeekToPlaybackSyncTarget({
   return (currentPositionSeconds - target.positionSeconds).abs() >
       driftThresholdSeconds;
 }
+
+/// A new room command can move the playhead while the local player waits
+/// for data. Compare the two *room* clocks, never the buffering player.
+bool roomPositionJumped({
+  required SyncTvPlaybackStatus? previous,
+  required SyncTvPlaybackStatus next,
+  required double driftThresholdSeconds,
+}) {
+  if (previous == null || !previous.hasSamePlaybackSource(next)) return false;
+  final newCommand =
+      next.clientOperationId.isNotEmpty &&
+      next.clientOperationId != previous.clientOperationId;
+  // Older clients can omit the command ID. A new state version can still
+  // carry an explicit seek. Replayed snapshots must not repeat that seek.
+  final newVersion =
+      next.version != null &&
+      previous.version != null &&
+      next.version! > previous.version!;
+  if (!newCommand && !newVersion) return false;
+  var expected = previous.currentTime;
+  if (previous.isPlaying && previous.generatedAtMillis > 0) {
+    final elapsed = next.generatedAtMillis - previous.generatedAtMillis;
+    if (elapsed > 0) expected += elapsed / 1000 * previous.playbackRate;
+  }
+  return (next.currentTime - expected).abs() >= driftThresholdSeconds;
+}

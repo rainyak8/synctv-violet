@@ -17,6 +17,9 @@ use synctv_proxy::slice_cache::{
     SliceCacheConfig,
 };
 
+#[path = "slice_cache/progressive.rs"]
+mod progressive;
+
 fn mock_public_origin(mock_server: &MockServer) -> String {
     format!("http://cdn.example.com:{}", mock_server.address().port())
 }
@@ -27,6 +30,7 @@ fn mock_public_url(mock_server: &MockServer, path: &str) -> String {
 
 fn mock_client(mock_server: &MockServer) -> reqwest::Client {
     reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .resolve("cdn.example.com", *mock_server.address())
         .build()

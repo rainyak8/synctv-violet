@@ -1504,6 +1504,15 @@ class AppLocalizationsEn extends AppLocalizations {
   String get reloadPlaybackSource => 'Reload playback source';
 
   @override
+  String get useProxyPlayback => 'Use compatibility playback';
+
+  @override
+  String get baiduDirectPlaybackAction => 'Baidu direct · Use proxy';
+
+  @override
+  String get openListProxyPlaybackAction => 'Server proxy · Reload';
+
+  @override
   String get copyPlaybackDebugInfo => 'Copy debug information';
 
   @override

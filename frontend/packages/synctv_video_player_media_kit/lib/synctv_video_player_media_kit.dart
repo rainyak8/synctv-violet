@@ -7,6 +7,7 @@ export 'src/cancellable_media_kit_video_player.dart'
     show
         AdaptiveAudioTrackController,
         AdaptiveVideoTrackController,
+        BrowserNativeFullscreenController,
         BrowserPictureInPictureController,
         CancellableMediaKitVideoPlayer,
         EmbeddedSubtitleController,
@@ -26,6 +27,7 @@ export 'src/video_player_runtime.dart'
         AdaptiveVideoTrackSnapshot,
         EmbeddedSubtitleRuntime,
         EmbeddedSubtitleTrack,
+        NativeVideoFullscreenRuntime,
         PictureInPictureRuntime,
         VideoPlayerRuntime,
         VideoPlayerRuntimeFactory,

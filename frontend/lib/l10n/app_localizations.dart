@@ -2556,6 +2556,24 @@ abstract class AppLocalizations {
   /// **'Reload playback source'**
   String get reloadPlaybackSource;
 
+  /// No description provided for @useProxyPlayback.
+  ///
+  /// In en, this message translates to:
+  /// **'Use compatibility playback'**
+  String get useProxyPlayback;
+
+  /// No description provided for @baiduDirectPlaybackAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Baidu direct · Use proxy'**
+  String get baiduDirectPlaybackAction;
+
+  /// No description provided for @openListProxyPlaybackAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Server proxy · Reload'**
+  String get openListProxyPlaybackAction;
+
   /// No description provided for @copyPlaybackDebugInfo.
   ///
   /// In en, this message translates to:

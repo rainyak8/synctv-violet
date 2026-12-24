@@ -118,6 +118,18 @@ abstract interface class PictureInPictureRuntime {
   Future<void> exitPictureInPicture();
 }
 
+abstract interface class NativeVideoFullscreenRuntime {
+  bool get supportsNativeFullscreen;
+  bool get nativeFullscreenInteractionPending;
+
+  bool enterNativeFullscreen({
+    VoidCallback? onUnavailable,
+    void Function(bool)? onPlaybackChanged,
+    void Function(Duration)? onSeek,
+    VoidCallback? onExit,
+  });
+}
+
 abstract interface class VideoPlayerRuntime {
   Stream<VideoEvent> get events;
 

@@ -1347,6 +1347,15 @@ class AppLocalizationsZh extends AppLocalizations {
   String get reloadPlaybackSource => '重新加载播放源';
 
   @override
+  String get useProxyPlayback => '改用兼容播放';
+
+  @override
+  String get baiduDirectPlaybackAction => '百度直连 · 改用兼容播放';
+
+  @override
+  String get openListProxyPlaybackAction => '服务器转发 · 重新加载';
+
+  @override
   String get copyPlaybackDebugInfo => '复制调试信息';
 
   @override

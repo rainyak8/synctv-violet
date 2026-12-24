@@ -38,6 +38,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod direct;
 mod shared;
 use shared::SharedBinding;
 
@@ -2878,7 +2879,13 @@ impl MediaProvider for AlistProvider {
         );
         let cache_ttl = Duration::from_mins(15);
         let shared = Self::is_shared_server(&config.server_id);
-        let proxy_mode = if shared {
+        let browser_route = matches!(
+            config.proxy_mode,
+            crate::models::PlaybackProxyMode::DirectPrefer
+        ) && playback_client_profile
+            .is_some_and(|p| p.is_web() && p.supports_provider_proxy)
+            && direct::offer_browser_route(&config.server_id, &binding.path);
+        let proxy_mode = if shared || browser_route {
             crate::models::PlaybackProxyMode::Only
         } else {
             config.proxy_mode
