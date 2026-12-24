@@ -8,7 +8,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {gzipSync} from 'node:zlib';
 import {readIndex, mediaWindow, subtitleCues, earlierText} from './index.mjs';
 import {mux, subtitleAnchor} from './mux.mjs';
-import {probeMovie, convertSegment} from './fallback.mjs';
+import {movieDemuxer, probeMovie, convertSegment} from './fallback.mjs';
 
 const MiB = 1024 * 1024;
 const prefix = '/api/violet-mkv/v1/';
@@ -91,44 +91,54 @@ class Cache {
 
 function workers(slots, timeoutMs) {
   const waiting = [];
-  const run = async (signal,job)=>{
+  const drain = ()=>{
+    while (waiting.length && waiting[0].cost<=slots) {
+      const ticket=waiting.shift();
+      slots-=ticket.cost;
+      ticket.start();
+    }
+  };
+  const run = async (signal,job,cost=1)=>{
     signal.throwIfAborted();
     requireThat(waiting.length < 10,503,'queue busy');
-    if (!slots) await new Promise((resolve,reject)=>{
+    if (waiting.length || slots<cost) await new Promise((resolve,reject)=>{
       const cancel=()=>{
-        waiting.splice(waiting.indexOf(start),1);
+        waiting.splice(waiting.indexOf(ticket),1);
         reject(signal.reason);
+        drain();
       };
-      const start=()=>{
+      const ticket={cost,start(){
         signal.removeEventListener('abort',cancel);
         resolve();
-      };
+      }};
       signal.addEventListener('abort',cancel,{once:true});
-      waiting.push(start);
+      waiting.push(ticket);
     });
-    else slots--;
+    else slots-=cost;
     try {
       signal.throwIfAborted();
       return await job(timeoutMs ? AbortSignal.any([signal,AbortSignal.timeout(timeoutMs)]) : signal);
     }
     finally {
-      if (waiting.length) waiting.shift()();
-      else slots++;
+      slots+=cost;
+      drain();
     }
   };
   run.available=()=>slots;
   return run;
 }
 
-async function range(url, start, end, signal, expected) {
+class SplitWindow extends Error {}
+
+async function range(url, start, end, signal, expected, windowed=false) {
   const len = end - start;
   requireThat(len > 0 && len <= 48*MiB,422,'unsupported byte window');
   const request = () => fetch(url, {
     headers:{Range:`bytes=${start}-${end-1}`, 'Accept-Encoding':'identity'},
     redirect:'manual',signal
   });
-  // Retry only a transient failure of this exact range. Keep a single
-  // deadline across attempts and leave rate limits and denials to the client.
+  // A transient failure may retry the same small block or split a large
+  // window. Never split a denial, a rate limit or an invalid response.
   let res;
   for (let attempt=0;attempt<2;attempt++) {
     try {
@@ -139,6 +149,7 @@ async function range(url, start, end, signal, expected) {
       if (attempt || signal.aborted || !error.cause?.code) throw error;
     }
     await delay(400+Math.random()*200,undefined,{signal});
+    if (windowed) throw new SplitWindow();
   }
   try {
     if ([401,403,404,410,429,503].includes(res.status)) throw new Failure(res.status,'provider rejected request');
@@ -234,14 +245,19 @@ function vtt(data,index,span,track) {
   return Buffer.from(lines.join('\n')+'\n');
 }
 
-export function createHandler(origin, report=()=>{}, {jobMs=105000, probeMs=30000, rangeBytes=128*1024, preload=false}={}) {
+export function createHandler(origin, report=()=>{}, {
+  jobMs=105000, probeMs=30000, rangeBytes=128*1024, preload=false, windows=false,
+  legacyVideo=process.env.VIOLET_ALIST_LEGACY_VIDEO==='1',
+}={}) {
   requireThat(Number.isSafeInteger(rangeBytes) && rangeBytes>=65536 && rangeBytes<=48*MiB,500,'invalid range limit');
+  requireThat(!windows || rangeBytes===128*1024,500,'unexpected window block size');
   const base=new URL(origin);
   requireThat(['http:','https:'].includes(base.protocol) && base.origin+'/'===base.href,500,'expected provider origin');
   const indexes=new Cache(32*MiB,600000);
   const chunks=new Cache(64*MiB,300000);
   const results=new Cache(96*MiB,300000);
   const io=workers(4);
+  const cooldown=new Map();
   const metadata=workers(2,jobMs);
   const schedule=workers(2,jobMs);
   const encode=workers(1,jobMs);
@@ -260,11 +276,14 @@ export function createHandler(origin, report=()=>{}, {jobMs=105000, probeMs=3000
     const key=createHash('sha256').update(JSON.stringify([source,auth.size,auth.validator])).digest('hex');
     // Align requests with the provider's slice boundaries. Cache each
     // successful part independently, even if its neighbor times out.
-    const readParts=async (cuts,signal,background=false)=>{
+    const readParts=async (cuts,signal,background=false,merge=false,parallel=4)=>{
       const ranges=[], parts=[];
       for(let i=1;i<cuts.length;i++){
         for(let a=cuts[i-1];a<cuts[i];){
-          const b=Math.min(cuts[i],a+rangeBytes-a%rangeBytes);
+          // Stay within the same cluster cut. Align the end to a proxy
+          // slice so overlapping GOPs use identical keys after a seek.
+          const large=merge && cuts[i]-a>=MiB;
+          const b=Math.min(cuts[i],a+(large?2*MiB:rangeBytes)-a%rangeBytes);
           ranges.push([a,b]);
           a=b;
         }
@@ -275,24 +294,47 @@ export function createHandler(origin, report=()=>{}, {jobMs=105000, probeMs=3000
           signal.throwIfAborted();
           if(background && (io.available()<4 || (res.destroyed && !res.writableFinished))) return;
           const i=next++, [a,b]=ranges[i];
-          parts[i]=await chunks.get(key+':'+a+'-'+b,signal,shared=>io(shared,async ()=>{
-            return (await range(url,a,b,shared,auth)).data;
-          }));
+          parts[i]=await chunks.get(key+':'+a+'-'+b,signal,async shared=>{
+            const large=merge && b-a>=MiB;
+            // A merged Rust request drives up to two upstream readers.
+            // Keep the same four-reader budget across all viewers.
+            if(!large || (cooldown.get(key)??0)<=Date.now()){
+              try {
+                return await io(shared,async ()=>(await range(url,a,b,shared,auth,large)).data,large?2:1);
+              } catch(error) {
+                if(!(error instanceof SplitWindow)) throw error;
+                if(cooldown.size>=128) cooldown.delete(cooldown.keys().next().value);
+                cooldown.set(key,Date.now()+30000);
+              }
+            }
+            // The large request no longer owns any slots. Reuse completed
+            // blocks on retry under the original authorization and deadline.
+            return readParts([a,b],shared,false,false,2);
+          });
         }
       }
       // A seek can span many blocks. Only submit the next few to the
       // shared I/O queue so other clients can make progress too.
       try {
-        await Promise.all(Array.from({length:Math.min(background?1:4,ranges.length)},fill));
+        const width=merge && ranges.some(([a,b])=>b-a>=MiB) ? 2 : parallel;
+        await Promise.all(Array.from({length:Math.min(background?1:width,ranges.length)},fill));
       } finally { next=ranges.length; }
       if(!background) return parts.length===1 ? parts[0] : Buffer.concat(parts);
     };
     const read=(a,b,signal)=>readParts([a,b],signal);
     const file={size:auth.size,block:read};
     const index=await indexes.get(key,client.signal,shared=>metadata(shared,async signal=>{
+      // Reuse the Matroska index prefix or the first compatibility block.
+      // The signed alias alone never selects an FFmpeg input demuxer.
+      const prefixBytes=legacyVideo && auth.data[0]!==0x1a ? Math.min(rangeBytes,512*1024) : 65536;
+      const head=await read(0,Math.min(auth.size,prefixBytes),signal);
+      const demuxer=movieDemuxer(head,legacyVideo);
+      requireThat(demuxer,422,'unsupported movie container');
+      if (demuxer!=='matroska') return probeMovie(file,signal,demuxer);
       let readError;
       try {
         const ix=await readIndex(async (a,b)=>{
+          if (a===0 && b<=head.length) return head.subarray(0,b);
           try { return await read(a,b,signal); }
           catch (err) { readError=err; throw err; }
         },auth.size);
@@ -301,7 +343,7 @@ export function createHandler(origin, report=()=>{}, {jobMs=105000, probeMs=3000
         // Never retry an authorization, transport or version check as a codec
         // problem. Only media parsing and unsupported timeline errors qualify.
         if (readError || signal.aborted) throw err;
-        return probeMovie(file,signal);
+        return probeMovie(file,signal,demuxer);
       }
     }),ix=>(ix.header?.length??0)+256*((ix.cues?.length??0)+(ix.subtitleOffsets?.length??0)+ix.segments.length+1));
     const link=child=>prefix+child+source;
@@ -340,37 +382,53 @@ export function createHandler(origin, report=()=>{}, {jobMs=105000, probeMs=3000
     if (!track && warming?.key===key && n!==warming.next && n!==warming.next-1) {
       warming.controller.abort();
     }
-    const readSpan=({cuts},signal)=>readParts(cuts,signal);
-    const video=i=>results.get(key+':video:'+i,client.signal,shared=>schedule(shared,async signal=>{
+    // Overlap one idle reader with FFmpeg. The next request can join that
+    // read, but still has to authorize independently. Never enqueue a mux.
+    let started;
+    const warmNext=()=>{
+      const following=index.segments[n+1];
+      if(!preload || track || !following || started || warming ||
+         io.available()!==4 || client.signal.aborted) return;
+      if(following.hi<=span.hi || following.hi-span.hi>8*MiB) return;
+      const cuts=[span.hi,...following.cuts.filter(pos=>pos>span.hi)];
+      started=new AbortController();
+      warming={key,next:n+1,controller:started};
+      const signal=AbortSignal.any([started.signal,client.signal,AbortSignal.timeout(jobMs)]);
+      readParts(cuts,signal,true,windows).catch(()=>{}).finally(()=>{warming=undefined;});
+    };
+    const readSpan=({cuts},signal)=>readParts(cuts,signal,false,windows);
+    const videoKey=i=>key+':video:'+i;
+    const video=i=>results.get(videoKey(i),client.signal,shared=>schedule(shared,async signal=>{
       const segment=index.segments[i];
       const {start,end}=segment;
       const window=mediaWindow(await readSpan(segment,signal),index,start,end);
-      const ts=await mux(index.header,window,index.origin,start,end,signal);
-      if (i===0) index.anchor=subtitleAnchor(ts);
+      warmNext();
+      const ts=await mux(index.header,window,index.origin,start,end,signal)
+        .catch(error=>{started?.abort();throw error;});
+      // Retain the first video time base across all subtitle tracks.
+      if (index.subtitles.length) index.anchor??=subtitleAnchor(ts,start-index.origin);
       report({n:i,start,end,bytes:ts.length});
       return ts;
     }));
-    // Acquire the mapping before reserving a worker, including when the
-    // subtitle playlist wins the initial load race.
-    if (track && index.anchor==null) index.anchor=subtitleAnchor(await video(0));
+    // Join the video request at the seek target before reserving a subtitle
+    // worker. Loading segment zero here would force a second, distant read.
+    if (track && index.anchor==null) {
+      // HLS.js may start the subtitle playlist one segment before the
+      // video. Join only a pending neighbor with this exact signed key.
+      const i=[n,n+1,n-1].find(j=>results.pending.has(videoKey(j))) ?? n;
+      const ts=await video(i);
+      // A cached video can outlive an evicted index.
+      index.anchor??=subtitleAnchor(ts,index.segments[i].start-index.origin);
+      if (index.anchor==null) index.anchor=subtitleAnchor(await video(0));
+    }
     const body=track ? await results.get(key+':'+name,client.signal,shared=>schedule(shared,async signal=>{
       const early=await earlierText(index,span,track,(a,b)=>read(a,b,signal));
       const current=await readSpan(span,signal);
       return vtt(early.length?Buffer.concat([...early,current]):current,index,span,track);
     })) : await video(n);
     send(track?'text/vtt; charset=utf-8':'video/mp2t',body);
-    // Read only the new bytes of the next segment. No speculative encoding,
-    // no chaining, and at most one idle reader across all rooms.
-    const following=index.segments[n+1];
-    if(preload && !track && following && !warming && io.available()===4 && !res.destroyed){
-      const cuts=[span.hi,...following.cuts.filter(pos=>pos>span.hi)];
-      if(cuts.length>1 && following.hi-span.hi<=8*MiB){
-        const controller=new AbortController();
-        warming={key,next:n+1,controller};
-        readParts(cuts,AbortSignal.any([controller.signal,AbortSignal.timeout(jobMs)]),true)
-          .catch(()=>{}).finally(()=>{warming=undefined;});
-      }
-    }
+    // Cache hits and readers sharing another request's mux skipped the hook.
+    warmNext();
   }
   return async (req,res)=>{
     res.setHeader('Cache-Control','private, no-store');
@@ -393,6 +451,6 @@ export function createHandler(origin, report=()=>{}, {jobMs=105000, probeMs=3000
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
   const handler=createHandler(process.env.SYNCTV_ORIGIN, event=>{
     if (event.status) console.error('MKV request failed',event.status);
-  },{preload:true});
+  },{preload:true,windows:process.env.VIOLET_MKV_WINDOWS!=='0'});
   http.createServer(handler).listen(Number(process.env.PORT || 8097),process.env.BIND || '127.0.0.1');
 }

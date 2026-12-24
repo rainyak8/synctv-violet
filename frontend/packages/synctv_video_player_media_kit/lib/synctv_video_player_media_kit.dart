@@ -14,7 +14,8 @@ export 'src/cancellable_media_kit_video_player.dart'
         MediaKitVideoPlayerRuntime,
         VideoSharpeningController,
         syncTvVideoFormatHeader,
-        syncTvVideoLiveHeader;
+        syncTvVideoLiveHeader,
+        syncTvVideoStartHeader;
 export 'src/media_kit_player_handle.dart'
     show MediaKitPlayerHandle, RealMediaKitPlayerHandle;
 export 'src/video_player_runtime.dart'

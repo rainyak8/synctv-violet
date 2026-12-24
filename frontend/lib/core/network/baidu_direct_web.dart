@@ -29,6 +29,11 @@ class BaiduDirectSession {
   final _failures = <bool, ({DateTime at, int count})>{};
   late final StreamSubscription<web.Event> _online;
   web.AbortController? _pending;
+  Duration? _lastPosition;
+  Duration _progress = Duration.zero;
+  DateTime? _lastRecovery;
+  bool _stable = false;
+  bool _mkv = false;
 
   int _recentFailures(bool mkv) {
     final last = _failures[mkv];
@@ -41,7 +46,48 @@ class BaiduDirectSession {
   }
 
   void recordSuccess({required bool mkv}) => _failures.remove(mkv);
-  void reset() => _failures.clear();
+  void reset() {
+    _failures.clear();
+    _lastRecovery = null;
+  }
+
+  void beginPlayback({required bool mkv}) {
+    _mkv = mkv;
+    _lastPosition = null;
+    _progress = Duration.zero;
+    _stable = false;
+  }
+
+  // loadedmetadata alone does not prove that the decoder can play the file.
+  // Count short forward increments, not the initial offset or a large seek.
+  void observePosition(Duration position) {
+    if (_stable) return;
+    final previous = _lastPosition;
+    _lastPosition = position;
+    if (previous == null) return;
+    final step = position - previous;
+    if (step <= Duration.zero || step > const Duration(seconds: 1)) return;
+    _progress += step;
+    if (_progress >= const Duration(seconds: 5)) {
+      _stable = true;
+      recordSuccess(mkv: _mkv);
+    }
+  }
+
+  // A previously healthy direct path may have lost its connection or grant.
+  // Resolve through the room again once. A second failure takes the proxy.
+  bool retryAfterError() {
+    if (!_stable) {
+      recordFailure(mkv: _mkv);
+      return false;
+    }
+    _stable = false;
+    final now = _now();
+    final last = _lastRecovery;
+    if (last != null && now.difference(last) < _window) return false;
+    _lastRecovery = now;
+    return true;
+  }
 
   void cancel() {
     _pending?.abort();

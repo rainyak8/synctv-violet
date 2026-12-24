@@ -43,12 +43,17 @@ bool shouldAutoSeekToPlaybackSyncTarget({
       driftThresholdSeconds;
 }
 
-/// A new room command can move the playhead while the local player waits
-/// for data. Compare the two *room* clocks, never the buffering player.
-bool roomPositionJumped({
+/// A periodic snapshot can arrive between Safari's seeking and seeked events.
+/// Do not let it overwrite the gesture or WebKit's transient pause.
+bool canDriveRoomPlayer({
+  required bool nativeInteractionPending,
+  required bool explicit,
+  required bool newRoomCommand,
+}) => !nativeInteractionPending || explicit || newRoomCommand;
+
+bool roomPlaybackCommandChanged({
   required SyncTvPlaybackStatus? previous,
   required SyncTvPlaybackStatus next,
-  required double driftThresholdSeconds,
 }) {
   if (previous == null || !previous.hasSamePlaybackSource(next)) return false;
   final newCommand =
@@ -60,7 +65,20 @@ bool roomPositionJumped({
       next.version != null &&
       previous.version != null &&
       next.version! > previous.version!;
-  if (!newCommand && !newVersion) return false;
+  return newCommand || newVersion;
+}
+
+/// A new room command can move the playhead while the local player waits
+/// for data. Compare the two *room* clocks, never the buffering player.
+bool roomPositionJumped({
+  required SyncTvPlaybackStatus? previous,
+  required SyncTvPlaybackStatus next,
+  required double driftThresholdSeconds,
+}) {
+  if (previous == null ||
+      !roomPlaybackCommandChanged(previous: previous, next: next)) {
+    return false;
+  }
   var expected = previous.currentTime;
   if (previous.isPlaying && previous.generatedAtMillis > 0) {
     final elapsed = next.generatedAtMillis - previous.generatedAtMillis;
@@ -68,3 +86,17 @@ bool roomPositionJumped({
   }
   return (next.currentTime - expected).abs() >= driftThresholdSeconds;
 }
+
+/// Only a real browser position can confirm that the startup hint worked.
+/// Keep normal open alignment when native HLS ignored it or the room jumped.
+bool openedAtRoomPosition({
+  required Duration? position,
+  required PlaybackSyncTarget target,
+  required double toleranceSeconds,
+}) =>
+    position != null &&
+    position > Duration.zero &&
+    !target.isAtEnd &&
+    target.positionSeconds > 0 &&
+    (position.inMilliseconds / 1000 - target.positionSeconds).abs() <=
+        toleranceSeconds;

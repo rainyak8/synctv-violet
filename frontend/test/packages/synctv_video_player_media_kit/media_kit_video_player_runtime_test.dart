@@ -178,6 +178,26 @@ void main() {
     await handle.close();
   });
 
+  test('the web start hint never reaches native playback or HTTP', () async {
+    final platform = CancellableMediaKitVideoPlayer(
+      runtimeFactory: (_) => runtime,
+    );
+    final id = await platform.create(
+      DataSource(
+        sourceType: DataSourceType.network,
+        uri: 'https://example.invalid/movie.mp4',
+        httpHeaders: {
+          syncTvVideoStartHeader.toUpperCase(): '599.8',
+          'Accept': 'video/mp4',
+        },
+      ),
+    );
+    final media = handle.opens.single.media;
+    expect(media.httpHeaders, {'Accept': 'video/mp4'});
+    expect(media.extras?.containsKey('startSeconds'), isFalse);
+    await platform.dispose(id!);
+  });
+
   test('initialization waits for size and duration together', () async {
     final received = <VideoEvent>[];
     final subscription = runtime.events.listen(received.add);

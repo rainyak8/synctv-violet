@@ -28,6 +28,83 @@ int _presentedFrames(web.HTMLVideoElement video) {
 void main() {
   SyncTvVideoPlayerMediaKit.ensureInitialized(web: true);
   testWidgets(
+    'a mid-film MKV join loads the target first and preserves subtitles',
+    (tester) async {
+      final base = Uri.parse(_fixture);
+      expect(base.scheme, 'http');
+      expect(base.host, '127.0.0.1');
+      web.window.performance.clearResourceTimings();
+      final elapsed = Stopwatch()..start();
+      final controller = VideoPlayerController.networkUrl(
+        base.resolve(
+          '/api/violet-mkv/v1/master.m3u8/api/playback-providers/test/'
+          'alist/v1/files/violet_mkv/0?sig=beta&uid=two&exp=2000000000',
+        ),
+        httpHeaders: const {
+          syncTvVideoFormatHeader: 'hls',
+          syncTvVideoStartHeader: '302.5',
+        },
+      );
+      addTearDown(controller.dispose);
+      await tester.runAsync(
+        () => controller.initialize().timeout(const Duration(seconds: 30)),
+      );
+      await tester.pumpWidget(
+        MaterialApp(home: Center(child: VideoPlayer(controller))),
+      );
+      await tester.pump();
+      final video = web.document.querySelector('video') as web.HTMLVideoElement;
+      final subtitles = controller.embeddedSubtitles!;
+      subtitles.selectEmbeddedSubtitleTrack(
+        subtitles.embeddedSubtitleTracks.first.id,
+      );
+      bool hasSubtitle() {
+        for (var i = 0; i < video.textTracks.length; i++) {
+          final track = video.textTracks.getProperty<web.TextTrack>(i.toJS);
+          if ((track.activeCues?.length ?? 0) > 0) return true;
+        }
+        return false;
+      }
+
+      await tester.runAsync(() async {
+        await controller.setVolume(0);
+        await controller.play();
+        final readyMs = elapsed.elapsedMilliseconds;
+        final deadline = DateTime.now().add(const Duration(seconds: 10));
+        while (DateTime.now().isBefore(deadline) &&
+            video.error == null &&
+            (video.currentTime < 303.5 ||
+                _presentedFrames(video) < 4 ||
+                _decodedAudioBytes(video) == 0 ||
+                !hasSubtitle())) {
+          await Future<void>.delayed(const Duration(milliseconds: 80));
+        }
+        final segments = web.window.performance
+            .getEntriesByType('resource')
+            .toDart
+            .map((entry) => Uri.parse(entry.name).path)
+            .where((path) => path.startsWith('/api/violet-mkv/v1/v-'));
+        // Each GOP spans 4.004 seconds in the deterministic fixture.
+        expect(segments.first, contains('/v-75.ts/'));
+        expect(video.error, isNull);
+        expect(video.currentTime, greaterThanOrEqualTo(303.5));
+        expect(_presentedFrames(video), greaterThanOrEqualTo(4));
+        expect(_decodedAudioBytes(video), greaterThan(0));
+        expect(hasSubtitle(), isTrue);
+        debugPrint(
+          'MKV mid-film: play ready in ${readyMs}ms, t=${video.currentTime}, '
+          '${_presentedFrames(video)} video frames, '
+          '${_decodedAudioBytes(video)} decoded audio bytes, active subtitles',
+        );
+        await controller.pause();
+      });
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(controller.dispose);
+    },
+    skip: _fixture.isEmpty,
+  );
+
+  testWidgets(
     'MKV HLS decodes audio and video across a seek and toggles sharpening',
     (tester) async {
       final base = Uri.parse(_fixture);

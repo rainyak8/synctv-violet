@@ -228,6 +228,72 @@ void main() {
     expect(jumped(jump, jump.copyWith(currentTime: 3)), isFalse);
   });
 
+  test(
+    'native scrubbing blocks periodic snapshots but not room commands',
+    () async {
+      final player = _FakeSyncPlayer(position: const Duration(seconds: 140));
+      final previous = status().copyWith(version: 5, clientOperationId: 'old');
+      var pending = true;
+      Future<void> push(SyncTvPlaybackStatus next, {bool explicit = false}) =>
+          run(
+            player,
+            next,
+            forceSeek: explicit,
+            isCurrentSyncOverride: () => canDriveRoomPlayer(
+              nativeInteractionPending: pending,
+              explicit: explicit,
+              newRoomCommand: roomPlaybackCommandChanged(
+                previous: previous,
+                next: next,
+              ),
+            ),
+          );
+      await push(previous.copyWith(currentTime: 11));
+      await push(previous.copyWith(currentTime: 12, playbackRate: 2));
+      expect(player.ops, isEmpty);
+      await push(previous.copyWith(currentTime: 90, clientOperationId: 'host'));
+      expect(player.ops, ['seek:90000', 'play']);
+      await push(
+        previous.copyWith(version: 6, currentTime: 65, isPlaying: false),
+      );
+      expect(player.ops.sublist(2), ['pause', 'seek:65000']);
+      await push(
+        previous.copyWith(currentTime: 65.5, isPlaying: false),
+        explicit: true,
+      );
+      expect(player.ops.last, 'seek:65500');
+      pending = false;
+      await push(previous);
+      expect(player.ops.sublist(5), ['seek:10000', 'play']);
+    },
+  );
+
+  test('nonzero browser startup avoids re-seeking a loaded fragment', () async {
+    final movie = status(currentTime: 302.5);
+    final target = resolvePlaybackSyncTarget(
+      status: movie,
+      duration: const Duration(minutes: 10),
+      now: now,
+    );
+    bool aligned(Duration? position) => openedAtRoomPosition(
+      position: position,
+      target: target,
+      toleranceSeconds:
+          PlaybackModeConfig.defaults.autoSeekDriftThresholdSeconds,
+    );
+    final player = _FakeSyncPlayer(position: const Duration(seconds: 302));
+    expect(aligned(player.position), isTrue);
+    await run(player, movie, forceSeek: !aligned(player.position));
+    expect(player.ops, ['play']);
+    expect(aligned(null), isFalse);
+    for (final position in [Duration.zero, const Duration(seconds: 300)]) {
+      final missed = _FakeSyncPlayer(position: position);
+      expect(aligned(position), isFalse);
+      await run(missed, movie, forceSeek: !aligned(position));
+      expect(missed.ops, ['seek:302500', 'play']);
+    }
+  });
+
   test('clock progress and rate changes are not remote seeks', () {
     final previous = status(
       currentTime: 20,

@@ -1,7 +1,8 @@
-// Local synthetic Matroska fixtures only. No network access outside loopback.
+// Local synthetic movie fixtures only. No network access outside loopback.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {once} from 'node:events';
+import {setTimeout as delay} from 'node:timers/promises';
 import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {tmpdir} from 'node:os';
@@ -9,6 +10,7 @@ import {join} from 'node:path';
 import test from 'node:test';
 import {readIndex} from './index.mjs';
 import {createHandler} from './service.mjs';
+import {movieDemuxer} from './fallback.mjs';
 
 const enabled=process.env.MKV_COMPAT_TEST==='1' || !!process.env.MKV_FIXTURE;
 const path='/api/playback-providers/test/alist/v1/files/violet_mkv/0?sig=synthetic&uid=one&exp=2000000000';
@@ -21,13 +23,15 @@ const cases=[
   {name:'AVC without Cues',encoder:'libx264',noCues:true},
   {name:'HEVC with a default second audio track',encoder:'libx265',multi:true},
   {name:'AVC without audio',encoder:'libx264',silent:true},
+  {name:'AVI with MPEG-4 and PCM',encoder:'mpeg4',legacy:'avi',sound:'pcm_s16le'},
+  {name:'WMV with WMV2 and WMA',encoder:'wmv2',legacy:'wmv',sound:'wmav2'},
 ];
 
 function ff(args,input) {
   return execFileSync('ffmpeg',['-v','error','-nostdin',...args],{input,windowsHide:true});
 }
 
-async function fixture(file,{encoder,tenBit,multi,silent,noCues}) {
+async function fixture(file,{encoder,tenBit,multi,silent,noCues,sound='aac',legacy}) {
   const options={
     'libx264':['-preset','ultrafast'],
     'libx265':['-preset','ultrafast','-x265-params','log-level=error:pools=1:frame-threads=1'],
@@ -38,8 +42,9 @@ async function fixture(file,{encoder,tenBit,multi,silent,noCues}) {
     ...(silent?[]:['-f','lavfi','-i','sine=frequency=880:sample_rate=48000:duration=7']),
     ...(multi?['-f','lavfi','-i','sine=frequency=330:sample_rate=48000:duration=7']:[]),
     '-map','0:v',...(multi?['-map','2:a']:[]),...(silent?[]:['-map','1:a']),
-    '-c:v',encoder,...options[encoder],'-pix_fmt',tenBit?'yuv420p10le':'yuv420p',
-    '-threads:v','2','-g','50','-c:a','aac',
+    ...(legacy?['-vf',"drawbox=0:0:32:32:black:fill,drawbox=0:0:32:32:white:fill:enable='gte(t,4)'"]:[]),
+    '-c:v',encoder,...(options[encoder]??[]),'-pix_fmt',tenBit?'yuv420p10le':'yuv420p',
+    '-threads:v','2','-g','50','-c:a',sound,
     ...(multi?['-disposition:a:0','0','-disposition:a:1','default']:[]),file]);
   const data=await readFile(file);
   if (noCues) {
@@ -86,13 +91,124 @@ function checkSegment(data,n,silent) {
   assert(Math.abs(cycles-880)<=2,`expected default 880 Hz track, got ${cycles} Hz`);
 }
 
-test('MKV compatibility playback through the signed alias',{skip:!enabled},async t=>{
+test('large AVC clusters use bounded windows with a signed small-block fallback',{skip:!enabled},async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'violet-windows-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const file=join(dir,'window.mkv');
+  ff(['-f','lavfi','-i','testsrc2=size=960x540:rate=25:duration=20',
+    '-f','lavfi','-i','sine=frequency=880:sample_rate=48000:duration=20',
+    '-c:v','libx264','-threads:v','3','-crf','21','-preset','ultrafast',
+    '-g','100','-keyint_min','100','-sc_threshold','0','-bf','2',
+    '-pix_fmt','yuv420p','-c:a','aac','-ac','2','-b:a','160k',
+    '-avoid_negative_ts','disabled',file]);
+  const data=await readFile(file);
+  const MiB=1<<20;
+  const {cues}=await readIndex((a,b)=>data.subarray(a,b),data.length);
+  const first=cues[0].offset;
+  const lengths=[];
+  let mode='ok', busy=0, peak=0, denied=false;
+  const origin=await listen(t,async (req,res)=>{
+    assert.equal(req.url,path);
+    const [,a,b]=/^bytes=(\d+)-(\d+)$/.exec(req.headers.range).map(Number);
+    if(denied) return res.writeHead(403).end();
+    const len=b-a+1;
+    if(a>=first && a<cues.at(-1).offset){
+      lengths.push(len);
+      assert(len<=2*MiB);
+      busy+=len>=MiB?2:1;
+      peak=Math.max(peak,busy);
+      await delay(10);
+      busy-=len>=MiB?2:1;
+      if(a===first && len>=MiB){
+        if(mode==='transient') return res.writeHead(504).end();
+        if(mode==='overload') return res.writeHead(503,{'Retry-After':'15'}).end();
+        if(mode==='denial') return res.writeHead(403).end();
+      }
+    }
+    const etag=mode==='changed' && len>=MiB?'"new"':'"original"';
+    res.writeHead(206,{'Content-Range':`bytes ${a}-${b}/${data.length}`,ETag:etag}).end(data.subarray(a,b+1));
+  });
+  const fetchFrom=async windows=>{
+    const base=await listen(t,createHandler(origin,undefined,{windows}));
+    return n=>fetch(base+prefix+'v-'+n+'.ts'+path);
+  };
+  const read=async (get,n)=>{
+    const response=await get(n);
+    assert.equal(response.status,200);
+    return Buffer.from(await response.arrayBuffer());
+  };
+  const legacy=await fetchFrom(false);
+  const start=await read(legacy,0);
+  const baseline=lengths.length;
+  const seek=await read(legacy,2);
+  lengths.length=0;
+  const current=await fetchFrom(true);
+  const pair=await Promise.all([read(current,0),read(current,0)]);
+  assert(pair.every(buf=>buf.equals(start)));
+  assert(lengths.some(n=>n>=MiB) && lengths.length<baseline/2);
+  t.diagnostic(JSON.stringify({firstSegmentDataReads:{baseline,windows:lengths.length}}));
+  assert((await read(current,2)).equals(seek));
+  assert(peak<=4);
+  lengths.length=0;
+  denied=true;
+  assert.equal((await current(0)).status,403);
+  assert.equal(lengths.length,0);
+  denied=false;
+  mode='transient';
+  const retry=await fetchFrom(true);
+  assert((await read(retry,0)).equals(start));
+  assert(lengths.some(n=>n<=128*1024));
+  lengths.length=0;
+  assert((await read(retry,2)).equals(seek));
+  assert(lengths.length>0 && lengths.every(n=>n<=128*1024));
+  for(const [kind,status] of [['overload',503],['denial',403],['changed',409]]){
+    mode=kind;
+    lengths.length=0;
+    assert.equal((await (await fetchFrom(true))(0)).status,status);
+    assert(lengths.every(n=>n>=MiB));
+  }
+});
+
+test('legacy containers require explicit opt-in and exact binary headers',async t=>{
+  const avi=Buffer.from('RIFF....AVI ');
+  const asf=Buffer.from('3026b2758e66cf11a6d900aa0062ce6c','hex');
+  assert.equal(movieDemuxer(avi,true),'avi');
+  assert.equal(movieDemuxer(asf,true),'asf');
+  assert.equal(movieDemuxer(avi),undefined);
+  assert.equal(movieDemuxer(asf),undefined);
+  let data;
+  let version=0;
+  const origin=await listen(t,(req,res)=>{
+    assert.equal(req.url,path);
+    const [,a,b]=/^bytes=(\d+)-(\d+)$/.exec(req.headers.range).map(Number);
+    res.writeHead(206,{'Content-Range':`bytes ${a}-${b}/${data.length}`,
+      'ETag':`"test-${version}"`}).end(data.subarray(a,b+1));
+  });
+  for(const legacyVideo of [false,true]) {
+    const front=await listen(t,createHandler(origin,undefined,{legacyVideo}));
+    for(const head of [
+      ...(legacyVideo?[]:[avi,asf]),avi.subarray(0,11),asf.subarray(0,15),
+      Buffer.from('RIFF....WAVE'),Buffer.from('RIFF....AVIX'),Buffer.from('RIFX....AVI '),
+      Buffer.from('3026b2758e66cf11a6d900aa0062ce6d','hex'),
+      Buffer.from('1a45dfa3874282847765626d','hex'), // EBML with WebM document type
+      Buffer.from('<ASX version="3.0">'),Buffer.from('#EXTM3U'),Buffer.from('....ftypisom')
+    ]) {
+      data=head;
+      version++;
+      const response=await fetch(front+prefix+'master.m3u8'+path);
+      assert.equal(response.status,422);
+      await response.body.cancel();
+    }
+  }
+});
+
+test('movie compatibility playback through the signed alias',{skip:!enabled},async t=>{
   const dir=await mkdtemp(join(tmpdir(),'violet-compat-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const encoders=ff(['-encoders']).toString();
   for (const item of cases) {
     await t.test(item.name,{skip:!encoders.includes(' '+item.encoder+' ')},async t=>{
-      const data=await fixture(join(dir,item.name+'.mkv'),item);
+      const data=await fixture(join(dir,item.name+'.'+(item.legacy??'mkv')),item);
       let access=true;
       const origin=await listen(t,(req,res)=>{
         if (!access || req.url!==path) return res.writeHead(403).end();
@@ -100,9 +216,15 @@ test('MKV compatibility playback through the signed alias',{skip:!enabled},async
         assert(a<=b && b<data.length);
         res.writeHead(206,{'Content-Range':`bytes ${a}-${b}/${data.length}`}).end(data.subarray(a,b+1));
       });
+      if (item.legacy) {
+        const disabled=await listen(t,createHandler(origin,undefined,{legacyVideo:false}));
+        const refused=await fetch(disabled+prefix+'master.m3u8'+path);
+        assert.equal(refused.status,422);
+        await refused.body.cancel();
+      }
       const front=await listen(t,createHandler(origin,event=>{
         if (event.status>=500) t.diagnostic(event.reason);
-      }));
+      },{legacyVideo:!!item.legacy}));
       const get=part=>fetch(front+prefix+part+path);
       const master=await get('master.m3u8');
       assert.equal(master.status,200);
@@ -118,7 +240,15 @@ test('MKV compatibility playback through the signed alias',{skip:!enabled},async
         const part=await get(name);
         assert.equal(part.status,200);
         assert.equal(part.headers.get('content-type'),'video/mp2t');
-        checkSegment(Buffer.from(await part.arrayBuffer()),n,item.silent);
+        const bytes=Buffer.from(await part.arrayBuffer());
+        checkSegment(bytes,n,item.silent);
+        if (item.legacy) {
+          // Verify the decoded picture changed too, not just the output PTS.
+          const patch=ff(['-f','mpegts','-i','pipe:0','-map','0:v','-frames:v','1',
+            '-vf','crop=16:16:8:8','-pix_fmt','gray','-f','rawvideo','pipe:1'],bytes);
+          assert.equal(patch.length,16*16);
+          assert(patch.every(pixel=>n===0?pixel<20:pixel>235));
+        }
       }
       access=false;
       assert.equal((await get('v-0.ts')).status,403);

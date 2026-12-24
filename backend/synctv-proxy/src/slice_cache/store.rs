@@ -124,16 +124,37 @@ struct SliceResponseContext<'a> {
     request_control: Option<&'a ExecutionControl>,
 }
 
+// Bound time without progress while holding slice locks, not the duration
+// of a video or even a slow but steadily arriving slice.
+const SLICE_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
+
+async fn next_slice_chunk(resp: &mut reqwest::Response) -> std::io::Result<Option<Bytes>> {
+    tokio::time::timeout(SLICE_IDLE_TIMEOUT, async {
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) if chunk.is_empty() => {}
+                Ok(chunk) => return Ok(chunk),
+                Err(error) => return Err(std::io::Error::other(error.without_url())),
+            }
+        }
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "slice body stalled"))?
+}
+
 async fn read_exact_slice_body(
     mut resp: reqwest::Response,
     expected_len: usize,
     request_control: Option<&ExecutionControl>,
 ) -> Result<Bytes, anyhow::Error> {
     let mut data = Vec::with_capacity(expected_len);
-    while let Some(chunk) =
-        run_with_proxy_cancellation("slice cache body read", request_control, resp.chunk())
-            .await?
-            .map_err(|e| anyhow::anyhow!("Failed to read slice body: {e}"))?
+    while let Some(chunk) = run_with_proxy_cancellation(
+        "slice cache body read",
+        request_control,
+        next_slice_chunk(&mut resp),
+    )
+    .await?
+    .map_err(|e| anyhow::anyhow!("Failed to read slice body: {e}"))?
     {
         let next_len = data
             .len()

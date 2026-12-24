@@ -18,6 +18,95 @@ RoomPlaybackEntry liveEntry({
 }
 
 void main() {
+  test('HTTP keeps its pending MP4 seek across unchanged P2P offers', () {
+    bool changed(
+      String previous,
+      String next, {
+      String active = '',
+      bool enabled = true,
+    }) => playbackP2pRouteChanged(
+      enabled: enabled,
+      active: active,
+      previousOffer: previous,
+      nextOffer: next,
+    );
+    expect(changed('', 'a', enabled: false), isFalse);
+    expect(changed('a', 'a'), isFalse);
+    expect(changed('a', ''), isFalse);
+    expect(changed('a', 'a', active: 'a'), isFalse);
+    expect(changed('a', 'a', active: 'a', enabled: false), isTrue);
+    expect(changed('a', '', active: 'a'), isTrue);
+    expect(changed('', 'a'), isTrue);
+    expect(changed('a', 'b'), isTrue);
+    expect(changed('a', 'b', active: 'a'), isTrue);
+  });
+
+  test('MKV startup uses the latest room position within the film', () {
+    final now = DateTime.fromMillisecondsSinceEpoch(12000);
+    const url = '/api/violet-mkv/v1/master.m3u8/api/playback-providers/test';
+    final status = SyncTvPlaybackStatus(
+      entry: RoomPlaybackEntry(
+        id: 'movie',
+        name: 'Movie',
+        url: url,
+        metadata: const {'durationSeconds': 600},
+      ),
+      generatedAtMillis: 10000,
+      isPlaying: true,
+      playbackRate: 1.5,
+      currentTime: 294.25,
+    );
+    expect(webVideoStartPosition(status, now), 297.25);
+    final paused = status.copyWith(isPlaying: false);
+    expect(webVideoStartPosition(paused, now), 294.25);
+    expect(
+      webVideoStartPosition(status.copyWith(currentTime: 599), now),
+      closeTo(599.999, 0.0001),
+    );
+    for (final invalid in [0.0, -1.0, double.infinity, double.nan]) {
+      expect(
+        webVideoStartPosition(paused.copyWith(currentTime: invalid), now),
+        isNull,
+      );
+    }
+    for (final entry in [
+      RoomPlaybackEntry(id: 'movie', name: 'Movie', url: '/other.m3u8'),
+      RoomPlaybackEntry(id: 'live', name: 'Live', url: url, live: true),
+    ]) {
+      expect(webVideoStartPosition(status.copyWith(entry: entry), now), isNull);
+    }
+    final unprobed = status.copyWith(
+      entry: RoomPlaybackEntry(id: 'movie', name: 'Movie', url: url),
+    );
+    expect(webVideoStartPosition(unprobed, now), 297.25);
+    final file = status.copyWith(
+      entry: RoomPlaybackEntry(id: 'movie', name: 'Movie', url: '/file.mp4'),
+    );
+    expect(webVideoStartPosition(file, now), isNull);
+    expect(webVideoStartPosition(file, now, progressive: true), 297.25);
+    expect(
+      webVideoStartPosition(
+        file.copyWith(currentTime: 250, isPlaying: false),
+        now,
+        progressive: true,
+      ),
+      250,
+    );
+    expect(
+      webVideoStartPosition(
+        file.copyWith(
+          entry: liveEntry(
+            availability: SyncTvLiveStreamAvailability.live,
+            generation: '1',
+          ),
+        ),
+        now,
+        progressive: true,
+      ),
+      isNull,
+    );
+  });
+
   test('MKV route accepts a deployment prefix but ignores query text', () {
     expect(isMkvPlaybackUrl('/api/violet-mkv/v1/playlist.m3u8'), isTrue);
     expect(

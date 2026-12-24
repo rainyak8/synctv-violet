@@ -108,6 +108,9 @@ class WebVideoPlayerRuntime
   final List<JSFunction> _engineCallbacks = [];
 
   JSObject? _engine;
+  web.AbortController? _readerAbort;
+  JSObject? _reader;
+  String? _nativeRetry;
   WebPlaybackEngine? _engineKind;
   bool _mkvHls = false;
   bool _sharpeningEnabled = true;
@@ -233,14 +236,34 @@ class WebVideoPlayerRuntime
     final resolvedUri = _resolveMediaUri(media.uri);
     final uri = Uri.parse(resolvedUri);
     final hint = media.extras?['formatHint'] as String?;
+    final isLive = media.extras?['isLive'] == 'true';
+    final start = media.extras?['startSeconds'];
+    Future<void> openFile(String format) async {
+      // A media fragment is local to the video element. Append it verbatim
+      // so the signed query remains unchanged. Room sync still corrects
+      // players that ignore it and commands received while opening.
+      final positioned =
+          !isLive &&
+          !uri.hasFragment &&
+          start is num &&
+          start.isFinite &&
+          start >= 0.001;
+      final fragment = positioned ? '#t=${start.toStringAsFixed(3)}' : '';
+      final local = !isLive && !uri.hasFragment && !isMobileAppleWebKit
+          ? await _openReader(resolvedUri, format, generation)
+          : null;
+      if (!_isCurrentMediaGeneration(generation)) return;
+      if (local != null) _nativeRetry = '$resolvedUri$fragment';
+      _openNative('${local ?? resolvedUri}$fragment');
+    }
+
     if (hint != null && hint.startsWith('violet-direct-')) {
       _engineKind = WebPlaybackEngine.progressive;
       _monitorDirectFile(generation, mkv: hint == 'violet-direct-mkv');
-      _openNative(resolvedUri);
+      await openFile(hint.substring('violet-direct-'.length));
       return;
     }
     final transport = detectWebPlaybackTransport(formatHint: hint, uri: uri);
-    final isLive = media.extras?['isLive'] == 'true';
     // Apple's system video player needs the native HLS pipeline. Chrome
     // may claim native HLS but hide VTT tracks, so keep MSE elsewhere.
     final nativeHls =
@@ -263,10 +286,13 @@ class WebVideoPlayerRuntime
     _engineKind = engine;
 
     switch (engine) {
-      case WebPlaybackEngine.progressive || WebPlaybackEngine.nativeHls:
+      case WebPlaybackEngine.progressive:
+        await openFile(hint?.trim().toLowerCase() ?? '');
+      case WebPlaybackEngine.nativeHls:
         _openNative(resolvedUri);
       case WebPlaybackEngine.hlsJs:
-        if (await _openHls(resolvedUri, generation)) {
+        final hint = _mkvHls && !isLive && start is double ? start : null;
+        if (await _openHls(resolvedUri, generation, hint)) {
           _scheduleInitializationTimeout();
         }
       case WebPlaybackEngine.dashJs:
@@ -282,6 +308,61 @@ class WebVideoPlayerRuntime
 
   bool _isCurrentMediaGeneration(int generation) =>
       !_disposed && generation == _mediaGeneration;
+
+  // The optional reader is a transport for signed files only. An old
+  // service worker, unavailable CORS or a slow probe leaves native playback
+  // intact. No provider headers are attached to the probe.
+  Future<String?> _openReader(
+    String source,
+    String format,
+    int generation,
+  ) async {
+    final api = globalContext.getProperty<JSObject?>('VioletReader'.toJS);
+    if (api == null) return null;
+    final abort = web.AbortController();
+    _readerAbort = abort;
+    try {
+      final session = await api
+          .callMethod<JSPromise<JSObject?>>(
+            'open'.toJS,
+            source.toJS,
+            format.toJS,
+            _video,
+            abort.signal,
+          )
+          .toDart
+          .timeout(const Duration(seconds: 2));
+      if (session == null || !_isCurrentMediaGeneration(generation)) {
+        abort.abort();
+        return null;
+      }
+      final local = session.getProperty<JSString>('url'.toJS).toDart;
+      if (!local.startsWith(
+        '${web.window.location.origin}/__violet_stream__/',
+      )) {
+        abort.abort();
+        return null;
+      }
+      _reader = session;
+      return local;
+    } catch (_) {
+      abort.abort();
+      return null;
+    }
+  }
+
+  void _releaseReader({bool failed = false}) {
+    final session = _reader;
+    _reader = null;
+    _nativeRetry = null;
+    try {
+      session?.callMethod<JSAny?>((failed ? 'failed' : 'dispose').toJS);
+    } catch (_) {
+      // A worker update must not interrupt controller teardown.
+    }
+    _readerAbort?.abort();
+    _readerAbort = null;
+  }
 
   void _openNative(String uri) {
     _video.src = uri;
@@ -305,7 +386,7 @@ class WebVideoPlayerRuntime
       }
       final now = _video.currentTime;
       final advancing = now > last && !_video.seeking && _video.readyState >= 2;
-      final seeking = _video.seeking && now != last;
+      final scrubbing = _video.seeking && now != last;
       last = now;
       idle = progress == _directProgress ? idle + 1 : 0;
       progress = _directProgress;
@@ -320,7 +401,7 @@ class WebVideoPlayerRuntime
         }
         return;
       }
-      if (_video.paused || _video.ended || seeking) {
+      if (_video.paused || _video.ended || scrubbing) {
         stalled = 0;
         idle = 0;
         return;
@@ -328,7 +409,9 @@ class WebVideoPlayerRuntime
       if (advancing) {
         stalled = 0;
         idle = 0;
-        if (++playing != 2) return;
+        // Only MKV has the audio conversion fallback. A silent MP4 or WebM
+        // is valid, and fetching it through the proxy cannot add a track.
+        if (!mkv || ++playing != 2) return;
         final bytes = _readInt(_video, 'webkitAudioDecodedByteCount');
         final tracks = _readInt(
           _video.getProperty<JSAny?>('audioTracks'.toJS),
@@ -338,10 +421,14 @@ class WebVideoPlayerRuntime
             ? bytes > before
             : _readBool(_video, 'mozHasAudio') ??
                   (tracks != null ? tracks > 0 : null);
-        if (audio ?? !mkv) return;
+        if (audio == true) return;
       } else {
         final noData = !_video.seeking && _video.readyState < 2 && idle >= 6;
-        if (++stalled < 12 && !noData) return;
+        // A range seek can keep currentTime fixed until a keyframe arrives.
+        // Give active downloads more time, but cap even continuous progress
+        // so a broken decoder cannot leave the player spinning forever.
+        final limit = _video.seeking && idle < 6 ? 24 : 12;
+        if (++stalled < limit && !noData) return;
       }
       reportOpenError(
         PlatformException(
@@ -352,7 +439,11 @@ class WebVideoPlayerRuntime
     });
   }
 
-  Future<bool> _openHls(String uri, int generation) async {
+  Future<bool> _openHls(
+    String uri,
+    int generation,
+    double? startSeconds,
+  ) async {
     final constructor = await _engineLoader.load(_hlsBundle) as JSFunction;
     if (!_isCurrentMediaGeneration(generation)) return false;
     final supported = constructor.callMethod<JSBoolean>('isSupported'.toJS);
@@ -367,6 +458,7 @@ class WebVideoPlayerRuntime
       'lowLatencyMode': !_mkvHls,
       'backBufferLength': _mkvHls ? 24 : 60,
       if (_mkvHls) ...{
+        'startPosition': ?startSeconds,
         'maxBufferLength': 60,
         'maxMaxBufferLength': 90,
         // hls.js uses this byte target to extend the 60s buffer up to 90s.
@@ -1009,6 +1101,23 @@ class WebVideoPlayerRuntime
       }),
       _video.onCanPlayThrough.listen((_) => _setBuffering(false)),
       _video.onPlaying.listen((_) => _setBuffering(false)),
+      // A progressive seek may start a new byte range before "waiting"
+      // fires. Defer clock corrections while that request is outstanding.
+      _video.onSeeking.listen((_) {
+        if (_engineKind == WebPlaybackEngine.progressive &&
+            _initialized &&
+            _video.seeking &&
+            _video.readyState < 3) {
+          _setBuffering(true);
+        }
+      }),
+      _video.onSeeked.listen((_) {
+        if (_engineKind == WebPlaybackEngine.progressive &&
+            !_video.seeking &&
+            _video.readyState >= 2) {
+          _setBuffering(false);
+        }
+      }),
       const web.EventStreamProvider<web.Event>('progress')
           .forTarget(_video)
           .listen((_) {
@@ -1050,6 +1159,14 @@ class WebVideoPlayerRuntime
         // itself guards the same null case), and MEDIA_ERR_ABORTED fires when
         // the source is swapped. Neither should tear the player down.
         if (error == null || error.code == 1) return;
+        final original = _nativeRetry;
+        if (_reader != null) {
+          _releaseReader(failed: true);
+          if (!_initialized && original != null && !_disposed) {
+            _openNative(original);
+            return;
+          }
+        }
         reportOpenError(
           PlatformException(
             code: switch (error.code) {
@@ -1100,6 +1217,7 @@ class WebVideoPlayerRuntime
     _initializationTimeoutTimer?.cancel();
     _initializationTimeoutTimer = null;
     _initialized = true;
+    _nativeRetry = null;
     _sendEvent(
       VideoEvent(
         eventType: VideoEventType.initialized,
@@ -1327,6 +1445,7 @@ class WebVideoPlayerRuntime
   }
 
   Future<void> _resetMedia() async {
+    _releaseReader();
     _fullscreen.reset();
     _directMonitor?.cancel();
     _directMonitor = null;

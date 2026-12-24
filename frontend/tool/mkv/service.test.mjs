@@ -5,6 +5,7 @@ import {once} from 'node:events';
 import {open} from 'node:fs/promises';
 import {setTimeout as delay} from 'node:timers/promises';
 import {readIndex} from './index.mjs';
+import {subtitleAnchor} from './mux.mjs';
 import {createHandler} from './service.mjs';
 
 const input=process.env.MKV_FIXTURE;
@@ -181,6 +182,33 @@ test('cold 600 s seek, one worker per segment, permissions on cache hits', {skip
   assert.equal(probes,5);
   checkReads(128<<10);
   t.diagnostic(JSON.stringify({size,metadata,coldSeekBytes:total,probes,job:events[0]}));
+  await t.test('a cold subtitle seek shares the target video instead of reading the head GOPs',async t=>{
+    const reference=await listen(t,createHandler(origin));
+    const head=Buffer.from(await (await fetch(reference+prefix+'v-0.ts'+path)).arrayBuffer());
+    const expected=await (await fetch(reference+prefix+'s-3-149.vtt'+path)).text();
+    assert(expected.includes('MPEGTS:'+subtitleAnchor(head)+'\n'));
+    assert.match(expected,/中文 596\.596/);
+    // A timeline mismatch must still use the original head mapping.
+    assert.equal(subtitleAnchor(Buffer.from(segment),1),null);
+    for(const concurrent of [false,true]) {
+      reads.length=0;
+      const jobs=[];
+      const cold=await listen(t,createHandler(origin,e=>jobs.push(e.n)));
+      const request=part=>fetch(cold+prefix+part+path);
+      const subtitle=request('s-3-149.vtt').then(r=>r.text());
+      if(!concurrent) await subtitle;
+      const video=await request('v-149.ts');
+      assert.equal(await subtitle,expected);
+      assert.deepEqual(await video.arrayBuffer(),segment);
+      assert.deepEqual(jobs,[149]);
+      checkReads(128<<10);
+    }
+    const jobs=[];
+    const joined=await listen(t,createHandler(origin,e=>jobs.push(e.n)));
+    await (await fetch(joined+prefix+'v-150.ts'+path)).arrayBuffer();
+    assert.equal(await (await fetch(joined+prefix+'s-3-149.vtt'+path)).text(),expected);
+    assert.deepEqual(jobs,[150]);
+  });
   await t.test('small provider ranges reassemble the same cold segment',async t=>{
     const rangeBytes=65536;
     assert(reads.some(([a,z])=>z-a>rangeBytes));
@@ -280,6 +308,22 @@ test('cold 600 s seek, one worker per segment, permissions on cache hits', {skip
     assert.deepEqual(await (await getVideo(fresh,149)).arrayBuffer(),segment);
     assert.equal(held.length,3);
     assert.equal(closed,2);
+
+    // HLS.js can start subtitles one segment behind a still-pending video.
+    // It should borrow that video's clock without muxing a second segment.
+    hold=at(151);
+    const jobs=[];
+    const joined=await listen(t,createHandler(upstream,e=>jobs.push(e.n)));
+    const pending=getVideo(joined,150);
+    await t.waitFor(()=>assert.equal(held.length,4));
+    const before=authorizations;
+    const caption=fetch(joined+prefix+'s-3-149.vtt'+path).then(r=>r.text());
+    await t.waitFor(()=>assert.equal(authorizations,before+1));
+    hold=-1;
+    await held[3]();
+    assert.equal((await pending).status,200);
+    assert.match(await caption,/中文 596\.596/);
+    assert.deepEqual(jobs,[150]);
   });
   assert.equal((await get('v-153.ts')).status,404);
   assert.equal((await get('s-999-149.vtt')).status,404);

@@ -47,10 +47,10 @@ use super::types::{
 /// Once a `206` with `Content-Length` is committed, a slice-fetch failure
 /// later in the range can only truncate the body (fewer bytes than
 /// declared), which client players surface as a decode error and respond to
-/// by destroying and rebuilding the player. Ranges at or below this size are
-/// completed up front so an upstream failure becomes a pre-commit error that
-/// candidate failover (or a plain error status) can still react to. Larger
-/// ranges keep the lazy streaming behavior to bound memory usage.
+/// by destroying and rebuilding the player. Small ranges normally complete
+/// up front so candidate failover can react to errors before commit. The
+/// progressive path streams nonzero open-ended seeks even near EOF
+/// to avoid delaying the first bytes until the entire tail arrives.
 const RANGE_EAGER_ASSEMBLY_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Decides whether a failed range probe may be retried as an ordinary GET.
@@ -203,6 +203,7 @@ struct LazyRangeState {
 /// Inputs for assembling a bounded range response fully before commit.
 struct AssembleRangeRequest<'a> {
     cache: &'a SliceCache,
+    fetch_concurrency: usize,
     url: &'a str,
     provider_headers: &'a ProviderHeaders,
     request_control: Option<&'a ExecutionControl>,
@@ -542,9 +543,31 @@ async fn proxy_slice_cache(
     }
 
     let cached_meta = cache.get_resource_meta(url, provider_headers);
-    let known_total_size = cached_meta.and_then(|meta| meta.total_size);
+    let known_total_size = cached_meta.as_ref().and_then(|meta| meta.total_size);
     if let Some(total_size) = known_total_size {
         range_bounds_for_total(plan, total_size).map_err(proxy_error_from_client_range_error)?;
+        // A previous range has already established the size and version.
+        // On a long seek we can include the first slice in the first window.
+        if let ClientRangePlan::OpenEnded { start } = plan
+            && start > 0
+            && total_size - start >= progressive::WINDOW_BYTES as u64
+            && let Some(meta) = cached_meta
+            && meta.supports_ranges
+            && meta.status == Some(StatusCode::PARTIAL_CONTENT.as_u16())
+            && let Some(etag) = meta.etag.filter(|s| super::etag::strong_etag(s))
+            && progressive::read_mode(cache, url, Some((plan, total_size - start)))
+                == progressive::ReadMode::Merged
+        {
+            return progressive::respond(
+                cache,
+                request,
+                progressive::Initial::Seek { etag },
+                start,
+                total_size - 1,
+                true,
+            )
+            .await;
+        }
     }
 
     // A suffix range (`bytes=-N`) cannot be mapped onto slice indices until the
@@ -788,13 +811,30 @@ async fn range_slice_cache_path(request: RangeSliceRequest<'_>) -> Result<Respon
         .and_then(|len| len.checked_add(1))
         .ok_or_else(|| anyhow::anyhow!("Range content length overflow"))?;
 
-    if last_slice_index > first_slice_index && progressive::eligible(cache, url) {
-        return progressive::respond(cache, context, first_slice, range_start, range_end).await;
+    let mut fetch_concurrency = cache.config().range_fetch_concurrency;
+    if last_slice_index > first_slice_index {
+        match progressive::read_mode(cache, url, Some((plan, content_length))) {
+            progressive::ReadMode::Merged => {
+                let seek = matches!(plan, ClientRangePlan::OpenEnded { start: 1.. });
+                return progressive::respond(
+                    cache,
+                    context,
+                    progressive::Initial::Probe(first_slice),
+                    range_start,
+                    range_end,
+                    seek,
+                )
+                .await;
+            }
+            progressive::ReadMode::ShortMkv => fetch_concurrency = fetch_concurrency.min(2),
+            progressive::ReadMode::Standard => {}
+        }
     }
 
     if content_length <= RANGE_EAGER_ASSEMBLY_MAX_BYTES {
         return assemble_range_response(AssembleRangeRequest {
             cache,
+            fetch_concurrency,
             url,
             provider_headers,
             request_control,
@@ -960,6 +1000,7 @@ async fn assemble_range_response(
 ) -> Result<Response, anyhow::Error> {
     let AssembleRangeRequest {
         cache,
+        fetch_concurrency,
         url,
         provider_headers,
         request_control,
@@ -1000,10 +1041,7 @@ async fn assemble_range_response(
     // single-flighted by the per-key lock.
     if last_slice_index > first_slice_index {
         let positions: Vec<u64> = ((first_slice_index + 1)..=last_slice_index).collect();
-        let fetch_concurrency = cache
-            .config()
-            .range_fetch_concurrency
-            .clamp(1, positions.len());
+        let fetch_concurrency = fetch_concurrency.clamp(1, positions.len());
         let fetched_slices: Vec<(usize, FetchedSlice)> =
             match futures::stream::iter(positions.into_iter().enumerate())
                 .map(|(position, slice_index)| {
@@ -1150,8 +1188,17 @@ async fn no_range_slice_cache_path(
     let slice_size = cache.config().slice_size as u64;
     let total_slices = total_size.div_ceil(slice_size);
 
-    if total_slices > 1 && progressive::eligible(cache, url) {
-        return progressive::respond(cache, context, first_slice, 0, total_size - 1).await;
+    if total_slices > 1 && progressive::read_mode(cache, url, None) == progressive::ReadMode::Merged
+    {
+        return progressive::respond(
+            cache,
+            context,
+            progressive::Initial::Probe(first_slice),
+            0,
+            total_size - 1,
+            false,
+        )
+        .await;
     }
 
     let mut builder = Response::builder()

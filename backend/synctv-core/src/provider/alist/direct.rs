@@ -391,7 +391,14 @@ mod tests {
         for name in ["/电影/A.MKV", "/电影/3.webm", "/test.M4V", "/其他/001.mp4"] {
             assert!(browser_format(name).is_some());
         }
-        for name in ["/剧集/movie.m3u8", "/movie.mp4.srt", "/other.mp3", "/movie"] {
+        for name in [
+            "/剧集/movie.m3u8",
+            "/movie.mp4.srt",
+            "/other.mp3",
+            "/movie",
+            "/movie.AVI",
+            "/movie.wMv",
+        ] {
             assert!(browser_format(name).is_none());
         }
     }

@@ -6,6 +6,32 @@ fn test_cache() -> anyhow::Result<SliceCache> {
     SliceCache::new(SliceCacheConfig::default())
 }
 
+#[tokio::test(start_paused = true)]
+async fn slice_idle_clock_resets_only_on_nonempty_data() -> TestResult {
+    for empty in [false, true] {
+        let stream = futures::stream::unfold(0, move |i| async move {
+            if i == 4 {
+                return None;
+            }
+            tokio::time::sleep(SLICE_IDLE_TIMEOUT / 2).await;
+            let data = if empty {
+                Bytes::new()
+            } else {
+                Bytes::from_static(b"x")
+            };
+            Some((Ok::<_, std::io::Error>(data), i + 1))
+        });
+        let resp = axum::http::Response::new(reqwest::Body::wrap_stream(stream)).into();
+        let read = read_exact_slice_body(resp, 4, None).await;
+        if empty {
+            assert!(read.is_err_and(|err| err.to_string().contains("slice body stalled")));
+        } else {
+            assert_eq!(read?, &b"xxxx"[..]);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn cleanup_stale_meta_evicts_oldest_entries() -> TestResult {
     let cache = test_cache()?;

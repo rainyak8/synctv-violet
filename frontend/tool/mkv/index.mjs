@@ -171,6 +171,17 @@ function parseCues(bytes, base, limit, index) {
   return {cues, subtitleOffsets};
 }
 
+// EBML is also used by WebM. Validate the document type before allowing
+// even the compatibility demuxer to process a Matroska file.
+export function matroskaSegmentOffset(head) {
+  const ebml = tag(head);
+  need(ebml.id === 0x1a45dfa3 && ebml.size !== null && ebml.size <= 4096);
+  const segment = ebml.start + ebml.size;
+  need(segment <= head.length);
+  need(string(fields(head.subarray(ebml.start,segment)).get(0x4282)) === 'matroska');
+  return segment;
+}
+
 export async function readIndex(read, size) {
   need(Number.isSafeInteger(size) && size > 0);
   async function range(start, end) {
@@ -180,10 +191,7 @@ export async function readIndex(read, size) {
     return b;
   }
   const head = await range(0, Math.min(size, 65536));
-  const ebml = tag(head);
-  need(ebml.id === 0x1a45dfa3 && ebml.size !== null && ebml.size <= 4096);
-  const segment = ebml.start + ebml.size;
-  need(string(fields(head.subarray(ebml.start,segment)).get(0x4282)) === 'matroska');
+  const segment = matroskaSegmentOffset(head);
   const {id, size: length, start: base} = tag(head,segment);
   need(id === SEGMENT && (length === null || length === size-base), 'invalid segment');
   const locations = new Map(), boundaries = new Set(), metadata = [];

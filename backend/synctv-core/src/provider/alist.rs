@@ -565,7 +565,7 @@ fn alist_route_selection(
     }
 }
 
-// Opt in one file, a folder's immediate children, or all MKVs on one server.
+// Only the server-wide MKV scope can opt in to legacy video conversion.
 // Never normalize, log, or expose the configured paths in playback URLs.
 struct AlistMkvHlsTarget {
     server_id: String,
@@ -576,7 +576,7 @@ struct AlistMkvHlsTarget {
 enum AlistMkvHlsPath {
     File(String),
     Folder(String),
-    All,
+    All { legacy_video: bool },
 }
 
 impl AlistMkvHlsTarget {
@@ -589,6 +589,7 @@ impl AlistMkvHlsTarget {
             std::env::var_os("VIOLET_ALIST_MKV_PATH"),
             std::env::var_os("VIOLET_ALIST_MKV_FOLDER"),
             std::env::var_os("VIOLET_ALIST_MKV_ALL"),
+            std::env::var_os("VIOLET_ALIST_LEGACY_VIDEO"),
         )
     }
 
@@ -597,6 +598,7 @@ impl AlistMkvHlsTarget {
         file: Option<std::ffi::OsString>,
         folder: Option<std::ffi::OsString>,
         all: Option<std::ffi::OsString>,
+        legacy_video: Option<std::ffi::OsString>,
     ) -> Option<Self> {
         if server_id.trim().is_empty() {
             return None;
@@ -609,7 +611,9 @@ impl AlistMkvHlsTarget {
             (None, Some(folder), None) if Self::unambiguous_path(folder.to_str()?) => {
                 AlistMkvHlsPath::Folder(folder.into_string().ok()?)
             }
-            (None, None, Some(all)) if all == "1" => AlistMkvHlsPath::All,
+            (None, None, Some(all)) if all == "1" => AlistMkvHlsPath::All {
+                legacy_video: legacy_video.is_some_and(|value| value == "1"),
+            },
             _ => return None,
         };
         Some(Self { server_id, path })
@@ -636,7 +640,7 @@ impl AlistMkvHlsTarget {
                     parent == folder && Self::unambiguous_path(path) && mkv_name(name)
                 })
             }
-            AlistMkvHlsPath::All => {
+            AlistMkvHlsPath::All { .. } => {
                 // AList locators are raw paths, not URLs. Keep literal spaces,
                 // '#' and '%' intact and reject traversal before matching.
                 AlistProvider::is_shared_path(path)
@@ -651,18 +655,35 @@ impl AlistMkvHlsTarget {
         let [media] = info.medias.as_slice() else {
             return false;
         };
+        let PlaybackMediaProvider::Alist(PlaybackAlistMedia::Direct {
+            resource: AlistPlaybackMediaLocator::File,
+            locator,
+            ..
+        }) = &media.provider
+        else {
+            return false;
+        };
+        if !self.matches_server(locator) {
+            return false;
+        }
+        if let Some((_, ext)) = locator.path.rsplit_once('.')
+            && (ext.eq_ignore_ascii_case("avi") || ext.eq_ignore_ascii_case("wmv"))
+        {
+            // Require agreement with the actual upstream file name. Existing
+            // versioned WMV entries carry the generic "video" format.
+            return matches!(self.path, AlistMkvHlsPath::All { legacy_video: true })
+                && AlistProvider::is_shared_media_path(&locator.path)
+                && media.name.rsplit_once('.').is_some_and(|(stem, name_ext)| {
+                    !stem.is_empty() && name_ext.eq_ignore_ascii_case(ext)
+                })
+                && (media.format.eq_ignore_ascii_case(ext)
+                    || (ext.eq_ignore_ascii_case("wmv") && media.format == "video"));
+        }
         // An upstream display name without an extension maps to "video".
         // In All mode the signed file locator must itself end in .mkv.
         (media.format.eq_ignore_ascii_case("mkv")
-            || (matches!(self.path, AlistMkvHlsPath::All) && media.format == "video"))
-            && matches!(
-                &media.provider,
-                PlaybackMediaProvider::Alist(PlaybackAlistMedia::Direct {
-                    resource: AlistPlaybackMediaLocator::File,
-                    locator,
-                    ..
-                }) if self.matches_server(locator) && self.matches_path(&locator.path)
-            )
+            || (matches!(self.path, AlistMkvHlsPath::All { .. }) && media.format == "video"))
+            && self.matches_path(&locator.path)
     }
 
     fn matches_server(&self, locator: &AlistPlaybackLocator) -> bool {
@@ -699,7 +720,7 @@ fn alist_mkv_hls_route(
                 && client.media_capabilities.iter().any(|cap| {
                     // WebKit may advertise native or managed HLS without MSE.
                     (cap.pipeline == PlaybackMediaPipeline::MediaSource
-                        || (matches!(target.path, AlistMkvHlsPath::All)
+                        || (matches!(target.path, AlistMkvHlsPath::All { .. })
                             && matches!(
                                 cap.pipeline,
                                 PlaybackMediaPipeline::Native
@@ -4283,6 +4304,7 @@ mod tests {
                 file.map(Into::into),
                 folder.map(Into::into),
                 None,
+                None,
             )
         };
         assert!(target(None, None).is_none());
@@ -4334,6 +4356,7 @@ mod tests {
                 file.map(Into::into),
                 folder.map(Into::into),
                 Some(flag.into()),
+                None,
             )
         };
         assert!(all("", None, None, "1").is_none());
@@ -4387,11 +4410,176 @@ mod tests {
     }
 
     #[test]
+    fn web_legacy_hls_rechecks_both_flags_server_and_format_on_each_fetch() {
+        let target = |server: &str, all: Option<&str>, legacy: Option<&str>| {
+            AlistMkvHlsTarget::configured(
+                server.into(),
+                None,
+                None,
+                all.map(Into::into),
+                legacy.map(Into::into),
+            )
+        };
+        let enabled = || target("server-1", Some("1"), Some("1"));
+        let request = AlistFileStreamRequest {
+            mode_name: AlistProvider::WEB_MKV_HLS_MODE,
+            version: "v1",
+            url_index: 0,
+            range_header: Some("bytes=0-0"),
+        };
+        for name in ["films/100% #1.AVI", "films/旧片.wMv"] {
+            let original = file_result(name);
+            let input = alist_file_for_request(&original, request, enabled).expect("legacy file");
+            let source = &original.playback_infos["direct"].medias[0];
+            assert!(std::ptr::eq(input, source));
+            for disabled in [None, Some("0"), Some(""), Some("true"), Some(" 1")] {
+                for (all, legacy) in [(Some("1"), disabled), (disabled, Some("1"))] {
+                    assert!(
+                        alist_file_for_request(&original, request, || {
+                            target("server-1", all, legacy)
+                        })
+                        .is_none()
+                    );
+                }
+            }
+            for (file, folder) in [
+                (Some(format!("/{name}").into()), None),
+                (None, Some("/films".into())),
+            ] {
+                assert!(
+                    alist_file_for_request(&original, request, || {
+                        AlistMkvHlsTarget::configured(
+                            "server-1".into(),
+                            file,
+                            folder,
+                            None,
+                            Some("1".into()),
+                        )
+                    })
+                    .is_none()
+                );
+            }
+            assert!(
+                alist_file_for_request(&original, request, || target(
+                    "server-2",
+                    Some("1"),
+                    Some("1")
+                ))
+                .is_none()
+            );
+            assert!(
+                alist_file_for_request(
+                    &original,
+                    AlistFileStreamRequest {
+                        url_index: 1,
+                        ..request
+                    },
+                    enabled
+                )
+                .is_none()
+            );
+            for (bad_name, bad_format) in [
+                ("movie.avi", "wmv"),
+                ("movie.wmv", "avi"),
+                ("movie.mp4", "video"),
+                (name, "mkv"),
+            ] {
+                let mut mismatch = original.clone();
+                let media = &mut mismatch
+                    .playback_infos
+                    .get_mut("direct")
+                    .expect("direct")
+                    .medias[0];
+                media.name = bad_name.into();
+                media.format = bad_format.into();
+                assert!(alist_file_for_request(&mismatch, request, enabled).is_none());
+            }
+        }
+        for name in [
+            "film.mp4",
+            "film.webm",
+            "film.mov",
+            "film.flv",
+            "film.m3u8",
+            "film.mp3",
+            "film.avi.bak",
+            "a/../film.avi",
+            "a%252fsecret.wmv",
+            ".wmv",
+        ] {
+            assert!(
+                alist_file_for_request(&file_result(name), request, enabled).is_none(),
+                "{name}"
+            );
+        }
+        assert!(alist_file_for_request(&file_result("movie.mkv"), request, enabled).is_some());
+    }
+
+    #[test]
+    fn web_legacy_hls_uses_the_existing_signed_alias_only_for_capable_web_proxies() {
+        use crate::models::PlaybackProxyMode::{DirectOnly, DirectPrefer, Only};
+        use crate::provider::PlaybackClientEnvironment;
+        let target = |flag: &str| {
+            AlistMkvHlsTarget::configured(
+                "server-1".into(),
+                None,
+                None,
+                Some("1".into()),
+                Some(flag.into()),
+            )
+        };
+        for name in ["films/film.avi", "films/film.wmv"] {
+            let routes = |mode, profile: &PlaybackClientProfile, flag: &str| {
+                let mut result = file_result(name);
+                mark_alist_playback_resources(
+                    &mut result,
+                    "v1",
+                    500,
+                    mode,
+                    Some(profile),
+                    target(flag).as_ref(),
+                );
+                result.playback_infos
+            };
+            let mut profile = web_hls_profile();
+            for mode in [Only, DirectPrefer] {
+                let routes = routes(mode, &profile, "1");
+                assert!(!routes.contains_key("direct"));
+                let media = &routes["proxy_direct"].medias[0];
+                assert_eq!(media.format, AlistProvider::WEB_MKV_HLS_FORMAT);
+                assert!(media.p2p_swarm_id.is_none());
+                assert!(matches!(&media.provider,
+                    PlaybackMediaProvider::Alist(PlaybackAlistMedia::ProxyFile {
+                        version, mode_name, expires_at: 500, url_index: 0, ..
+                    }) if version == "v1" && mode_name == AlistProvider::WEB_MKV_HLS_MODE
+                ));
+            }
+            let has_alias = |mode, profile: &PlaybackClientProfile, flag: &str| {
+                routes(mode, profile, flag)
+                    .values()
+                    .flat_map(|info| &info.medias)
+                    .any(|media| media.format == AlistProvider::WEB_MKV_HLS_FORMAT)
+            };
+            assert!(!has_alias(Only, &profile, "0"));
+            assert!(!has_alias(DirectOnly, &profile, "1"));
+            profile.environment = PlaybackClientEnvironment::Native;
+            assert!(!has_alias(Only, &profile, "1"));
+            profile.environment = PlaybackClientEnvironment::Web;
+            profile.supports_provider_proxy = false;
+            assert!(!has_alias(Only, &profile, "1"));
+            profile.supports_provider_proxy = true;
+            profile.media_capabilities.clear();
+            assert!(!has_alias(Only, &profile, "1"));
+        }
+    }
+
+    #[test]
     fn web_mkv_hls_all_routes_only_compatible_web_proxies() {
         use crate::models::PlaybackProxyMode::{Auto, DirectOnly, DirectPrefer, Only, Prefer};
         use crate::provider::{PlaybackClientEnvironment, PlaybackMediaPipeline};
 
-        let target = AlistMkvHlsTarget::configured("server-1".into(), None, None, Some("1".into()));
+        let target =
+            AlistMkvHlsTarget::configured("server-1".into(), None, None, Some("1".into()), None);
         let mut profile = web_hls_profile();
         let mut source = file_result("百度网盘/目录/100% #1.MKV");
         assert_eq!(source.playback_infos["direct"].medias[0].format, "mkv");
@@ -4441,7 +4629,7 @@ mod tests {
         use crate::models::PlaybackProxyMode::Auto;
 
         let folder = |path: &str| {
-            AlistMkvHlsTarget::configured("server-1".into(), None, Some(path.into()), None)
+            AlistMkvHlsTarget::configured("server-1".into(), None, Some(path.into()), None, None)
         };
         let mut original = file_result("films/a.mkv");
         let mut preview = original.playback_infos["direct"].clone();
@@ -4523,10 +4711,8 @@ mod tests {
         let enabled = || Some(mkv_target("movie.mkv"));
         let input = alist_file_for_request(&original, request, enabled)
             .expect("enabled alias should resolve the raw direct file");
-        assert!(std::ptr::eq(
-            input,
-            &original.playback_infos["direct"].medias[0]
-        ));
+        let source = &original.playback_infos["direct"].medias[0];
+        assert!(std::ptr::eq(input, source));
         assert!(alist_file_for_request(&original, request, || None).is_none());
         assert!(
             alist_file_for_request(&original, request, || Some(mkv_target("other.mkv"))).is_none()

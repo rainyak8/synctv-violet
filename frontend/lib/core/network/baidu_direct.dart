@@ -3,6 +3,9 @@ bool isOpenListPlaybackSource(String source) => false;
 class BaiduDirectSession {
   void recordFailure({required bool mkv}) {}
   void recordSuccess({required bool mkv}) {}
+  void beginPlayback({required bool mkv}) {}
+  void observePosition(Duration position) {}
+  bool retryAfterError() => false;
   void reset() {}
   void cancel() {}
   void dispose() {}

@@ -5,6 +5,46 @@ enum PlaybackPlayerUpdateAction { dispose, drain, keep, initialize, reload }
 bool isMkvPlaybackUrl(String url) =>
     Uri.tryParse(url)?.path.contains('/api/violet-mkv/v1/') == true;
 
+/// An offered swarm can remain in room snapshots while this viewer plays
+/// HTTP (disabled, unsupported, or a failed P2P attempt). Reopening the
+/// same player for each snapshot can interrupt a pending MP4 range seek.
+bool playbackP2pRouteChanged({
+  required bool enabled,
+  required String active,
+  required String previousOffer,
+  required String nextOffer,
+}) {
+  if (active.isNotEmpty) return !enabled || active != nextOffer;
+  return enabled && nextOffer.isNotEmpty && previousOffer != nextOffer;
+}
+
+/// Start a progressive file or MKV HLS near the room clock. The actual duration and
+/// the latest room state still take precedence once the player is ready.
+double? webVideoStartPosition(
+  SyncTvPlaybackStatus? status,
+  DateTime now, {
+  bool progressive = false,
+}) {
+  final entry = status?.entry;
+  if (status == null ||
+      entry == null ||
+      entry.live ||
+      (!progressive && !isMkvPlaybackUrl(entry.url))) {
+    return null;
+  }
+  final seconds = status.derivedCurrentTime(now: now);
+  if (!seconds.isFinite || seconds <= 0) return null;
+  final duration = entry.metadata['durationSeconds'];
+  if (duration is num &&
+      duration.isFinite &&
+      duration > 0 &&
+      seconds >= duration) {
+    // Stay inside the last fragment, even if the room has reached the end.
+    return duration > 0.001 ? duration - 0.001 : null;
+  }
+  return seconds;
+}
+
 SyncTvPlaybackStatus? mergeReloadedPlaybackSource({
   required SyncTvPlaybackStatus requested,
   required SyncTvPlaybackStatus? current,

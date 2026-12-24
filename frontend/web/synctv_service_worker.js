@@ -2,6 +2,7 @@
 
 const APP_CACHE = 'synctv-app-runtime-v4';
 const P2P_PREFIX = '/__synctv_p2p__/';
+const VIDEO_PREFIX = '/__violet_stream__/';
 const P2P_HEADER_TIMEOUT_MS = 35000;
 const STATIC_PREFIXES = ['/assets/', '/canvaskit/', '/icons/', '/playback/'];
 const VERSIONED_STATIC_PREFIXES = ['/playback/'];
@@ -18,6 +19,7 @@ const STATIC_PATHS = new Set([
   '/provider_verification.js',
   '/startup.js',
   '/synctv_p2p_bridge.js',
+  '/violet_reader.js',
   '/version.json',
 ]);
 
@@ -39,11 +41,36 @@ self.addEventListener('activate', (event) => {
   })());
 });
 
+self.addEventListener('message', (event) => {
+  if (event.data?.type === 'violet-reader-check') {
+    event.ports[0]?.postMessage('violet-reader-v1');
+  }
+});
+
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith(VIDEO_PREFIX)) {
+    const id = url.pathname.slice(VIDEO_PREFIX.length);
+    if (!/^[0-9a-f]{32}$/.test(id) || url.search ||
+        !['GET', 'HEAD'].includes(event.request.method) ||
+        event.request.destination !== 'video') {
+      event.respondWith(Promise.resolve(textResponse(404, 'Unavailable.')));
+      return;
+    }
+    event.respondWith(handleMediaFetch(event, {
+      type: 'violet-reader-fetch', id, method: event.request.method,
+      range: event.request.headers.get('range'),
+    }));
+    return;
+  }
   if (url.pathname.startsWith(P2P_PREFIX)) {
-    event.respondWith(handleP2pFetch(event));
+    event.respondWith(handleMediaFetch(event, {
+      type: 'synctv-p2p-fetch',
+      url: event.request.url,
+      method: event.request.method,
+      headers: Array.from(event.request.headers.entries()),
+    }));
     return;
   }
   if (event.request.method !== 'GET' || isApiPath(url.pathname)) return;
@@ -145,9 +172,11 @@ async function readCachedResponse(cache, request) {
   }
 }
 
-async function handleP2pFetch(event) {
+// Both transports stream through the requesting tab. Only P2P uses peers.
+// File sessions are ephemeral and never enter the app's Cache Storage.
+async function handleMediaFetch(event, request) {
   const client = event.clientId ? await self.clients.get(event.clientId) : null;
-  if (!client) return textResponse(503, 'The P2P media client is unavailable.');
+  if (!client) return textResponse(503, 'The media client is unavailable.');
 
   const channel = new MessageChannel();
   let bodyController;
@@ -169,10 +198,10 @@ async function handleP2pFetch(event) {
     const timeout = setTimeout(() => {
       if (responseSettled) return;
       responseSettled = true;
-      bodyController.error(new Error('P2P media response header timed out.'));
+      bodyController.error(new Error('Media response header timed out.'));
       channel.port1.postMessage({ type: 'cancel' });
       channel.port1.close();
-      resolve(textResponse(504, 'The P2P media response timed out.'));
+      resolve(textResponse(504, 'The media response timed out.'));
     }, P2P_HEADER_TIMEOUT_MS);
 
     channel.port1.onmessage = (message) => {
@@ -197,9 +226,9 @@ async function handleP2pFetch(event) {
         clearTimeout(timeout);
         if (!responseSettled) {
           responseSettled = true;
-          resolve(textResponse(data.status || 502, data.message || 'P2P media request failed.'));
+          resolve(textResponse(data.status || 502, data.message || 'Media request failed.'));
         } else {
-          bodyController.error(new Error(data.message || 'P2P media request failed.'));
+          bodyController.error(new Error(data.message || 'Media request failed.'));
         }
         channel.port1.close();
       }
@@ -207,12 +236,7 @@ async function handleP2pFetch(event) {
     channel.port1.start();
   });
 
-  client.postMessage({
-    type: 'synctv-p2p-fetch',
-    url: event.request.url,
-    method: event.request.method,
-    headers: Array.from(event.request.headers.entries()),
-  }, [channel.port2]);
+  client.postMessage(request, [channel.port2]);
   return response;
 }
 

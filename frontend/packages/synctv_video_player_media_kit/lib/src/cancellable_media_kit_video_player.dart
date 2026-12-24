@@ -24,6 +24,7 @@ export 'video_player_runtime.dart';
 
 const syncTvVideoFormatHeader = 'x-synctv-internal-media-format';
 const syncTvVideoLiveHeader = 'x-synctv-internal-media-live';
+const syncTvVideoStartHeader = 'x-synctv-internal-media-start-seconds';
 
 extension AdaptiveVideoTrackController on VideoPlayerController {
   Stream<AdaptiveVideoTrackSnapshot> get adaptiveVideoTracks {
@@ -314,11 +315,14 @@ class CancellableMediaKitVideoPlayer extends VideoPlayerPlatform {
     final headers = Map<String, String>.of(dataSource.httpHeaders);
     String? syncTvFormatHint;
     bool syncTvIsLive = false;
+    double? startSeconds;
     for (final key in headers.keys.toList(growable: false)) {
       if (key.toLowerCase() == syncTvVideoFormatHeader) {
         syncTvFormatHint = headers.remove(key);
       } else if (key.toLowerCase() == syncTvVideoLiveHeader) {
         syncTvIsLive = headers.remove(key) == 'true';
+      } else if (key.toLowerCase() == syncTvVideoStartHeader) {
+        startSeconds = double.tryParse(headers.remove(key) ?? '');
       }
     }
     return Media(
@@ -327,6 +331,12 @@ class CancellableMediaKitVideoPlayer extends VideoPlayerPlatform {
       extras: {
         'formatHint': syncTvFormatHint ?? dataSource.formatHint?.name,
         if (syncTvIsLive) 'isLive': 'true',
+        if (platform_runtime.usesPlatformWebVideoPlayerRuntime &&
+            !syncTvIsLive &&
+            startSeconds != null &&
+            startSeconds.isFinite &&
+            startSeconds > 0)
+          'startSeconds': startSeconds,
       },
     );
   }

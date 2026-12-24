@@ -9,6 +9,13 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 
+pub(super) fn strong_etag(value: &str) -> bool {
+    value
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .is_some_and(|tag| tag.bytes().all(|b| b.is_ascii_graphic() && b != b'"'))
+}
+
 /// Per-resource metadata stored alongside slice data to enable `ETag`
 /// consistency checking across slices.
 #[derive(Clone, Debug)]

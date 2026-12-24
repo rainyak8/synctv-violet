@@ -46,6 +46,51 @@ void main() {
   });
   tearDown(() => web.window.setProperty('fetch'.toJS, fetch));
 
+  test('only sustained playback earns a bounded fresh signed lookup', () async {
+    var now = DateTime.utc(2026);
+    final session = BaiduDirectSession(now: () => now);
+    addTearDown(session.dispose);
+    void play() {
+      session.beginPlayback(mkv: false);
+      for (var i = 0; i <= 50; i++) {
+        session.observePosition(Duration(milliseconds: 300000 + i * 100));
+      }
+    }
+
+    play();
+    expect(session.retryAfterError(), isTrue);
+    expect(
+      await lookupBaiduDirect('$origin$_original', session: session),
+      isNotNull,
+    );
+    expect(requests.single.$1, '$origin$_original');
+    play();
+    expect(session.retryAfterError(), isFalse);
+    now = now.add(const Duration(minutes: 2));
+    play();
+    expect(session.retryAfterError(), isTrue);
+    session.beginPlayback(mkv: false);
+    expect(session.retryAfterError(), isFalse);
+  });
+
+  test('metadata and large seeks do not hide repeated MKV failures', () async {
+    final session = BaiduDirectSession();
+    addTearDown(session.dispose);
+    for (var i = 0; i < 2; i++) {
+      session.beginPlayback(mkv: true);
+      session.observePosition(Duration.zero);
+      session.observePosition(const Duration(minutes: 5));
+      session.observePosition(const Duration(minutes: 5, seconds: 1));
+      expect(session.retryAfterError(), isFalse);
+    }
+    expect(await lookupBaiduDirect('$origin$_mkv', session: session), isNull);
+    expect(requests, isEmpty);
+    expect(
+      await lookupBaiduDirect('$origin$_original', session: session),
+      isNotNull,
+    );
+  });
+
   test(
     'cancel aborts the outstanding request and discards a late grant',
     () async {

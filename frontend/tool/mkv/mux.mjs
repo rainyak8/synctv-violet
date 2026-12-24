@@ -89,15 +89,20 @@ export async function mux(header, data, origin, start, end, signal) {
   return trimPreroll(ts, TICKS + first*1920, TICKS + limit*1920);
 }
 
-// HLS.js anchors segmented WebVTT to the first video decode timestamp,
-// not the presentation timestamp. B-frame reordering makes these differ.
-export function subtitleAnchor(ts) {
+// HLS.js anchors WebVTT to video DTS, including the B-frame reorder delay.
+// The muxer preserves the timeline across independently requested segments.
+// A cold seek can recover the same time base from the requested segment.
+export function subtitleAnchor(ts, elapsed = 0) {
   for (let i=0; i<ts.length; i+=188) {
     if ((ts.readUInt16BE(i+1) & 8191)!==256 || !(ts[i+1]&64)) continue;
     const pes=i+4+((ts[i+3]&32)?1+ts[i+4]:0);
     if (pes+19>i+188 || ts.readUIntBE(pes,3)!==1 || !(ts[pes+7]&128)) break;
     const p=pes+(ts[pes+7]&64?14:9);
-    return ((ts[p]>>1)&7)*2**30+(ts.readUInt16BE(p+1)>>1)*32768+(ts.readUInt16BE(p+3)>>1);
+    const dts=((ts[p]>>1)&7)*2**30+(ts.readUInt16BE(p+1)>>1)*32768+(ts.readUInt16BE(p+3)>>1);
+    const anchor=dts-Math.round(elapsed*TICKS);
+    // Allow the same 2 ms keyframe tolerance as mediaWindow. A wrapped or
+    // discontinuous timestamp cannot be used to reconstruct the one-second lead.
+    return elapsed && (anchor<0 || anchor>TICKS*1.002) ? null : anchor;
   }
   throw Error('missing first video timestamp');
 }
