@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synctv_app/core/presentation/widgets/app_form_controls.dart';
 import 'package:synctv_app/features/home/showcase/home_showcase.dart';
@@ -12,6 +13,99 @@ import 'package:synctv_app/features/home/presentation/widgets/cinema_room_card.d
 import '../../test_app.dart';
 
 void main() {
+  Future<void> setViewport(WidgetTester tester, Size size) async {
+    tester.view
+      ..devicePixelRatio = 1
+      ..physicalSize = size;
+    addTearDown(tester.view.reset);
+  }
+
+  testWidgets('rail buttons leave posters clear and advance whole rooms', (
+    tester,
+  ) async {
+    await setViewport(tester, const Size(390, 844));
+    await tester.pumpWidget(const HomeShowcaseApp());
+    await tester.pumpAndSettle();
+    final next = byAppTooltip('Next rooms').first;
+    final previous = byAppTooltip('Previous rooms').first;
+    final first = find.ancestor(
+      of: find.text(homeShowcaseRooms[1].roomName).first,
+      matching: find.byType(CinemaRoomCard),
+    );
+    final bounds = tester.getRect(first);
+    expect(tester.getRect(next).bottom, lessThan(bounds.top));
+    expect(tester.getRect(previous).bottom, lessThan(bounds.top));
+    final icon = find.descendant(of: next, matching: find.byType(Icon)).first;
+    Focus.of(tester.element(icon)).requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    final second = find.ancestor(
+      of: find.text(homeShowcaseRooms[2].roomName).first,
+      matching: find.byType(CinemaRoomCard),
+    );
+    expect(tester.getRect(second).left, closeTo(bounds.left, 1));
+    await tester.tap(previous);
+    await tester.pumpAndSettle();
+    expect(tester.getRect(first).left, closeTo(bounds.left, 1));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a selected category is visible without scrolling the page', (
+    tester,
+  ) async {
+    await setViewport(tester, const Size(390, 844));
+    await tester.pumpWidget(
+      HomeShowcaseApp(
+        state: homeShowcaseState(selectedCategoryId: 'documentary'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final choice = find.widgetWithText(AppChip, 'Documentary');
+    final bounds = tester.getRect(choice);
+    expect(bounds.left, greaterThanOrEqualTo(15));
+    expect(bounds.right, lessThanOrEqualTo(375));
+    expect(find.byType(TextField).hitTestable(), findsOneWidget);
+    final page = tester
+        .state<ScrollableState>(
+          find
+              .byWidgetPredicate(
+                (widget) =>
+                    widget is Scrollable &&
+                    widget.axisDirection == AxisDirection.down,
+              )
+              .first,
+        )
+        .position;
+    expect(page.pixels, 0);
+  });
+
+  testWidgets('no results offers a direct way to clear the current query', (
+    tester,
+  ) async {
+    await setViewport(tester, const Size(390, 844));
+    final searches = <String>[];
+    final callbacks = homeShowcaseCallbacks(onSearch: searches.add);
+    await tester.pumpWidget(HomeShowcaseApp(callbacks: callbacks));
+    await tester.enterText(find.byType(TextField), 'not found');
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpWidget(
+      HomeShowcaseApp(
+        state: homeShowcaseState(rooms: [], featuredRooms: [], joinedRooms: []),
+        callbacks: callbacks,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('No rooms match the current filters'), findsOneWidget);
+    await tester.tap(find.widgetWithText(AppActionButton, 'Clear'));
+    await tester.pumpAndSettle();
+    expect(searches, ['not found', '']);
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller!.text,
+      isEmpty,
+    );
+  });
+
   for (final scale in [1.0, 3.0]) {
     testWidgets('long category fits a phone viewport at $scale', (
       tester,
@@ -76,13 +170,6 @@ void main() {
       expect(selected, 'long');
       expect(tester.takeException(), isNull);
     });
-  }
-
-  Future<void> setViewport(WidgetTester tester, Size size) async {
-    tester.view
-      ..devicePixelRatio = 1
-      ..physicalSize = size;
-    addTearDown(tester.view.reset);
   }
 
   HomeViewState signedOut({SyncTvRoom? room}) => HomeViewState(
@@ -497,6 +584,35 @@ void main() {
     );
     expect(byAppTooltip('Retry'), findsOneWidget);
     expect(find.text('No rooms'), findsNothing);
+  });
+
+  testWidgets('escape clears one search without interrupting composition', (
+    tester,
+  ) async {
+    final searches = <String>[];
+    await tester.pumpWidget(
+      HomeShowcaseApp(callbacks: homeShowcaseCallbacks(onSearch: searches.add)),
+    );
+    final field = find.byType(TextField).first;
+    await tester.enterText(field, 'film');
+    final editor = tester.widget<EditableText>(find.byType(EditableText).first);
+    editor.controller.value = editor.controller.value.copyWith(
+      composing: const TextRange(start: 0, end: 4),
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(editor.controller.text, 'film');
+    expect(searches, isEmpty);
+    editor.controller.clearComposing();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(editor.controller.text, isEmpty);
+    expect(searches, ['']);
+    expect(editor.focusNode.hasFocus, isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(editor.focusNode.hasFocus, isFalse);
+    expect(searches, ['']);
   });
 
   testWidgets('search debounces typing and submit cancels a pending request', (

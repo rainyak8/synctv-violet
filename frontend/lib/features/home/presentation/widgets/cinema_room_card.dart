@@ -13,6 +13,7 @@ typedef SpotlightArtwork = ({ui.Image image, String sourceLabel});
 
 class CinemaRoomCard extends StatelessWidget {
   final bool spotlight;
+  final double navigationInset;
   final SpotlightArtwork? artwork;
   final Widget? placeholder;
   final String details;
@@ -40,6 +41,7 @@ class CinemaRoomCard extends StatelessWidget {
   const CinemaRoomCard({
     super.key,
     this.spotlight = false,
+    this.navigationInset = 0,
     this.artwork,
     this.placeholder,
     this.details = '',
@@ -99,6 +101,7 @@ class CinemaRoomCard extends StatelessWidget {
     final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
     final backdrop = _RoomCover(
       roomName: roomName,
+      navigationInset: navigationInset,
       coverUrl: coverUrl.trim(),
       spotlight: spotlight,
       artwork: !isUnavailable && !creatorBlocked ? artwork : null,
@@ -168,7 +171,7 @@ class CinemaRoomCard extends StatelessWidget {
       ),
     );
 
-    final radius = BorderRadius.circular(spotlight ? 0 : 5);
+    final radius = BorderRadius.circular(spotlight ? 0 : 7);
     Widget card(bool active) => AppInkSurface(
       color: theme.scaffoldBackgroundColor,
       borderRadius: radius,
@@ -210,7 +213,27 @@ class CinemaRoomCard extends StatelessWidget {
             );
           }
           final extra = (scale - 1).clamp(0.0, double.infinity);
-          if (constraints.maxHeight < 260 + extra * 64) {
+          final compact = constraints.maxHeight < 260 + extra * 64;
+          // Keep the room action distinct from the bookmark and the access
+          // warning. The latter two must remain legible at large text sizes.
+          final showCue =
+              onTap != null &&
+              !creatorBlocked &&
+              !isUnavailable &&
+              scale <= 1.3 &&
+              constraints.maxHeight >= 170;
+          final cue = showCue
+              ? _PosterCue(
+                  active: active,
+                  compact: compact,
+                  signIn:
+                      discoveryAccess ==
+                      client_enum
+                          .RoomDiscoveryAccess
+                          .ROOM_DISCOVERY_ACCESS_SIGN_IN,
+                )
+              : null;
+          if (compact) {
             // At large text sizes keep the access warning, title and presence
             // separate. The description is supplementary on a short rail.
             final roomForDescription =
@@ -220,6 +243,7 @@ class CinemaRoomCard extends StatelessWidget {
               fit: StackFit.expand,
               children: [
                 cover,
+                ?cue,
                 _CompactRoomCard(
                   roomName: roomName,
                   description: roomForDescription ? description : '',
@@ -241,7 +265,10 @@ class CinemaRoomCard extends StatelessWidget {
                 child: AppPanelSurface(
                   color: Colors.transparent,
                   borderRadius: radius,
-                  child: Stack(fit: StackFit.expand, children: [cover, header]),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [cover, ?cue, header],
+                  ),
                 ),
               ),
               Padding(
@@ -261,18 +288,7 @@ class CinemaRoomCard extends StatelessWidget {
                         fontWeight: FontWeight.w700,
                       ),
                     ),
-                    if (description.trim().isNotEmpty) ...[
-                      const SizedBox(height: 3),
-                      Text(
-                        description.trim(),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
-                    const SizedBox(height: 9),
+                    const SizedBox(height: 7),
                     _RoomMetadata(
                       stacked: scale > 1.5,
                       creator: _RoomCreator(
@@ -281,6 +297,17 @@ class CinemaRoomCard extends StatelessWidget {
                       ),
                       label: audienceText,
                       tooltip: audienceTooltip,
+                    ),
+                    // Reserve a line even when no description is present so
+                    // adjacent posters and their titles share a baseline.
+                    const SizedBox(height: 6),
+                    Text(
+                      description.trim(),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
                     ),
                   ],
                 ),
@@ -350,6 +377,48 @@ class CinemaRoomCard extends StatelessWidget {
     }
     return canJoin ? l10n.roomJoinable : l10n.roomUnavailableShort;
   }
+}
+
+class _PosterCue extends StatelessWidget {
+  const _PosterCue({
+    required this.active,
+    required this.compact,
+    required this.signIn,
+  });
+
+  final bool active;
+  final bool compact;
+  final bool signIn;
+
+  @override
+  Widget build(BuildContext context) => IgnorePointer(
+    child: ExcludeSemantics(
+      child: Align(
+        alignment: compact ? const Alignment(0, -0.24) : Alignment.center,
+        child: AnimatedOpacity(
+          duration: MediaQuery.disableAnimationsOf(context)
+              ? Duration.zero
+              : const Duration(milliseconds: 150),
+          opacity: active ? 1 : 0,
+          child: DecoratedBox(
+            decoration: const BoxDecoration(
+              color: Colors.white,
+              shape: BoxShape.circle,
+              boxShadow: [BoxShadow(blurRadius: 14, color: Colors.black38)],
+            ),
+            child: SizedBox.square(
+              dimension: compact ? 38 : 46,
+              child: Icon(
+                signIn ? Icons.login_rounded : Icons.play_arrow_rounded,
+                size: signIn ? 20 : 28,
+                color: Colors.black,
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
 }
 
 class _CompactRoomCard extends StatelessWidget {
@@ -501,6 +570,7 @@ class _RoomCreator extends StatelessWidget {
 
 class _RoomCover extends StatelessWidget {
   const _RoomCover({
+    required this.navigationInset,
     required this.roomName,
     required this.coverUrl,
     required this.spotlight,
@@ -510,6 +580,7 @@ class _RoomCover extends StatelessWidget {
 
   final String roomName;
   final String coverUrl;
+  final double navigationInset;
   final bool spotlight;
   final SpotlightArtwork? artwork;
   final Widget? placeholder;
@@ -518,7 +589,7 @@ class _RoomCover extends StatelessWidget {
   Widget build(BuildContext context) {
     final fallback = spotlight
         ? placeholder ?? const CinemaStill()
-        : SizedBox.expand(child: CinemaBackdrop(seed: roomName));
+        : SizedBox.expand(child: placeholder ?? CinemaBackdrop(seed: roomName));
 
     Widget labeled(Widget image, String source) => Stack(
       fit: StackFit.expand,
@@ -526,7 +597,7 @@ class _RoomCover extends StatelessWidget {
         image,
         if (spotlight)
           Positioned(
-            top: 16,
+            top: navigationInset + 16,
             left: 16,
             right: 16,
             child: Align(
@@ -552,7 +623,9 @@ class _RoomCover extends StatelessWidget {
       final frame = RawImage(
         image: art.image,
         fit: portrait ? BoxFit.contain : BoxFit.cover,
-        alignment: portrait ? Alignment.centerRight : Alignment.center,
+        alignment: portrait && spotlight
+            ? Alignment.centerRight
+            : Alignment.center,
       );
       if (portrait) {
         return labeled(
@@ -686,6 +759,13 @@ class _RoomFrame extends StatefulWidget {
 class _RoomFrameState extends State<_RoomFrame> {
   bool _hovered = false;
   bool _focused = false;
+  int? _pressedPointer;
+
+  void _release(int pointer) {
+    if (_pressedPointer == pointer) {
+      setState(() => _pressedPointer = null);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -694,30 +774,46 @@ class _RoomFrameState extends State<_RoomFrame> {
         : const Duration(milliseconds: 160);
     final hover = _hovered && widget.interactive;
     final card = widget.builder(hover || _focused);
+    final poster = widget.radius != BorderRadius.zero && widget.interactive;
+    final scale = _pressedPointer != null && poster
+        ? 0.985
+        : widget.scaleOnFocus && _focused
+        ? 1.02
+        : 1.0;
     return Focus(
       canRequestFocus: false,
       onFocusChange: (value) => setState(() => _focused = value),
       child: MouseRegion(
         onEnter: (_) => setState(() => _hovered = true),
         onExit: (_) => setState(() => _hovered = false),
-        child: AnimatedContainer(
-          duration: duration,
-          foregroundDecoration: BoxDecoration(
-            borderRadius: widget.radius,
-            border: Border.all(
-              width: _focused ? 3 : 1,
-              color: _focused
-                  ? Theme.of(context).colorScheme.primary
-                  : Colors.transparent,
+        child: Listener(
+          onPointerDown: poster && duration != Duration.zero
+              ? (event) => setState(() => _pressedPointer = event.pointer)
+              : null,
+          onPointerMove: (event) => _release(event.pointer),
+          onPointerUp: (event) => _release(event.pointer),
+          onPointerCancel: (event) => _release(event.pointer),
+          child: AnimatedScale(
+            duration: duration,
+            curve: Curves.easeOutCubic,
+            scale: duration == Duration.zero ? 1 : scale,
+            child: AnimatedContainer(
+              duration: duration,
+              foregroundDecoration: BoxDecoration(
+                borderRadius: widget.radius,
+                border: Border.all(
+                  width: _focused ? 3 : 1,
+                  color: _focused
+                      ? Theme.of(context).colorScheme.primary
+                      : hover && poster
+                      ? Theme.of(context).colorScheme.onSurface
+                            .withValues(alpha: 0.38)
+                      : Colors.transparent,
+                ),
+              ),
+              child: card,
             ),
           ),
-          child: widget.scaleOnFocus && duration != Duration.zero
-              ? AnimatedScale(
-                  scale: _focused ? 1.02 : 1,
-                  duration: duration,
-                  child: card,
-                )
-              : card,
         ),
       ),
     );
@@ -764,6 +860,7 @@ class _Spotlight extends StatelessWidget {
     ].join('   ·   ');
     return CinemaBillboard(
       backdrop: cover,
+      navigationInset: room.navigationInset,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,

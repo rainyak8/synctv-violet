@@ -61,6 +61,65 @@ CinemaRoomCard _card({
 }
 
 void main() {
+  testWidgets('room art immediately yields to the local scene on access loss', (
+    tester,
+  ) async {
+    final recorder = ui.PictureRecorder();
+    ui.Canvas(recorder);
+    final picture = recorder.endRecording();
+    final image = picture.toImageSync(160, 90);
+    picture.dispose();
+    addTearDown(image.dispose);
+    const fallback = Key('local-room-scene');
+    Widget card({bool banned = false, bool blocked = false}) => _app(
+      CinemaRoomCard(
+        roomName: 'Open cinema',
+        artwork: (image: image, sourceLabel: 'Video frame'),
+        placeholder: const ColoredBox(key: fallback, color: Colors.black),
+        onlineMemberCount: 2,
+        onlineGuestCount: 0,
+        creatorBlocked: blocked,
+        isBanned: banned,
+        onTap: () {},
+      ),
+      height: 216,
+    );
+    final frame = find.byWidgetPredicate(
+      (widget) => widget is RawImage && widget.image == image,
+    );
+    for (final restricted in [card(banned: true), card(blocked: true)]) {
+      await tester.pumpWidget(card());
+      expect(frame, findsOneWidget);
+      expect(find.byKey(fallback), findsNothing);
+      await tester.pumpWidget(restricted);
+      expect(frame, findsNothing);
+      expect(find.byKey(fallback), findsOneWidget);
+    }
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a hovered poster offers a play cue only when actionable', (
+    tester,
+  ) async {
+    var opens = 0;
+    await tester.pumpWidget(_app(_card(onTap: () => opens++), height: 216));
+    final play = find.byIcon(Icons.play_arrow_rounded);
+    final cue = find.ancestor(of: play, matching: find.byType(AnimatedOpacity));
+    expect(tester.widget<AnimatedOpacity>(cue.first).opacity, 0);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: const Offset(500, 400));
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(const Offset(140, 78));
+    await tester.pumpAndSettle();
+    expect(tester.widget<AnimatedOpacity>(cue.first).opacity, 1);
+    await tester.tapAt(tester.getCenter(play));
+    expect(opens, 1);
+    await tester.pumpWidget(_app(_card(), height: 216));
+    await tester.pumpAndSettle();
+    expect(play, findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     'phone artwork keeps a wide frame above the action and drops it immediately',
     (tester) async {

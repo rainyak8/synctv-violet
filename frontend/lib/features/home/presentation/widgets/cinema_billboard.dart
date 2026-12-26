@@ -42,17 +42,22 @@ class CinemaBillboard extends StatelessWidget {
     super.key,
     required this.backdrop,
     required this.child,
+    this.navigationInset = 0,
   });
 
   final Widget backdrop;
   final Widget child;
+  final double navigationInset;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
       final width = constraints.maxWidth;
       final inset = cinemaInset(width);
-      final height = constraints.minHeight;
+      final height = (constraints.minHeight - navigationInset).clamp(
+        0.0,
+        double.infinity,
+      );
       final short = isShortCinemaViewport(MediaQuery.sizeOf(context));
       final safe = short ? MediaQuery.paddingOf(context) : EdgeInsets.zero;
       final wide = width >= 800 || short;
@@ -64,6 +69,29 @@ class CinemaBillboard extends StatelessWidget {
         fit: StackFit.passthrough,
         children: [
           Positioned.fill(child: backdrop),
+          if (navigationInset > 0)
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              height: navigationInset + 96,
+              child: const IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [
+                        Color(0xed050505),
+                        Color(0xb8000000),
+                        Color(0x00000000),
+                      ],
+                      stops: [0, 0.33, 1],
+                    ),
+                  ),
+                ),
+              ),
+            ),
           if (wide)
             const Positioned.fill(
               child: DecoratedBox(
@@ -100,11 +128,12 @@ class CinemaBillboard extends StatelessWidget {
             child: Padding(
               padding: EdgeInsets.fromLTRB(
                 inset.clamp(safe.left, double.infinity),
-                short
-                    ? 16
-                    : wide
-                    ? 60
-                    : height * 0.34,
+                navigationInset +
+                    (short
+                        ? 16
+                        : wide
+                        ? 60
+                        : height * 0.34),
                 inset.clamp(safe.right, double.infinity),
                 short
                     ? (height * 0.09).clamp(18, 34) + safe.bottom
