@@ -281,9 +281,21 @@
       this.jobs.add(job);
       this.metrics.peak = Math.max(this.metrics.peak, this.jobs.size);
       let timeout;
-      const deadline = ms => {
+      const deadline = (ms, coldSeek = false) => {
         clearTimeout(timeout);
-        timeout = setTimeout(() => { job.timeout = true; job.abort.abort(); }, ms);
+        timeout = setTimeout(() => {
+          // A cold seek can queue behind a slow upstream fill. Keep the
+          // same authorized request and decoder for one more interval only
+          // while the demuxer is still waiting for exactly this offset.
+          if (coldSeek && !job.headers && !job.abort.signal.aborted &&
+              this.video.seeking && this.expiry > Date.now() + ms &&
+              [...this.streams].some(s => s.index === first)) {
+            deadline(ms);
+            return;
+          }
+          job.timeout = true;
+          job.abort.abort();
+        }, ms);
       };
       if (options.window) job.pending = () => deadline(8000);
       let count = 0;
@@ -292,7 +304,6 @@
       try {
         // Share the existing header budget between this seek and one rescue.
         const probeMs = this.h2 ? 3200 : 1600;
-        deadline(probe ? probeMs : canRescue || rescue ? 4000 : 8000);
         // A bounded request makes the Rust proxy assemble every slice before
         // returning headers. During startup allow it to stream, then stop
         // at the planned boundary if the demuxer hasn't already moved on.
@@ -304,6 +315,8 @@
         let windowed = options.window && this.proxyStream && this.h2 && !!this.validator &&
           !/^W\//i.test(this.validator) && limit % 4 === 0 && limit * BLOCK <= this.size &&
           limit - first <= 32;
+        deadline(probe ? probeMs : canRescue || rescue ? 4000 : 8000,
+          windowed && first > 0 && this.metrics.indexBytes > 0);
         let input = await this.request(first * BLOCK, limit * BLOCK, job.abort.signal,
           continuous || job.prefix, indexJob, windowed);
         job.headers = true;

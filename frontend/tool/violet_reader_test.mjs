@@ -657,6 +657,50 @@ test('HTTP/2 waits for the first body before prefetch and does not restart a que
   }
 });
 
+test('a cold HTTP/2 seek keeps the original response for one extra interval only', async t => {
+  for (const mode of ['slow', 'denied', 'stalled', 'cancel', 'playback', 'expiring']) {
+    const state = {...video, seeking: true, paused: true};
+    const pending = Promise.withResolvers(), reply = Promise.withResolvers();
+    const abort = new AbortController(), failures = [];
+    let tick;
+    const {open, read, requests} = setup(t, async (row, n, signal) => {
+      if (n === 1) return indexResponse(row);
+      if (n !== 2) return;
+      pending.resolve(signal);
+      await Promise.race([reply.promise, untilAborted(signal)]);
+      if (mode === 'denied') row.status = 403;
+    }, {
+      index: true, video: state, clock: timings(),
+      date: {now: () => mode === 'expiring' ? 4102444799000 : Date.now()},
+      setTimer: (fn, ms) => ms === 8000 ? (tick = fn) : setTimeout(fn, ms),
+      clearTimer: handle => {
+        if (handle === tick) tick = undefined;
+        else if (typeof handle !== 'function') clearTimeout(handle);
+      },
+    });
+    const session = await open(signed, 'mp4', abort.signal, {onFailure: code => failures.push(code)});
+    const result = read(session, 'bytes=' + 40 * block + '-');
+    const signal = await pending.promise;
+    if (mode === 'playback') state.seeking = false;
+    tick();
+    const extra = !['playback', 'expiring'].includes(mode);
+    assert.equal(signal.aborted, !extra, mode);
+    assert.equal(requests.length, 2, mode);
+    if (mode === 'cancel') abort.abort();
+    else if (mode === 'stalled') tick();
+    else if (extra) reply.resolve();
+    const received = await result;
+    if (mode === 'slow') {
+      assert.deepEqual(received.body, movie.subarray(40 * block));
+    } else {
+      assert.equal(received.body.length, 0, mode);
+      assert.equal(requests.length, 2, mode);
+    }
+    assert.deepEqual(failures, ['slow', 'cancel'].includes(mode) ? [] :
+      [mode === 'denied' ? 'denied' : 'range-timeout'], mode);
+  }
+});
+
 test('HTTP/2 stops both windows on authorization, validator or throttling failures', async t => {
   for (const [mode, expected] of [
     ['denied', 'denied'], ['changed', 'invalid-range'], ['throttled', 'busy'],
