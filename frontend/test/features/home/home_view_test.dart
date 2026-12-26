@@ -4,6 +4,8 @@ import 'package:synctv_app/core/presentation/widgets/app_form_controls.dart';
 import 'package:synctv_app/features/home/showcase/home_showcase.dart';
 import 'package:synctv_app/features/home/presentation/home_view.dart';
 import 'package:synctv_app/contracts/synctv_models.dart';
+import 'package:synctv_app/contracts/account_models.dart';
+import 'package:synctv_app/features/home/presentation/widgets/cinema_billboard.dart';
 import 'package:synctv_app/features/home/presentation/widgets/cinema_room_card.dart';
 
 import '../../test_app.dart';
@@ -81,6 +83,78 @@ void main() {
       ..physicalSize = size;
     addTearDown(tester.view.reset);
   }
+
+  testWidgets('signed-out home has an actionable local image at both widths', (
+    tester,
+  ) async {
+    var logins = 0;
+    const empty = HomeViewState(
+      identity: AnonymousSessionIdentity(),
+      hasServer: true,
+      isLoading: false,
+      isLoadingTaxonomy: false,
+      rooms: [],
+      featuredRooms: [],
+      joinedRooms: [],
+      categories: [],
+      totalRooms: 0,
+      page: 1,
+      pageCount: 1,
+      selectedCategoryId: '',
+      selectedLabelCount: 0,
+      favoriteRoomIdsInFlight: {},
+    );
+    for (final size in const [Size(1280, 800), Size(390, 844)]) {
+      await setViewport(tester, size);
+      await tester.pumpWidget(
+        HomeShowcaseApp(
+          state: empty,
+          callbacks: homeShowcaseCallbacks(onOpenLogin: () => logins++),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(CinemaStill), findsOneWidget);
+      expect(tester.getSize(find.byType(CinemaStill)).width, size.width);
+      expect(find.text('Watch together'), findsOneWidget);
+      expect(find.text('No rooms match the current filters'), findsNothing);
+      expect(find.byType(TextField), findsOneWidget);
+      await tester.tap(find.text('Sign in to join'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    }
+    expect(logins, 2);
+  });
+
+  testWidgets('filtering removes the billboard and keeps one search field', (
+    tester,
+  ) async {
+    for (final size in const [Size(1180, 850), Size(390, 844)]) {
+      await setViewport(tester, size);
+      await tester.pumpWidget(const HomeShowcaseApp());
+      await tester.pumpAndSettle();
+      expect(find.byType(CinemaBillboard), findsOneWidget);
+      expect(find.text(homeShowcaseRooms.first.roomName), findsOneWidget);
+      expect(find.text(homeShowcaseRooms[1].roomName), findsOneWidget);
+      final field = find.byType(EditableText);
+      expect(field.hitTestable(), findsOneWidget);
+      await tester.tap(field);
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(
+        HomeShowcaseApp(
+          state: homeShowcaseState(
+            rooms: const [],
+            selectedCategoryId: 'animation',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(CinemaBillboard), findsNothing);
+      expect(find.text('No rooms match the current filters'), findsOneWidget);
+      expect(tester.widget<EditableText>(field).focusNode.hasFocus, isTrue);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    }
+  });
 
   testWidgets('a single room has one entry and independent favorite action', (
     tester,
@@ -189,6 +263,37 @@ void main() {
     );
     expect(cards.singleWhere((card) => card.isBanned).onTap, isNull);
     expect(cards.singleWhere((card) => !card.isBanned).onTap, isNotNull);
+  });
+
+  testWidgets('Chinese titles keep both edges inside a paired billboard', (
+    tester,
+  ) async {
+    await setViewport(tester, const Size(1344, 768));
+    final pair = [
+      homeShowcaseRooms.first.copyWith(roomName: '百人影厅'),
+      homeShowcaseRooms[1].copyWith(roomName: '周末电影院'),
+    ];
+    await tester.pumpWidget(
+      HomeShowcaseApp(
+        state: homeShowcaseState(
+          rooms: pair,
+          featuredRooms: pair,
+          joinedRooms: pair,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    for (final room in pair) {
+      final title = find.text(room.roomName);
+      final card = tester.getRect(
+        find.ancestor(of: title, matching: find.byType(CinemaRoomCard)),
+      );
+      final bounds = tester.getRect(title);
+      expect(bounds.left - card.left, greaterThanOrEqualTo(24));
+      expect(card.right - bounds.right, greaterThanOrEqualTo(24));
+      expect(bounds.width, greaterThan(100));
+    }
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('poster content grows for large text on a narrow phone', (

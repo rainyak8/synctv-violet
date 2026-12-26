@@ -11,10 +11,12 @@ class RoomSpotlight extends StatefulWidget {
     required this.roomId,
     required this.session,
     required this.builder,
+    this.onUnavailable,
   });
 
   final String roomId;
   final SpotlightSession session;
+  final PreviewFailureCallback? onUnavailable;
   final Widget Function(SpotlightArtwork?) builder;
 
   @override
@@ -52,9 +54,14 @@ class _RoomSpotlightState extends State<RoomSpotlight>
         !widget.session.isCurrent()) {
       _release();
     } else {
-      _controller ??= SpotlightController(widget.session, widget.roomId)
-        ..addListener(_changed)
-        ..start();
+      _controller ??=
+          SpotlightController(
+              widget.session,
+              widget.roomId,
+              onUnavailable: widget.onUnavailable,
+            )
+            ..addListener(_changed)
+            ..start();
     }
   }
 

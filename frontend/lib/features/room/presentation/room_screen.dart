@@ -40,6 +40,8 @@ import 'package:synctv_app/features/room/domain/playback_sync_target.dart';
 import 'package:synctv_app/features/room/domain/playback_resource_localizer.dart';
 import 'package:synctv_app/core/network/baidu_direct.dart'
     if (dart.library.js_interop) 'package:synctv_app/core/network/baidu_direct_web.dart';
+import 'package:synctv_app/core/network/signed_open_list_file.dart';
+import 'package:synctv_app/features/media_playback/viewer_quality.dart';
 import 'package:synctv_app/features/room/domain/realtime_event_log.dart';
 import 'package:synctv_app/contracts/room_management_models.dart';
 import 'package:synctv_app/contracts/room_media_models.dart';
@@ -122,11 +124,13 @@ class _VideoPlayerSyncPlayer implements SyncedPlaybackPlayer {
     this._controller,
     this._autoplay,
     this._openedAt,
+    this._onSeek,
   );
 
   final VideoPlayerController _controller;
   final BrowserAutoplayController _autoplay;
   final Duration? _openedAt;
+  final VoidCallback _onSeek;
 
   @override
   bool get isInitialized => _controller.value.isInitialized;
@@ -144,7 +148,11 @@ class _VideoPlayerSyncPlayer implements SyncedPlaybackPlayer {
   @override
   Future<void> pause() => _controller.pause();
   @override
-  Future<void> seekTo(Duration position) => _controller.seekTo(position);
+  Future<void> seekTo(Duration position) {
+    _onSeek();
+    return _controller.seekTo(position);
+  }
+
   @override
   Future<void> play() => _autoplay.play(_controller);
 }
@@ -366,7 +374,8 @@ class _RoomScreenBase extends State<RoomScreen> {
   int? _videoPlayerSourceExpireAt;
   DateTime? _erroredVideoControllerReloadAt;
   String? _initializingVideoSourceKey;
-  String? _failedMkvSourceKey;
+  String? _failedVideoSourceKey;
+  final _viewerQuality = ViewerQualitySession();
   bool _usingBaiduDirect = false;
   bool _usingOpenListProxy = false;
   final _directSession = BaiduDirectSession();
@@ -480,7 +489,9 @@ class _RoomScreenBase extends State<RoomScreen> {
 
   // Sync state
   bool _isSyncing = false;
+  bool _awaitingRoomClock = false;
   int _playbackSyncGeneration = 0;
+  final _sincePlaybackSeek = Stopwatch();
   final PlaybackOperationTracker<SyncTvPlaybackStatus>
   _playbackOperationTracker = PlaybackOperationTracker();
   bool _serverTimeSyncInFlight = false;
@@ -1212,6 +1223,8 @@ class _RoomScreenBase extends State<RoomScreen> {
   }
 
   Future<void> _handleRoomSessionClosed(String message) async {
+    _roomSessionError = message;
+    _viewerQuality.clear();
     _chatDetailDialogs.dispose();
     await _disposeVideoController();
     await _realtimeLifecycleSubscription?.cancel();
@@ -1225,7 +1238,6 @@ class _RoomScreenBase extends State<RoomScreen> {
     await _deactivateP2pResources();
     if (!mounted) return;
     setState(() {
-      _roomSessionError = message;
       _isVideoLoading = false;
       _isSyncing = false;
     });
@@ -1463,6 +1475,11 @@ class _RoomScreenBase extends State<RoomScreen> {
           _realtimeReconnectBus.add(null);
         }
       case RoomRealtimeDisconnected():
+        // Retain local playback. A connected transport, heartbeat or a new
+        // signed URL alone cannot tell us what happened to the room clock.
+        _awaitingRoomClock = true;
+        _playbackSyncGeneration++;
+        _isSyncing = false;
         _invalidateRealtimeMembership();
         if (!_realtimeDisconnectBus.isClosed) {
           _realtimeDisconnectBus.add(null);
@@ -1636,8 +1653,8 @@ class _RoomScreenBase extends State<RoomScreen> {
           playbackStatus.clientOperationId,
           mergedStatus,
         );
-        if (!operationResolution.handled) {
-          _applyPlaybackStatus(mergedStatus);
+        if (!operationResolution.handled || _awaitingRoomClock) {
+          _applyPlaybackStatus(mergedStatus, hasRoomClock: true);
         } else if (operationResolution.stateToApply case final state?) {
           _applyPlaybackStatus(state, skipPlayerSync: true);
         }
@@ -1651,6 +1668,7 @@ class _RoomScreenBase extends State<RoomScreen> {
             playbackRate: status.playbackRate,
             generatedAtMillis: SyncedClock.nowMillis(),
           ),
+          hasRoomClock: true,
         );
       }
     } else if (type == RoomRealtimeMessageKind.current) {
@@ -2175,20 +2193,37 @@ class _RoomScreenBase extends State<RoomScreen> {
     if (mounted) AppNotifications.showError(context, message);
   }
 
+  void _recordPlaybackSeek() {
+    _sincePlaybackSeek
+      ..reset()
+      ..start();
+  }
+
   bool _deferDriftSeek(
     SyncTvPlaybackStatus status,
     VideoPlayerController controller,
-  ) =>
-      kIsWeb &&
-      status.isPlaying &&
-      status.entry?.live != true &&
-      controller.value.isBuffering;
+  ) {
+    if (!kIsWeb || !status.isPlaying || status.entry?.live == true) {
+      return false;
+    }
+    final value = controller.value;
+    return shouldDeferPlaybackDrift(
+      isBuffering: value.isBuffering,
+      sinceSeek: _sincePlaybackSeek.isRunning
+          ? _sincePlaybackSeek.elapsed
+          : null,
+      targetSeconds: status.derivedCurrentTime(now: SyncedClock.now()),
+      playbackRate: status.playbackRate,
+      buffered: value.buffered.map((range) => (range.start, range.end)),
+    );
+  }
 
   Future<void> _performSync(
     SyncTvPlaybackStatus status, {
     bool forceSeek = false,
     bool alignOnOpen = false,
     bool newRoomCommand = false,
+    Duration? localResume,
   }) async {
     final controller = _videoPlayerController;
     if (controller == null || !controller.value.isInitialized) {
@@ -2201,6 +2236,7 @@ class _RoomScreenBase extends State<RoomScreen> {
       nativeInteractionPending: controller.nativeFullscreenInteractionPending,
       explicit: forceSeek || alignOnOpen,
       newRoomCommand: newRoomCommand,
+      awaitingRoomClock: _awaitingRoomClock,
     );
     if (!canDrivePlayer()) return;
     final syncGeneration = ++_playbackSyncGeneration;
@@ -2214,6 +2250,14 @@ class _RoomScreenBase extends State<RoomScreen> {
     _isSyncing = true;
 
     try {
+      // A local quality change must not undo a free-mode viewer's position.
+      // Keep the authoritative status untouched, including its clock and rate.
+      final targetStatus = localResume == null || newRoomCommand
+          ? status
+          : status.copyWith(
+              currentTime: localResume.inMilliseconds / 1000,
+              generatedAtMillis: SyncedClock.nowMillis(),
+            );
       Duration? openedAt;
       var alreadyAligned = false;
       if (kIsWeb &&
@@ -2234,7 +2278,7 @@ class _RoomScreenBase extends State<RoomScreen> {
             !newRoomCommand &&
             openedAtRoomPosition(
               position: openedAt,
-              target: _playbackSyncTarget(status, controller),
+              target: _playbackSyncTarget(targetStatus, controller),
               toleranceSeconds: status.isPlaying
                   ? _playbackModeConfig.autoSeekDriftThresholdSeconds
                   : _playbackModeConfig.manualSeekDriftThresholdSeconds,
@@ -2261,8 +2305,13 @@ class _RoomScreenBase extends State<RoomScreen> {
               _usingBaiduDirect ||
               !isMkvPlaybackUrl(status.entry?.url ?? ''));
       await runPlaybackSync(
-        player: _VideoPlayerSyncPlayer(controller, _browserAutoplay, openedAt),
-        status: status,
+        player: _VideoPlayerSyncPlayer(
+          controller,
+          _browserAutoplay,
+          openedAt,
+          _recordPlaybackSeek,
+        ),
+        status: targetStatus,
         config: _playbackModeConfig,
         deferAutoSeek: deferAutoSeek || alreadyAligned,
         forceSeek: !alreadyAligned && (forceSeek || align),
@@ -2300,7 +2349,11 @@ class _RoomScreenBase extends State<RoomScreen> {
   }
 
   void _retryAutomaticPlaybackSync() {
-    if (_isSyncing || _playbackModeConfig.freeModeEnabled) return;
+    if (_isSyncing ||
+        _awaitingRoomClock ||
+        _playbackModeConfig.freeModeEnabled) {
+      return;
+    }
 
     final status = _currentStatus;
     final controller = _videoPlayerController;
@@ -2760,6 +2813,8 @@ class _RoomScreenBase extends State<RoomScreen> {
     VideoPlayerController controller,
   ) async {
     if (!mounted ||
+        _isDisposing ||
+        _roomSessionError != null ||
         !identical(_videoPlayerController, controller) ||
         identical(_recoveringErroredVideoController, controller)) {
       return;
@@ -2767,7 +2822,17 @@ class _RoomScreenBase extends State<RoomScreen> {
     // Shares the cooldown with the status-push rebuild path: without it a
     // source that fails right after every rebuild restarts playback about
     // once per second. Status pushes keep retrying once the window expires.
-    if (_usingBaiduDirect) {
+    if (_viewerQuality.usingRendition) {
+      final error = controller.value.errorDescription ?? '';
+      if (!_fallbackToOriginal(error)) {
+        _failedVideoSourceKey = _videoPlayerSourceKey;
+        _disposeVideoControllerImmediately();
+        setState(
+          () => _videoError = playbackLoadErrorMessage(context.l10n, error),
+        );
+        return;
+      }
+    } else if (_usingBaiduDirect) {
       final entry = _currentStatus?.entry;
       if (!_directSession.retryAfterError()) {
         _failedDirectAttachment = entry?.playbackAttachmentIdentity;
@@ -2807,6 +2872,7 @@ class _RoomScreenBase extends State<RoomScreen> {
 
   void _handleUserSeek(Duration position) {
     if (_isCurrentPlaybackLive) return;
+    _recordPlaybackSeek();
     _dispatchPlaybackControlIntent(
       _newPlaybackControlIntent(
         PlaybackControlIntentKind.seek,
@@ -2978,8 +3044,10 @@ class _RoomScreenBase extends State<RoomScreen> {
     bool forceReloadVideo = false,
     bool forceSeek = false,
     bool skipPlayerSync = false,
+    bool hasRoomClock = false,
+    Duration? localResume,
   }) async {
-    if (!mounted) return;
+    if (!mounted || _isDisposing || _roomSessionError != null) return;
     final previousStatus = _currentStatus;
     final previousVersion = previousStatus?.version;
     final incomingVersion = status.version;
@@ -2987,6 +3055,11 @@ class _RoomScreenBase extends State<RoomScreen> {
         incomingVersion != null &&
         incomingVersion < previousVersion) {
       return;
+    }
+    final recoveredRoomClock = _awaitingRoomClock && hasRoomClock;
+    if (recoveredRoomClock) {
+      _awaitingRoomClock = false;
+      _sincePlaybackSeek.stop();
     }
     final oldMovieId = previousStatus?.entry?.id;
     final nextMovieId = status.entry?.id;
@@ -3021,6 +3094,7 @@ class _RoomScreenBase extends State<RoomScreen> {
 
     final canPlayEntry =
         nextEntry != null &&
+        nextEntry.isAvailable &&
         nextEntry.url.isNotEmpty &&
         nextEntry.isLiveStreamPlayable;
     final newUrl = canPlayEntry
@@ -3029,7 +3103,18 @@ class _RoomScreenBase extends State<RoomScreen> {
     final newSourceKey = newUrl == null
         ? null
         : videoPlayerSourceKey(newUrl, nextEntry!.headers);
+    final dropRendition = _viewerQuality.update(
+      previous: previousStatus,
+      next: status,
+      file:
+          kIsWeb &&
+              newUrl != null &&
+              _resourceUrlResolver.isServerResource(newUrl)
+          ? SignedOpenListFile.parse(newUrl, origin: Uri.base.origin)
+          : null,
+    );
     final p2pMediaRouteChanged =
+        !_viewerQuality.usingRendition &&
         _videoPlayerController != null &&
         playbackP2pRouteChanged(
           enabled: _canUseP2pMedia && widget.p2pMediaPreferences.enabled,
@@ -3041,10 +3126,13 @@ class _RoomScreenBase extends State<RoomScreen> {
               nextEntry?.selectedPlaybackUrlOption?.p2pDelivery?.swarmId ?? '',
         );
     final effectiveForceReloadVideo =
-        forceReloadVideo || reloadErroredController || p2pMediaRouteChanged;
+        forceReloadVideo ||
+        reloadErroredController ||
+        p2pMediaRouteChanged ||
+        dropRendition;
     final playerUpdate = playbackPlayerUpdateAction(
       previous: previousEntry,
-      next: nextEntry,
+      next: nextEntry?.isAvailable == false ? null : nextEntry,
       hasController: _videoPlayerController != null,
       controllerHasPlayed: _videoPlaybackHasProgress,
       isDrainingEndedLiveStream: _isDrainingEndedLiveStream,
@@ -3073,7 +3161,7 @@ class _RoomScreenBase extends State<RoomScreen> {
         _videoInitialization.invalidate();
         _isVideoLoading = false;
         _videoError = null;
-        _failedMkvSourceKey = null;
+        _failedVideoSourceKey = null;
       }
     });
     _reconcileActiveP2pTickets(status.entry);
@@ -3105,15 +3193,15 @@ class _RoomScreenBase extends State<RoomScreen> {
 
     if (playerUpdate == PlaybackPlayerUpdateAction.initialize ||
         playerUpdate == PlaybackPlayerUpdateAction.reload) {
-      // Timing pushes do not refresh an invalid signature. Wait for a new
-      // resource or an explicit reload after exhausting the HLS retries.
+      // A timing push cannot refresh a rejected signature or recover a
+      // failed fallback. Await a new resource or an explicit reload.
       if (!effectiveForceReloadVideo &&
           !sourceChanged &&
           newSourceKey != null &&
-          newSourceKey == _failedMkvSourceKey) {
+          newSourceKey == _failedVideoSourceKey) {
         return;
       }
-      _failedMkvSourceKey = null;
+      _failedVideoSourceKey = null;
       // The in-flight initializer reads the latest room clock when it
       // finishes. Joining it again would schedule duplicate initial seeks.
       if (!effectiveForceReloadVideo &&
@@ -3122,8 +3210,9 @@ class _RoomScreenBase extends State<RoomScreen> {
           newSourceKey == _initializingVideoSourceKey) {
         return;
       }
-      await _initVideo(
+      final loaded = await _initVideo(
         newUrl!,
+        localResume: localResume,
         headers: nextEntry!.headers,
         sourceExpireAt: nextEntry.selectedPlaybackUrlOption?.expireAt,
         forceReload:
@@ -3131,6 +3220,8 @@ class _RoomScreenBase extends State<RoomScreen> {
             playerUpdate == PlaybackPlayerUpdateAction.reload,
       );
       if (!mounted ||
+          loaded == null ||
+          !identical(loaded, _videoPlayerController) ||
           !_isCurrentPlaybackSource(newUrl, nextEntry.liveStreamGenerationId)) {
         return;
       }
@@ -3139,6 +3230,7 @@ class _RoomScreenBase extends State<RoomScreen> {
           _videoPlayerController?.value.isInitialized == true) {
         await _performSync(
           latestStatus,
+          localResume: localResume,
           forceSeek: forceSeek || sourceChanged,
           alignOnOpen: true,
           newRoomCommand: roomPositionJumped(
@@ -3148,19 +3240,20 @@ class _RoomScreenBase extends State<RoomScreen> {
                 _playbackModeConfig.manualSeekDriftThresholdSeconds,
           ),
         );
+        if (!mounted || !identical(loaded, _videoPlayerController)) return;
       }
     } else {
       final controller = _videoPlayerController;
       final roomSeek =
           controller != null &&
-          (_deferDriftSeek(status, controller) ||
-              controller.nativeFullscreenInteractionPending) &&
-          !_playbackModeConfig.freeModeEnabled &&
-          roomPositionJumped(
+          shouldFollowRoomSeek(
             previous: previousStatus,
             next: status,
-            driftThresholdSeconds:
-                _playbackModeConfig.manualSeekDriftThresholdSeconds,
+            config: _playbackModeConfig,
+            deferDriftSeek: _deferDriftSeek(status, controller),
+            recoveredRoomClock: recoveredRoomClock,
+            nativeInteractionPending:
+                controller.nativeFullscreenInteractionPending,
           );
       unawaited(
         _performSync(
@@ -3279,13 +3372,14 @@ class _RoomScreenBase extends State<RoomScreen> {
         _resourceUrlResolver.resolve(currentUrl) == url;
   }
 
-  Future<void> _initVideo(
+  Future<VideoPlayerController?> _initVideo(
     String url, {
     Map<String, String>? headers,
     int? sourceExpireAt,
     bool forceReload = false,
+    Duration? localResume,
   }) async {
-    if (url.isEmpty) return;
+    if (url.isEmpty) return null;
     final sourceHeaders = Map<String, String>.unmodifiable(headers ?? const {});
     final sourceKey = videoPlayerSourceKey(url, sourceHeaders);
     if (!forceReload && _videoPlayerSourceKey == sourceKey) {
@@ -3298,7 +3392,7 @@ class _RoomScreenBase extends State<RoomScreen> {
             _videoError = null;
           });
         }
-        return;
+        return controller;
       }
     }
 
@@ -3315,16 +3409,21 @@ class _RoomScreenBase extends State<RoomScreen> {
         _videoError = null;
       });
     }
-    await _videoInitialization.run(
-      sourceKey,
-      (isLatest) => _initVideoOnce(
+    // Two local choices share the same signed source key. Only the operation
+    // that installed the current controller may issue the opening sync.
+    VideoPlayerController? loaded;
+    await _videoInitialization.run(sourceKey, (isLatest) async {
+      await _initVideoOnce(
         url,
+        localResume: localResume,
         sourceKey: sourceKey,
         sourceExpireAt: sourceExpireAt,
         headers: sourceHeaders,
         isLatest: isLatest,
-      ),
-    );
+      );
+      if (isLatest()) loaded = _videoPlayerController;
+    });
+    return loaded;
   }
 
   Future<void> _initVideoOnce(
@@ -3333,8 +3432,10 @@ class _RoomScreenBase extends State<RoomScreen> {
     required int? sourceExpireAt,
     required Map<String, String> headers,
     required IsLatestOperation isLatest,
+    required Duration? localResume,
   }) async {
     if (!isLatest()) return;
+    final rendition = _viewerQuality.renditionUrl;
     await widget.p2pMediaPreferences.load();
     if (!isLatest()) return;
 
@@ -3343,6 +3444,7 @@ class _RoomScreenBase extends State<RoomScreen> {
     var localizedByP2p = false;
     final status = _currentStatus;
     final canUseP2p =
+        rendition == null &&
         widget.p2pMediaPreferences.enabled &&
         _canUseP2pMedia &&
         status != null &&
@@ -3397,16 +3499,20 @@ class _RoomScreenBase extends State<RoomScreen> {
     final progressiveProxy =
         openListSource &&
         const {'mp4', 'm4v', 'webm'}.contains(mediaFormat.trim().toLowerCase());
-    Map<String, String> controllerHeaders(Map<String, String> sourceHeaders) {
+    double? startPosition({required bool progressive}) {
       // A failed direct attempt can take seconds. Sample the latest clock
       // when constructing the fallback, not when the probe started.
-      final start = kIsWeb && !localizedByP2p && !mediaIsLive
-          ? webVideoStartPosition(
-              _currentStatus,
-              SyncedClock.now(),
-              progressive: progressiveProxy,
-            )
-          : null;
+      if (!kIsWeb || localizedByP2p || mediaIsLive) return null;
+      if (localResume != null) return localResume.inMilliseconds / 1000;
+      return webVideoStartPosition(
+        _currentStatus,
+        SyncedClock.now(),
+        progressive: progressive,
+      );
+    }
+
+    Map<String, String> controllerHeaders(Map<String, String> sourceHeaders) {
+      final start = startPosition(progressive: progressiveProxy);
       return {
         ...sourceHeaders,
         if (kIsWeb && mediaFormat.isNotEmpty)
@@ -3430,6 +3536,7 @@ class _RoomScreenBase extends State<RoomScreen> {
     final attachment = status?.entry?.playbackAttachmentIdentity;
     final direct =
         kIsWeb &&
+            rendition == null &&
             !mediaIsLive &&
             !localizedByP2p &&
             attachment != null &&
@@ -3439,14 +3546,19 @@ class _RoomScreenBase extends State<RoomScreen> {
         : null;
     if (!mounted || !isLatest()) return;
     var usingDirect = direct != null;
-    final directStart = usingDirect
-        ? webVideoStartPosition(
-            _currentStatus,
-            SyncedClock.now(),
-            progressive: true,
-          )
+    final start = usingDirect || rendition != null
+        ? startPosition(progressive: true)
         : null;
-    var newController = direct == null
+    var newController = rendition != null
+        ? VideoPlayerController.networkUrl(
+            Uri.parse(rendition),
+            formatHint: VideoFormat.hls,
+            httpHeaders: {
+              syncTvVideoFormatHeader: 'hls',
+              if (start != null) syncTvVideoStartHeader: start.toString(),
+            },
+          )
+        : direct == null
         ? createController(playbackUrl, playbackHeaders)
         : VideoPlayerController.networkUrl(
             direct.uri,
@@ -3454,8 +3566,7 @@ class _RoomScreenBase extends State<RoomScreen> {
             // provider headers or HLS format hint are sent to the download.
             httpHeaders: {
               syncTvVideoFormatHeader: 'violet-direct-${direct.format}',
-              if (directStart != null)
-                syncTvVideoStartHeader: directStart.toString(),
+              if (start != null) syncTvVideoStartHeader: start.toString(),
             },
           );
     final initTimeout = kIsWeb && isMkvPlaybackUrl(url)
@@ -3466,16 +3577,25 @@ class _RoomScreenBase extends State<RoomScreen> {
     try {
       try {
         await newController.initialize().timeout(
-          usingDirect ? const Duration(seconds: 7) : initTimeout,
+          rendition != null
+              ? const Duration(seconds: 195)
+              : usingDirect
+              ? const Duration(seconds: 7)
+              : initTimeout,
         );
       } catch (error) {
-        if ((!usingDirect && !localizedByP2p) || !isLatest()) rethrow;
+        if (!mounted ||
+            !isLatest() ||
+            (rendition == null && !usingDirect && !localizedByP2p)) {
+          rethrow;
+        }
+        if (rendition != null && !_fallbackToOriginal(error)) rethrow;
         _disposeControllerEventually(newController);
         if (usingDirect) {
           _failedDirectAttachment = attachment;
           _directSession.recordFailure(mkv: isMkvPlaybackUrl(url));
           usingDirect = false;
-        } else {
+        } else if (localizedByP2p) {
           localizedByP2p = false;
           debugPrint(
             'P2P media playback failed, retrying the origin URL: $error',
@@ -3507,6 +3627,7 @@ class _RoomScreenBase extends State<RoomScreen> {
         return;
       }
       _videoPlayerController = newController;
+      _sincePlaybackSeek.stop();
       if (usingDirect) {
         _directSession.beginPlayback(mkv: isMkvPlaybackUrl(url));
       }
@@ -3532,7 +3653,12 @@ class _RoomScreenBase extends State<RoomScreen> {
         debugPrint(
           'Video initialization failed ($mediaFormat, ${e.runtimeType})',
         );
-        if (isMkvPlaybackUrl(url)) _failedMkvSourceKey = sourceKey;
+        if (rendition != null) _viewerQuality.select(ViewerQuality.original);
+        if (isMkvPlaybackUrl(url) ||
+            rendition != null ||
+            (openListSource && _recoveringErroredVideoController != null)) {
+          _failedVideoSourceKey = sourceKey;
+        }
         final message = playbackLoadErrorMessage(context.l10n, e);
         setState(() {
           _isVideoLoading = false;
@@ -3546,6 +3672,55 @@ class _RoomScreenBase extends State<RoomScreen> {
         _initializingVideoSourceKey = null;
       }
     }
+  }
+
+  bool _fallbackToOriginal(Object error) {
+    if (!_viewerQuality.fallback(error)) return false;
+    AppNotifications.showInfo(
+      context,
+      Localizations.localeOf(context).languageCode == 'zh'
+          ? '所选画质暂不可用，正在切回原画'
+          : 'This quality is unavailable. Returning to original quality.',
+    );
+    return true;
+  }
+
+  ViewerQualityControl? get _qualityControl {
+    final controller = _videoPlayerController;
+    final selected = _viewerQuality.selected;
+    final openedFor = _currentStatus;
+    if (controller == null || selected == null || openedFor == null) {
+      return null;
+    }
+    return (
+      selected: selected,
+      onSelected: (quality) {
+        // A popup in the root navigator can outlive its player or room.
+        final status = _currentStatus;
+        if (!mounted ||
+            _isDisposing ||
+            _roomSessionError != null ||
+            status == null ||
+            !openedFor.hasSamePlaybackSource(status) ||
+            openedFor.entry?.playbackAttachmentIdentity !=
+                status.entry?.playbackAttachmentIdentity ||
+            !identical(controller, _videoPlayerController) ||
+            !controller.value.isInitialized ||
+            !_viewerQuality.select(quality)) {
+          return;
+        }
+        unawaited(
+          _applyPlaybackStatus(
+            status,
+            forceReloadVideo: true,
+            forceSeek: true,
+            localResume: _playbackModeConfig.freeModeEnabled
+                ? controller.value.position
+                : null,
+          ),
+        );
+      },
+    );
   }
 
   VideoFormat? _videoFormatHint(String format, Uri uri) {
@@ -3673,7 +3848,8 @@ class _RoomScreenBase extends State<RoomScreen> {
             onMediaSelected: _selectPlaybackOption,
           ),
         ),
-      if (_adaptiveVideoTracks.tracks.length > 1)
+      if (!_viewerQuality.usingRendition &&
+          _adaptiveVideoTracks.tracks.length > 1)
         PlayerExtraControl(
           label: context.l10n.videoTrack,
           icon: Icons.high_quality_rounded,
@@ -3717,7 +3893,9 @@ class _RoomScreenBase extends State<RoomScreen> {
 
   List<Widget> _buildPictureInPicturePlaybackOptions() {
     final entry = _currentStatus?.entry;
-    final hasAdaptiveQualities = _adaptiveVideoTracks.tracks.length > 1;
+    final hasAdaptiveQualities =
+        !_viewerQuality.usingRendition &&
+        _adaptiveVideoTracks.tracks.length > 1;
     final hasAudioTracks = _adaptiveAudioTracks.tracks.length > 1;
     if (entry == null) return const [];
     return [
@@ -3892,6 +4070,7 @@ class _RoomScreenBase extends State<RoomScreen> {
   @override
   void dispose() {
     _subtitleSelection.dispose();
+    _viewerQuality.clear();
     _directSession.dispose();
     _isDisposing = true;
     _p2pEngineOwner.close();
@@ -4010,6 +4189,8 @@ class _RoomScreenBase extends State<RoomScreen> {
   Widget _buildPictureInPictureSurface() {
     return PictureInPicturePlaybackSurface(
       controller: _videoPlayerController,
+      playbackResourceIdentity:
+          _currentStatus?.entry?.playbackAttachmentIdentity ?? '',
       browserAutoplay: _browserAutoplay,
       danmakuController: _danmakuController,
       overlayPreferences: _playbackOverlayPreferences,
@@ -4182,6 +4363,7 @@ class _RoomScreenBase extends State<RoomScreen> {
                             unawaited(_reloadCurrentPlaybackUrl()),
                         onUseProxy: _usingBaiduDirect ? _playViaProxy : null,
                         usingOpenListProxy: _usingOpenListProxy,
+                        viewerQuality: _qualityControl,
                         onSendDanmaku: _canSendRoomDanmaku
                             ? _sendDanmaku
                             : null,
@@ -4405,19 +4587,32 @@ class _RoomScreenBase extends State<RoomScreen> {
   Future<void> _reloadCurrentPlaybackUrl() async {
     final requested = _currentStatus;
     final url = requested?.entry?.url ?? '';
-    if (requested == null || url.isEmpty || _refreshingPlaybackSource) return;
+    if (requested == null ||
+        url.isEmpty ||
+        _refreshingPlaybackSource ||
+        _roomSessionError != null ||
+        _isDisposing) {
+      return;
+    }
+    final revision = _videoPresentationRevision.value;
+    bool stillRequested() =>
+        !_isDisposing &&
+        _roomSessionError == null &&
+        _videoPresentationRevision.value == revision &&
+        _currentStatus?.entry?.url == url;
     _failedDirectAttachment = null;
     _directSession.reset();
     var status = requested;
-    if (isMkvPlaybackUrl(url)) {
+    if (isMkvPlaybackUrl(url) ||
+        (kIsWeb &&
+            _failedVideoSourceKey != null &&
+            isOpenListPlaybackSource(_resourceUrlResolver.resolve(url)))) {
       _refreshingPlaybackSource = true;
       try {
         final snapshot = await _playbackGateway.refreshPlaybackSource(
           widget.room.roomId,
         );
-        if (!mounted || _isDisposing || _currentStatus?.entry?.url != url) {
-          return;
-        }
+        if (!mounted || !stillRequested()) return;
         final refreshed = mergeReloadedPlaybackSource(
           requested: requested,
           current: _currentStatus,
@@ -4432,7 +4627,7 @@ class _RoomScreenBase extends State<RoomScreen> {
         }
         status = refreshed;
       } catch (_) {
-        if (mounted && !_isDisposing && _currentStatus?.entry?.url == url) {
+        if (mounted && stillRequested()) {
           AppNotifications.showError(
             context,
             context.l10n.reloadPlaybackAddressFailed,
@@ -4829,6 +5024,7 @@ class _RoomScreenBase extends State<RoomScreen> {
               onReloadPlayback: () => unawaited(_reloadCurrentPlaybackUrl()),
               onUseProxy: _usingBaiduDirect ? _playViaProxy : null,
               usingOpenListProxy: _usingOpenListProxy,
+              viewerQuality: _qualityControl,
               onSendDanmaku: _canSendRoomDanmaku ? _sendDanmaku : null,
               isFullScreen: true,
               interactionMode: videoPlayerInteractionModeForPlatform(

@@ -2,6 +2,18 @@
   const startup = document.getElementById('startup');
   const retry = document.getElementById('startup-retry');
   const chinese = navigator.language.toLowerCase().startsWith('zh');
+  // Match AppThemeModeController before Flutter paints. shared_preferences_web
+  // stores JSON strings with the legacy "flutter." prefix.
+  try {
+    const mode = JSON.parse(window.localStorage.getItem('flutter.synctv.theme_mode'));
+    if (mode === 'light' ||
+        (mode === 'system' && window.matchMedia('(prefers-color-scheme: light)').matches)) {
+      document.documentElement.dataset.theme = 'light';
+      document.getElementById('theme-color').content = '#F6F6F6';
+    }
+  } catch {
+    // Blocked storage and stale settings use the default dark presentation.
+  }
   if (retry) {
     retry.textContent = chinese ? '重试' : 'Retry';
     retry.addEventListener('click', () => location.reload());

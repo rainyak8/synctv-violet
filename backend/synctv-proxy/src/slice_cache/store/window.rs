@@ -1,7 +1,7 @@
 //! Coalesce adjacent cache misses without changing the cache key, slice size,
 //! TTL or single-flight locks that other readers and seeks use.
 
-use crate::slice_cache::etag::strong_etag;
+use crate::slice_cache::etag::{WindowVersion, strong_etag};
 use anyhow::{Context as _, ensure};
 use bytes::BytesMut;
 use tokio::sync::{OwnedMutexGuard, mpsc};
@@ -73,16 +73,35 @@ impl SliceCache {
         &self,
         mut fetch: SliceFetchRequest<'_>,
         last: u64,
-        first_etag: Option<&str>,
-        output: mpsc::Sender<FetchedSlice>,
+        version: Option<&WindowVersion>,
+        output: Option<mpsc::Sender<FetchedSlice>>,
     ) -> anyhow::Result<Option<reqwest::Response>> {
         let resource = Self::meta_key(fetch.url, fetch.provider_headers);
-        let mut resume_tag = first_etag.filter(|tag| strong_etag(tag));
+        let meta_lock = self.resource_meta_lock(&resource);
+        let acquire = || {
+            run_with_proxy_cancellation(
+                "window metadata lock",
+                fetch.request_control,
+                meta_lock.lock(),
+            )
+        };
+        // A speculative fill never waits on occupied slots, revalidates
+        // old entries or retries. Its maximum cost is one upstream GET.
+        let speculative = output.is_none();
+        let mut resume_tag = match version {
+            Some(WindowVersion::Etag(tag)) if !speculative && strong_etag(tag) => {
+                Some(tag.as_str())
+            }
+            _ => None,
+        };
         while fetch.slice_index <= last {
             let slots = self
                 .reserve_misses(&resource, fetch.slice_index, last)
                 .await;
             if slots.len() < 2 {
+                if speculative {
+                    return Ok(None);
+                }
                 drop(slots);
                 match self
                     .get_or_fetch_slice_or_bypass_with_control(
@@ -97,10 +116,15 @@ impl SliceCache {
                 {
                     SliceFetchResult::Slice(slice) => {
                         ensure!(
-                            first_etag.is_none() || first_etag == slice.slice.etag.as_deref(),
-                            "ETag mismatch while reading cached window"
+                            version.is_none_or(|v| v.matches(
+                                slice.slice.etag.as_deref(),
+                                slice.slice.last_modified.as_deref()
+                            )),
+                            "ETag or Last-Modified mismatch while reading cached window"
                         );
-                        output.try_send(slice)?;
+                        if let Some(output) = &output {
+                            output.try_send(slice)?;
+                        }
                     }
                     SliceFetchResult::Bypass(response) => return Ok(Some(response)),
                 }
@@ -125,7 +149,20 @@ impl SliceCache {
             // Take the snapshot before validating the headers. For chunked
             // responses a sibling may invalidate the resource while we wait
             // for the complete body, before the first slice is available.
+            let metadata_guard = acquire().await?;
             let validators = self.resource_validators(&resource);
+            // A late response for the old entity must not invalidate a
+            // replacement already accepted by another seek or by HEAD.
+            if let Some(version) = version
+                && !validators
+                    .as_ref()
+                    .is_some_and(|(tag, date)| version.matches(tag.as_deref(), date.as_deref()))
+            {
+                if speculative {
+                    return Ok(None);
+                }
+                anyhow::bail!("Resource changed while awaiting merged range");
+            }
             let (total, expected, meta) = self
                 .validate_slice_response(
                     &response,
@@ -141,9 +178,11 @@ impl SliceCache {
             // A sibling or a HEAD may have replaced the cached validators
             // while this read waited. Also compare with the playback request.
             ensure!(
-                first_etag.is_none() || first_etag == meta.etag.as_deref(),
-                "ETag mismatch while reading merged window"
+                version
+                    .is_none_or(|v| v.matches(meta.etag.as_deref(), meta.last_modified.as_deref())),
+                "ETag or Last-Modified mismatch while reading merged window"
             );
+            drop(metadata_guard);
             // No declared length: require EOF and exact length before publishing.
             // With HTTP framing, emit each completed slice immediately and
             // discard only the unfinished tail on a seek or a connection error.
@@ -197,6 +236,7 @@ impl SliceCache {
                     let retry = self
                         .window_request(&fetch, restart, end, Some(etag))
                         .await?;
+                    let retry_guard = acquire().await?;
                     // 200 can be an If-Range miss. Check a 206's validator
                     // before its extent, since the new file may differ in
                     // size too. Never evict a newer generation seen meanwhile.
@@ -240,11 +280,15 @@ impl SliceCache {
                             && count == remaining,
                         "Resource changed while resuming merged read"
                     );
+                    drop(retry_guard);
                     pending.clear();
                     pending.extend_from_slice(
                         &read_exact_slice_body(retry, remaining, fetch.request_control).await?,
                     );
                 }
+                // Serialize publication with validator invalidation. Other
+                // windows can still fetch and decode their bodies in parallel.
+                let _commit = acquire().await?;
                 ensure!(
                     self.resource_validators(&resource) == validators,
                     "Resource changed during merged read"
@@ -263,15 +307,22 @@ impl SliceCache {
                     self.backend.remove(&key).await;
                     anyhow::bail!("Resource changed while storing merged slice");
                 }
+                if remaining == 0 {
+                    self.put_resource_meta_by_key(resource.clone(), meta.clone());
+                }
                 drop(guard);
-                output.try_send(Self::fetched_slice_from_meta(
-                    total,
-                    Some(&meta),
-                    data,
-                    CacheStatus::Miss,
-                ))?;
+                if let Some(output) = &output {
+                    output.try_send(Self::fetched_slice_from_meta(
+                        total,
+                        Some(&meta),
+                        data,
+                        CacheStatus::Miss,
+                    ))?;
+                }
             }
-            self.put_resource_meta_by_key(resource.clone(), meta);
+            if speculative {
+                return Ok(None);
+            }
             fetch.slice_index = end_index + 1;
         }
         Ok(None)

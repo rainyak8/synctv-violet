@@ -15,6 +15,8 @@ function boot({
   visualViewport = new EventTarget(),
   firstFrame = true,
   language = 'en',
+  storedTheme = null,
+  prefersLight = false,
   load = () => Promise.resolve(),
   includeBootstrap = true,
   includeStartup = true,
@@ -32,13 +34,24 @@ function boot({
     remove() { this.isConnected = false; },
     querySelector: () => progress,
   };
-  const elements = { startup, 'startup-retry': retry, 'startup-error': message };
+  const root = { dataset: {} };
+  const themeColor = { content: '#0A0A0A' };
+  const elements = {
+    startup, 'startup-retry': retry, 'startup-error': message, 'theme-color': themeColor,
+  };
   class HTMLScriptElement {}
   Object.assign(window, {
     devicePixelRatio: 2,
+    localStorage: {
+      getItem(key) {
+        if (storedTheme instanceof Error) throw storedTheme;
+        return key === 'flutter.synctv.theme_mode' ? storedTheme : null;
+      },
+    },
     visualViewport,
     matchMedia: (media) => {
       const query = new EventTarget();
+      query.matches = media === '(prefers-color-scheme: light)' && prefersLight;
       queries.push({ media, query });
       return query;
     },
@@ -46,7 +59,7 @@ function boot({
   });
   const context = {
     window,
-    document: { getElementById: (id) => elements[id], baseURI: 'https://example.com/app/' },
+    document: { documentElement: root, getElementById: (id) => elements[id], baseURI: 'https://example.com/app/' },
     navigator: { language },
     location: { reload: () => reloads++ },
     _flutter: { loader: { load } },
@@ -64,10 +77,28 @@ function boot({
     window.dispatchEvent(event);
   }
   return {
-    window, queries, frames, errors, progress, message, retry, startup, resourceError,
+    window, queries, frames, errors, progress, message, retry, startup, resourceError, root, themeColor,
     get reloads() { return reloads; },
   };
 }
+
+test('loading colors honor the saved Flutter mode and default to dark', () => {
+  for (const [storedTheme, prefersLight, light] of [
+    [null, true, false],
+    ['"dark"', true, false],
+    ['"light"', false, true],
+    ['"system"', true, true],
+    ['"system"', false, false],
+    ['not JSON', true, false],
+    [new Error('storage unavailable'), true, false],
+  ]) {
+    const app = boot({ firstFrame: false, includeBootstrap: false, storedTheme, prefersLight });
+    assert.equal(app.root.dataset.theme, light ? 'light' : undefined);
+    assert.equal(app.themeColor.content, light ? '#F6F6F6' : '#0A0A0A');
+    app.resourceError('flutter_bootstrap.js');
+    assert.equal(app.retry.hidden, false);
+  }
+});
 
 for (const script of ['flutter_bootstrap.js', 'main.dart.js']) {
   test(`failed ${script} offers recovery independently of Flutter`, () => {

@@ -4,12 +4,8 @@ import 'dart:js_interop';
 
 import 'package:web/web.dart' as web;
 
-// Keep the signed inner path and query intact, including escaped characters.
-final _source = RegExp(
-  r'^(/api/violet-mkv/v1/(?:master|external)\.m3u8)?'
-  r'(/api/playback-providers/[\w~-]+/alist/[\w~-]+/files/(direct|violet_mkv)/0)$',
-);
-final _signature = RegExp(r'^sig=[\w.%~-]+&uid=[\w.%~-]+&exp=\d{1,16}$');
+import 'signed_open_list_file.dart';
+
 final _downloadHost = RegExp(r'^(?:[a-z0-9-]+\.)+baidupcs\.com$');
 
 bool isOpenListPlaybackSource(String source) => _probeUri(source) != null;
@@ -101,21 +97,11 @@ class BaiduDirectSession {
 }
 
 Uri? _probeUri(String source) {
-  final uri = Uri.tryParse(source);
-  if (uri == null ||
-      !uri.isScheme('https') && !uri.isScheme('http') ||
-      uri.host.isEmpty ||
-      uri.origin != web.window.location.origin ||
-      uri.userInfo.isNotEmpty ||
-      uri.hasFragment ||
-      !_signature.hasMatch(uri.query)) {
-    return null;
-  }
-  final match = _source.firstMatch(uri.path);
-  if (match == null || (match[1] != null) != (match[3] == 'violet_mkv')) {
-    return null;
-  }
-  return uri.replace(path: match[2]);
+  final file = SignedOpenListFile.parse(
+    source,
+    origin: web.window.location.origin,
+  );
+  return file == null ? null : Uri.parse(file.origin + file.pathAndQuery);
 }
 
 /// Ask only the issuing server. The resulting per-file URL is local to this

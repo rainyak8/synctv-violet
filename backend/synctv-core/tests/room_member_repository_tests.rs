@@ -1310,6 +1310,65 @@ async fn test_list_by_user_with_query_respects_filters_sort_and_pagination() {
 
 #[tokio::test]
 #[ignore = "Requires Docker"]
+async fn joined_rooms_use_the_viewers_library_permission_overrides() {
+    use synctv_core::models::{RoomMemberPermissionBits, RoomPermission, RoomPermissionSet};
+
+    let (_container, pool) = create_test_pool().await;
+    let users = UserRepository::new(pool.clone());
+    let rooms = RoomRepository::new(pool.clone());
+    let members = RoomMemberRepository::new(pool);
+    let owner = users
+        .create(&make_user("library_owner"))
+        .await
+        .checked("create owner");
+    let viewer = users
+        .create(&make_user("library_reader"))
+        .await
+        .checked("create viewer");
+    for (name, granted) in [("Allowed", true), ("Denied", false)] {
+        let room = rooms
+            .create(&make_room(name, &owner.id))
+            .await
+            .checked("create room");
+        members
+            .add(&make_member(room.id, owner.id, RoomRole::Creator))
+            .await
+            .checked("add owner");
+        let mut member = make_member(room.id, viewer.id, RoomRole::Member);
+        if granted {
+            member.added_permissions = RoomMemberPermissionBits::BROWSE_LIBRARY;
+        } else {
+            member.removed_permissions = RoomMemberPermissionBits::BROWSE_LIBRARY;
+        }
+        members.add(&member).await.checked("add viewer");
+    }
+    let (rows, total) = members
+        .list_accessible_by_user_with_query_eventually_consistent(
+            &viewer.id,
+            &MyRoomListQuery::default(),
+        )
+        .await
+        .checked("list rooms with member overrides");
+    assert_eq!((rows.len(), total), (2, 2));
+    for (room, member, count) in rows {
+        assert_eq!(member.user_id, viewer.id);
+        assert_eq!(member.room_id, room.id);
+        assert_eq!(count, 2);
+        let granted = room.name == "Allowed";
+        let defaults = if granted {
+            RoomPermissionSet::empty()
+        } else {
+            RoomPermissionSet::all()
+        };
+        assert_eq!(
+            member.has_permission(RoomPermission::BROWSE_LIBRARY, defaults),
+            granted
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "Requires Docker"]
 async fn test_list_by_user_with_query_member_count_counts_active_only_rows() {
     let (_container, pool) = create_test_pool().await;
     let user_repo = UserRepository::new(pool.clone());

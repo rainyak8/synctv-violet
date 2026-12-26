@@ -16,7 +16,7 @@ import 'package:synctv_app/core/presentation/notifications/app_notifications.dar
 import 'package:synctv_app/core/presentation/widgets/app_form_controls.dart';
 import 'package:synctv_app/features/auth/presentation/auth_recovery_code_fallback.dart';
 import 'package:synctv_app/features/auth/presentation/oauth_provider_widgets.dart';
-import 'package:synctv_app/core/presentation/widgets/synctv_brand_mark.dart';
+import 'package:synctv_app/theme/violet_mark.dart';
 import 'package:synctv_app/features/auth/presentation/user_agreement_dialog.dart';
 import 'package:synctv_app/features/auth/presentation/password_reset_dialog.dart';
 
@@ -787,7 +787,6 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
     final media = MediaQuery.of(context);
     final size = media.size;
     final keyboardInset = media.viewInsets.bottom;
@@ -816,13 +815,14 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
 
     Widget formContent(Widget child) =>
         scrollWholePanel ? child : Flexible(fit: FlexFit.loose, child: child);
-    final panelWidth = isDesktopSheet ? 520.0 : size.width;
+    final panelWidth = isDesktopSheet ? 480.0 : size.width;
+    final inset = isDesktopSheet ? 32.0 : (size.width < 360 ? 16.0 : 20.0);
     final maxPanelHeight = (size.height - keyboardInset - 24)
         .clamp(0.0, isDesktopSheet ? 680.0 : size.height * 0.92)
         .toDouble();
     final panelRadius = isDesktopSheet
-        ? BorderRadius.circular(20)
-        : const BorderRadius.vertical(top: Radius.circular(20));
+        ? BorderRadius.circular(10)
+        : const BorderRadius.vertical(top: Radius.circular(12));
 
     return AnimatedPadding(
       duration: const Duration(milliseconds: 180),
@@ -843,23 +843,16 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
             clipBehavior: Clip.antiAlias,
             color: theme.colorScheme.surface,
             borderRadius: panelRadius,
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: isDark ? 0.28 : 0.10),
-                blurRadius: 28,
-                offset: const Offset(0, -8),
-              ),
-            ],
+            padding: EdgeInsets.symmetric(horizontal: inset),
             child: panelContent([
               Padding(
-                padding: const EdgeInsets.fromLTRB(20, 12, 12, 8),
+                padding: EdgeInsets.only(
+                  top: isDesktopSheet ? 28 : 18,
+                  bottom: 16,
+                ),
                 child: Row(
                   children: [
-                    SyncTvBrandMark(
-                      semanticLabel: l10n.appTitle,
-                      size: 38,
-                      borderRadius: BorderRadius.all(Radius.circular(10)),
-                    ),
+                    const VioletMark(width: 32),
                     const SizedBox(width: 12),
                     Expanded(
                       child: Column(
@@ -867,10 +860,12 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
                         children: [
                           Text(
                             l10n.connectToApp(l10n.appTitle),
-                            style: theme.textTheme.titleMedium?.copyWith(
-                              fontWeight: FontWeight.w800,
+                            style: theme.textTheme.headlineSmall?.copyWith(
+                              fontSize: isDesktopSheet ? 24 : 20,
+                              height: 1.2,
                             ),
                           ),
+                          const SizedBox(height: 4),
                           Text(
                             widget.gateway.activeServerName ??
                                 l10n.noServerConnected,
@@ -891,44 +886,39 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
                   ],
                 ),
               ),
-              if (_loadingOptions) const AppLinearProgress(minHeight: 2),
+              if (_loadingOptions) const AppLinearProgress(),
               if (_mfaChallenge == null)
                 LayoutBuilder(
                   builder: (context, constraints) {
                     final textScale =
                         MediaQuery.textScalerOf(context).scale(14) / 14;
-                    final scrollable =
-                        constraints.maxWidth < 480 || textScale > 1.25;
+                    final scrollable = constraints.maxWidth / textScale < 300;
                     final tabHeight =
-                        72.0 + (textScale - 1).clamp(0, double.infinity) * 20;
-                    return Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                      child: AppTabBar(
-                        controller: _tabController,
-                        isScrollable: scrollable,
-                        tabAlignment: scrollable ? TabAlignment.start : null,
-                        indicatorSize: TabBarIndicatorSize.tab,
-                        dividerColor: theme.dividerColor.withValues(
-                          alpha: 0.45,
-                        ),
-                        tabs: [
-                          Tab(
-                            height: tabHeight,
-                            icon: const Icon(Icons.login_rounded),
-                            text: l10n.login,
-                          ),
-                          Tab(
-                            height: tabHeight,
-                            icon: const Icon(Icons.person_add_alt_1_rounded),
-                            text: l10n.register,
-                          ),
-                          Tab(
-                            height: tabHeight,
-                            icon: const Icon(Icons.meeting_room_outlined),
-                            text: l10n.guest,
-                          ),
-                        ],
+                        46.0 + (textScale - 1).clamp(0, double.infinity) * 22;
+                    return AppTabBar(
+                      controller: _tabController,
+                      isScrollable: scrollable,
+                      tabAlignment: scrollable ? TabAlignment.start : null,
+                      labelPadding: EdgeInsets.symmetric(
+                        horizontal: scrollable ? 16 : 6,
                       ),
+                      labelColor: theme.colorScheme.onSurface,
+                      labelStyle: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                      unselectedLabelStyle: theme.textTheme.titleSmall,
+                      indicator: UnderlineTabIndicator(
+                        borderSide: BorderSide(
+                          color: theme.colorScheme.primary,
+                          width: 2,
+                        ),
+                      ),
+                      dividerColor: theme.dividerColor,
+                      tabs: [
+                        Tab(height: tabHeight, text: l10n.login),
+                        Tab(height: tabHeight, text: l10n.register),
+                        Tab(height: tabHeight, text: l10n.guest),
+                      ],
                     );
                   },
                 ),
@@ -955,10 +945,9 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
               else
                 const SizedBox(height: 2),
               Padding(
-                padding: const EdgeInsets.fromLTRB(18, 8, 18, 14),
+                padding: const EdgeInsets.only(bottom: 16),
                 child: _AgreementRow(
                   agreed: _agreedToTerms,
-                  isDark: isDark,
                   onChanged: (value) => setState(() => _agreedToTerms = value),
                   onOpenAgreement: _showUserAgreement,
                 ),
@@ -1006,7 +995,6 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
         if (login == null) ...[
           AppActionButton(
             onPressed: _loading ? null : _confirmLoginIdentifier,
-            icon: Icons.arrow_forward_rounded,
             label: l10n.continueAction,
             loading: _isLoading(_AuthAction.identifyLogin),
           ),
@@ -1482,7 +1470,6 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
           if (!_registerIdentifierConfirmed)
             AppActionButton(
               onPressed: _loading ? null : _confirmRegisterIdentifier,
-              icon: Icons.arrow_forward_rounded,
               label: l10n.continueAction,
             )
           else ...[
@@ -2113,6 +2100,13 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
       controller: controller,
       label: label,
       prefixIcon: icon,
+      filled: true,
+      borderRadius: BorderRadius.circular(5),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
+      focusedBorderSide: BorderSide(
+        color: Theme.of(context).colorScheme.onSurface,
+        width: 1.5,
+      ),
       enabled: enabled && !_loading,
       obscureText: obscureText,
       keyboardType: keyboardType,
@@ -2135,7 +2129,7 @@ class _PanelScroll extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    const padding = EdgeInsets.fromLTRB(18, 14, 18, 14);
+    const padding = EdgeInsets.only(top: 22, bottom: 12);
     if (!scrollable) return Padding(padding: padding, child: child);
     return AppListView(shrinkWrap: true, padding: padding, children: [child]);
   }
@@ -2173,13 +2167,11 @@ class _SectionLabel extends StatelessWidget {
 class _AgreementRow extends StatelessWidget {
   const _AgreementRow({
     required this.agreed,
-    required this.isDark,
     required this.onChanged,
     required this.onOpenAgreement,
   });
 
   final bool agreed;
-  final bool isDark;
   final ValueChanged<bool> onChanged;
   final VoidCallback onOpenAgreement;
 

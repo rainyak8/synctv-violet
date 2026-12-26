@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:synctv_app/core/async/persisted_value_controller.dart';
@@ -10,12 +11,15 @@ class AppThemeModeController
     Future<AppThemeModePreference> Function()? read,
     Future<void> Function(AppThemeModePreference)? write,
   }) : super(
-         initialValue: AppThemeModePreference.system,
+         initialValue: _defaultPreference,
          read: read ?? _readPreference,
          write: write ?? _writePreference,
        );
 
   static const preferenceKey = 'synctv.theme_mode';
+  static const _defaultPreference = kIsWeb
+      ? AppThemeModePreference.dark
+      : AppThemeModePreference.system;
 
   AppThemeModePreference get preference => value;
 
@@ -46,7 +50,7 @@ class AppThemeModeController
   static AppThemeModePreference _decode(String? value) {
     return AppThemeModePreference.values.firstWhere(
       (preference) => preference.name == value,
-      orElse: () => AppThemeModePreference.system,
+      orElse: () => _defaultPreference,
     );
   }
 }

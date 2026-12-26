@@ -11,7 +11,7 @@ export const media = {
 
 // Encode short clips, then remux 30 copies. The same H.264/AAC packets
 // drive both MP4 layouts and MKV. Keyframes are about four seconds apart.
-export function generate(dir, files) {
+export function generate(dir, files, hd = false) {
   function ff(...args) {
     const result = spawnSync(process.env.FFMPEG || 'ffmpeg',
       ['-nostdin', '-v', 'error', '-n', ...args],
@@ -20,12 +20,13 @@ export function generate(dir, files) {
     if (result.status !== 0) throw Error('ffmpeg failed with exit code ' + result.status);
   }
   const input = [
-    '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=25',
+    '-f', 'lavfi', '-i', hd ? 'testsrc2=size=1280x720:rate=24' : 'testsrc2=size=640x360:rate=25',
     '-f', 'lavfi', '-i', 'sine=frequency=460:sample_rate=48000', '-t', '12',
   ];
   if (files.some(file => file !== 'webm')) {
-    ff(...input, '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '100', '-bf', '0',
-      '-b:v', '1500k', '-c:a', 'aac', '-threads', '2', 'clip.mp4');
+    ff(...input, '-c:v', 'libx264', '-preset', hd ? 'veryfast' : 'ultrafast',
+      '-g', hd ? '96' : '100', '-bf', hd ? '2' : '0', '-b:v', hd ? '3000k' : '1500k',
+      '-c:a', 'aac', '-threads', '2', 'clip.mp4');
     ff('-stream_loop', '29', '-i', 'clip.mp4', '-c', 'copy', 'tail.mp4',
       '-c', 'copy', '-movflags', '+faststart', 'front.mp4');
     if (files.includes('mkv')) ff('-i', 'front.mp4', '-c', 'copy', 'avc.mkv');

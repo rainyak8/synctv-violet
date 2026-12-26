@@ -16,6 +16,39 @@ pub(super) fn strong_etag(value: &str) -> bool {
         .is_some_and(|tag| tag.bytes().all(|b| b.is_ascii_graphic() && b != b'"'))
 }
 
+/// Pin a window to the same validator used by normal slice reads. Some
+/// OpenList providers send a Last-Modified timestamp but no ETag. Timestamps
+/// can validate a complete range of a known size, never an If-Range retry.
+#[derive(Clone)]
+pub(super) enum WindowVersion {
+    Etag(String),
+    Modified(String),
+}
+
+impl WindowVersion {
+    pub(super) fn from_headers(etag: Option<String>, modified: Option<String>) -> Option<Self> {
+        etag.map(Self::Etag).or_else(|| {
+            modified
+                .filter(|value| !value.trim().is_empty())
+                .map(Self::Modified)
+        })
+    }
+
+    pub(super) fn reusable(&self) -> bool {
+        match self {
+            Self::Etag(tag) => strong_etag(tag),
+            Self::Modified(_) => true,
+        }
+    }
+
+    pub(super) fn matches(&self, etag: Option<&str>, modified: Option<&str>) -> bool {
+        match self {
+            Self::Etag(tag) => etag == Some(tag),
+            Self::Modified(date) => etag.is_none() && modified == Some(date),
+        }
+    }
+}
+
 /// Per-resource metadata stored alongside slice data to enable `ETag`
 /// consistency checking across slices.
 #[derive(Clone, Debug)]

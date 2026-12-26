@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::{
     Error, Result,
     models::{
-        EventCursor, PageParams, Room, RoomId, RoomListQuery, RoomPermission, RoomRole,
+        EventCursor, PageParams, Room, RoomId, RoomListQuery, RoomMember, RoomPermission,
         RoomSettings, StoredFileReference, UserId,
     },
     repository::{
@@ -384,7 +384,7 @@ impl RoomService {
         &self,
         user_id: &UserId,
         query: &crate::models::MyRoomListQuery,
-    ) -> Result<(Vec<(Room, RoomRole, i32)>, i64)> {
+    ) -> Result<(Vec<(Room, RoomMember, i32)>, i64)> {
         query.pagination.validate()?;
         let (mut rooms, total) = self
             .member_repo
@@ -397,7 +397,7 @@ impl RoomService {
 
     async fn hydrate_room_member_items_eventually_consistent(
         &self,
-        items: &mut [(Room, RoomRole, i32)],
+        items: &mut [(Room, RoomMember, i32)],
     ) -> Result<()> {
         let room_ids = items.iter().map(|(room, _, _)| room.id).collect::<Vec<_>>();
         let labels = self

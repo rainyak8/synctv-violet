@@ -20,6 +20,12 @@ use crate::providers::playback_provider::transport::{
     target_url,
 };
 
+mod still;
+mod still_decoder;
+mod still_keyframe;
+mod still_mkv;
+mod still_mp4;
+
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AlistIndexedPath {
@@ -90,14 +96,19 @@ impl PlaybackProviderHttpResponse for AlistThumbnailResponse {
             ("modeName" = String, Path),
             ("urlIndex" = u32, Path),
             ("X-Violet-Direct" = Option<String>, Header, description = "Set to 1 with Range bytes=0-0 to request a temporary browser playback URL"),
+            ("X-Violet-Still" = Option<String>, Header, description = "With account bearer auth and Range bytes=0-0, use 1/check for member cards or public/public-check for discovery cards. Match X-Violet-Frame on successful revalidation."),
+            ("X-Violet-Target" = Option<String>, Header, description = "Current targetHash, required only for a dynamic AList still"),
             ("Range" = Option<String>, Header),
             ("sig" = String, Query),
             ("uid" = String, Query),
             ("exp" = i64, Query)
         ),
         responses(
-            (status = 200, description = "Alist file stream or requested browser playback URL and format as JSON"),
-            (status = 204, description = "No browser playback URL available"),
+            (status = 200, description = "Alist file stream, browser playback JSON or requested JPEG"),
+            (status = 204, description = "Cached frame revalidated, or no browser playback URL or still available"),
+            (status = 409, description = "No cached frame for the current grant"),
+            (status = 503, description = "Temporarily unavailable, including busy still decoder slots"),
+            (status = 403, description = "Still access denied"),
             (status = 401, description = "Authentication required", body = crate::openapi::GoogleRpcStatusSchema),
             (status = 404, description = "Playback provider resource not found", body = crate::openapi::GoogleRpcStatusSchema)
         )
@@ -175,6 +186,9 @@ fn vary_direct(mut response: Response) -> Response {
         .headers_mut()
         .append(header::VARY, HeaderValue::from_static("X-Violet-Direct"));
     response
+        .headers_mut()
+        .append(header::VARY, HeaderValue::from_static("X-Violet-Still"));
+    response
 }
 
 fn browser_direct_response(candidate: Option<(String, String)>) -> Response {
@@ -212,6 +226,9 @@ async fn alist_file_stream(
         range: range_header(&headers).map_err(crate::http::error::map_api_error)?,
         head: method == Method::HEAD,
     };
+    if headers.contains_key("x-violet-still") {
+        return Ok(still::respond(state, request_meta, headers, req).await);
+    }
     if browser_direct_probe(&headers, &req) {
         let executor = state.shared_api_runtime.request_executor.clone();
         let candidate = executor

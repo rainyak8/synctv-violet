@@ -47,7 +47,7 @@ struct RoomMemberWithUserRow {
     joined_at: chrono::DateTime<chrono::Utc>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 struct RoomMemberRow {
     room_id: RoomId,
     user_id: UserId,
@@ -81,11 +81,12 @@ struct MyRoomListRow {
     created_at: chrono::DateTime<chrono::Utc>,
     updated_at: chrono::DateTime<chrono::Utc>,
     deleted_at: Option<chrono::DateTime<chrono::Utc>>,
-    version: i32,
+    room_version: i32,
     last_activity_at: chrono::DateTime<chrono::Utc>,
     is_banned: bool,
     is_public: bool,
-    user_role: RoomRole,
+    #[sqlx(flatten)]
+    member: RoomMemberRow,
     member_count: i32,
 }
 
@@ -372,7 +373,9 @@ impl RoomMemberRepository {
         }
     }
 
-    fn my_room_result_from_row(row: MyRoomListRow) -> (crate::models::Room, RoomRole, i32) {
+    fn my_room_result_from_row(
+        row: MyRoomListRow,
+    ) -> Result<(crate::models::Room, RoomMember, i32)> {
         let status = if row.closed_at.is_some() {
             crate::models::RoomStatus::Closed
         } else {
@@ -403,10 +406,14 @@ impl RoomMemberRepository {
             updated_at: row.updated_at,
             last_activity_at: row.last_activity_at,
             deleted_at: row.deleted_at,
-            version: row.version,
+            version: row.room_version,
         };
 
-        (room, row.user_role, row.member_count)
+        Ok((
+            room,
+            Self::typed_row_to_member(row.member)?,
+            row.member_count,
+        ))
     }
 
     /// Add user to room with role.
@@ -2363,7 +2370,7 @@ impl RoomMemberRepository {
         &self,
         user_id: &UserId,
         query: &MyRoomListQuery,
-    ) -> Result<(Vec<(crate::models::Room, RoomRole, i32)>, i64)> {
+    ) -> Result<(Vec<(crate::models::Room, RoomMember, i32)>, i64)> {
         self.list_accessible_by_user_with_query_from_pool(user_id, query, self.pools.read())
             .await
     }
@@ -2373,7 +2380,7 @@ impl RoomMemberRepository {
         user_id: &UserId,
         query: &MyRoomListQuery,
         pool: &PgPool,
-    ) -> Result<(Vec<(crate::models::Room, RoomRole, i32)>, i64)> {
+    ) -> Result<(Vec<(crate::models::Room, RoomMember, i32)>, i64)> {
         let limit = query.pagination.limit_i64()?;
         let offset = query.pagination.offset_i64()?;
         let search_pattern = query.search.as_deref().and_then(ilike_contains_pattern);
@@ -2409,10 +2416,12 @@ impl RoomMemberRepository {
                 rc.created_at AS category_created_at,
                 rc.updated_at AS category_updated_at,
                 r.created_by, r.closed_at,
-                r.created_at, r.updated_at, r.deleted_at, r.version, r.last_activity_at,
+                r.created_at, r.updated_at, r.deleted_at, r.version AS room_version, r.last_activity_at,
                 r.is_public,
                 {ACTIVE_ROOM_BAN_EXISTS_SQL} AS is_banned,
-                rm.role as user_role,
+                rm.room_id, rm.user_id, rm.role, rm.added_permissions, rm.removed_permissions,
+                rm.admin_added_permissions, rm.admin_removed_permissions,
+                rm.remark_name, rm.display_tag, rm.joined_at, rm.version,
                 COUNT(rm2.user_id)::int as member_count
             FROM room_members rm
             JOIN rooms r ON rm.room_id = r.id
@@ -2431,7 +2440,7 @@ impl RoomMemberRepository {
 	                     r.created_at, r.updated_at, r.deleted_at, r.version, r.last_activity_at,
                          rc.id, rc.key, rc.name, rc.description, rc.sort_order, rc.is_enabled,
                          rc.created_at, rc.updated_at,
-	                     rm.role, rm.joined_at, rm.last_visited_at, rm.visit_count
+                         rm.room_id, rm.user_id
             ORDER BY {order_by_sql}
             LIMIT $2 OFFSET $3
             "
@@ -2450,7 +2459,7 @@ impl RoomMemberRepository {
         let results = rows
             .into_iter()
             .map(Self::my_room_result_from_row)
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
 
         Ok((results, total_count))
     }

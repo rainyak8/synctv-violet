@@ -42,7 +42,14 @@ class _PosterClient extends http.BaseClient {
       chunks(),
       response.status,
       contentLength: int.tryParse(response.headers.get('content-length') ?? ''),
-      headers: {'content-type': response.headers.get('content-type') ?? ''},
+      headers: {
+        for (final name in const [
+          'content-type',
+          'x-violet-frame',
+          'retry-after',
+        ])
+          name: ?response.headers.get(name),
+      },
     );
   }
 }

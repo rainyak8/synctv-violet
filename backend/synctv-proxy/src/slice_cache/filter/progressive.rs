@@ -21,13 +21,17 @@ use super::{
     format_content_range, stream_existing_response_with_status,
     upstream_client_error_should_pass_through,
 };
+use crate::slice_cache::etag::WindowVersion;
 use crate::slice_cache::types::SliceFetchRequest;
 
 pub(super) const WINDOW_BYTES: usize = 1024 * 1024;
 
 pub(super) enum Initial {
     Probe(FetchedSlice),
-    Seek { etag: String },
+    Seek {
+        version: WindowVersion,
+        total_size: u64,
+    },
 }
 
 #[derive(PartialEq, Eq)]
@@ -122,13 +126,19 @@ pub(super) async fn respond(
     let width = WINDOW_BYTES as u64 / size;
     let first_index = range_start / size;
     let last_index = range_end / size;
-    let (first, total, first_etag, mut next) = match initial {
+    let (first, total, version, mut next) = match initial {
         Initial::Probe(first) => {
             let total = first.slice.total_size;
-            let tag = first.slice.etag.clone();
-            (Some(first), total, tag, first_index + 1)
+            let version = WindowVersion::from_headers(
+                first.slice.etag.clone(),
+                first.slice.last_modified.clone(),
+            );
+            (Some(first), total, version, first_index + 1)
         }
-        Initial::Seek { etag } => (None, range_end + 1, Some(etag), first_index),
+        Initial::Seek {
+            version,
+            total_size,
+        } => (None, total_size, Some(version), first_index),
     };
     let length = range_end - range_start + 1;
     let cache = cache.clone();
@@ -155,7 +165,7 @@ pub(super) async fn respond(
         let url = url.clone();
         let headers = headers.clone();
         let control = window_control.clone();
-        let first_etag = first_etag.clone();
+        let version = version.clone();
         let task = AbortOnDropHandle::new(tokio::spawn(async move {
             cache
                 .fetch_window(
@@ -169,8 +179,8 @@ pub(super) async fn respond(
                         bypass_on_non_partial: true,
                     },
                     end,
-                    first_etag.as_deref(),
-                    tx,
+                    version.as_ref(),
+                    Some(tx),
                 )
                 .await
         }));

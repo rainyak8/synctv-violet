@@ -144,6 +144,211 @@ async fn verify_alist_file_access(
     Ok(store)
 }
 
+/// Both surfaces require a signed-in room member. Discovery cards additionally
+/// require the room to be public and unrestricted, even during a shared fill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlistStillScope {
+    Member,
+    PublicCard,
+}
+
+/// A still is a representation of the current file. Re-authorize the signed
+/// file and its library item even when no video bytes need to be fetched.
+pub async fn authorize_alist_still(
+    deps: AlistPlaybackProviderDeps<'_>,
+    req: &GetAlistFileStreamRequest,
+    viewer: synctv_core::models::UserId,
+    expected_target: Option<&str>,
+    scope: AlistStillScope,
+) -> Result<[u8; 32], ApiError> {
+    use sha2::{Digest, Sha256};
+    use synctv_core::models::{
+        MediaSourceConfig, PlaylistSourceConfig, ProviderTarget, RoomPermission, SourceProvider,
+        media::{AlistPlaybackMediaLocator, PlaybackAlistMedia, PlaybackMediaProvider},
+    };
+    use synctv_core::provider::{ProviderStoreExt, VersionedPlayback};
+
+    let denied = || ApiError::Authorization("Still unavailable".into());
+    let store = verify_alist_file_access(&deps, req).await?;
+    let mapping = store
+        .get::<VersionedPlayback>(&format!("v:{}", req.version))
+        .await
+        .map_err(|_| denied())?
+        .ok_or_else(denied)?;
+    if mapping.is_expired() {
+        return Err(denied());
+    }
+    let context = mapping.playback_context.ok_or_else(denied)?;
+    let codec = deps.runtime.public_id_codec;
+    // Guest playback grants are signed for the room owner. The account
+    // making this request must independently authenticate as the signer.
+    if codec.decode_user_id(&req.uid).map_err(|_| denied())? != viewer {
+        return Err(denied());
+    }
+    let room_id = codec.decode_room_id(&req.rid).map_err(|_| denied())?;
+    let services = deps.runtime.playback_transport_services;
+    let rooms = &services.room_service;
+    let room = rooms.get_room(&room_id).await?;
+    if room_id != context.room_id
+        || !room.is_active()
+        || room.is_banned()
+        || (scope == AlistStillScope::PublicCard
+            && (!room.is_public
+                || rooms.get_room_settings(&room_id).await?.require_approval.0
+                || rooms.is_room_password_enabled(&room_id).await?))
+        || deps
+            .runtime
+            .user_service
+            .is_blocking(&viewer, &room.created_by)
+            .await?
+    {
+        return Err(denied());
+    }
+    rooms
+        .check_permission(&room_id, &viewer, RoomPermission::BROWSE_LIBRARY)
+        .await?;
+    let state = rooms.get_playback_state(&room_id).await?;
+    if !state.is_playing || state.playback_generation != context.playback_generation {
+        return Err(denied());
+    }
+    let file = mapping
+        .result
+        .playback_infos
+        .get("direct")
+        .and_then(|info| info.medias.first())
+        .ok_or_else(denied)?;
+    let PlaybackMediaProvider::Alist(PlaybackAlistMedia::Direct {
+        locator,
+        resource: AlistPlaybackMediaLocator::File,
+        ..
+    }) = &file.provider
+    else {
+        return Err(denied());
+    };
+    let target_hash = state.target_hash()?;
+    let (version, owner, instance) = match (
+        state.playing_media_id,
+        state.playing_playlist_id,
+        &state.target,
+        expected_target,
+    ) {
+        (Some(id), _, None, None) => {
+            let item = rooms
+                .media_service()
+                .get_room_media(&room_id, &id)
+                .await?
+                .ok_or_else(denied)?;
+            rooms.ensure_client_usable_media(&item).await?;
+            let MediaSourceConfig::Alist(source) = &item.source_config else {
+                return Err(denied());
+            };
+            if source.server_id != locator.server_id
+                || source.path != locator.path
+                || source.password != locator.password
+            {
+                return Err(denied());
+            }
+            (item.version, item.creator_id, item.provider_instance_name)
+        }
+        (None, Some(id), Some(ProviderTarget::Alist(target)), Some(hash))
+            if hash == target_hash =>
+        {
+            let playlist = rooms
+                .playlist_service()
+                .get_room_playlist(&room_id, &id)
+                .await?
+                .ok_or_else(denied)?;
+            rooms.ensure_client_usable_playlist(&playlist).await?;
+            let Some(PlaylistSourceConfig::Alist(source)) = &playlist.source_config else {
+                return Err(denied());
+            };
+            // The playlist detail API exposes metadata even to members who
+            // cannot browse the contents. Check the actual browse policy.
+            if !playlist.is_accessible_to(Some(viewer))
+                || playlist.source_provider != Some(SourceProvider::Alist)
+                || !matches_dynamic_file(source, &target.relative_path, locator)
+            {
+                return Err(denied());
+            }
+            (
+                playlist.version,
+                playlist.creator_id,
+                playlist.provider_instance_name,
+            )
+        }
+        _ => return Err(denied()),
+    };
+    if owner != context.resource_owner_id {
+        return Err(denied());
+    }
+    let shared = synctv_core::provider::AlistProvider::is_shared_server(&locator.server_id);
+    if !shared {
+        if owner != Some(locator.credential_owner_id) {
+            return Err(denied());
+        }
+        let binding = services
+            .provider_access_service
+            .alist_binding(
+                locator.credential_owner_id,
+                &locator.server_id,
+                synctv_core::models::normalize_provider_instance_name(instance.as_deref()),
+                deps.request_control,
+            )
+            .await
+            .map_err(|_| denied())?;
+        if binding.server_id != locator.server_id
+            || binding.credential_revision != locator.credential_revision
+            || binding.provider_instance_name != locator.provider_instance_name
+        {
+            return Err(denied());
+        }
+    }
+    if shared || req.mode_name == synctv_core::provider::AlistProvider::WEB_MKV_HLS_MODE {
+        // Recheck compatibility and shared-binding scopes even on hits.
+        deps.playback_provider_service
+            .file_stream_action(
+                &req.version,
+                &req.mode_name,
+                req.url_index as usize,
+                req.range.as_deref(),
+                store,
+                deps.request_control,
+            )
+            .await
+            .map_err(|_| denied())?;
+    }
+    // Playback versions and signatures rotate on every snapshot. Store only
+    // an opaque key scoped to this room, generation, item and credential.
+    let identity = serde_json::to_vec(&(
+        room_id,
+        context.playback_generation,
+        state.playing_media_id,
+        state.playing_playlist_id,
+        target_hash,
+        version,
+        locator.credential_owner_id,
+        &locator.credential_revision,
+        &file.p2p_swarm_id,
+    ))
+    .map_err(|_| denied())?;
+    Ok(Sha256::digest(identity).into())
+}
+
+fn matches_dynamic_file(
+    source: &synctv_core::models::AlistPlaylistSourceConfig,
+    relative: &str,
+    locator: &synctv_core::models::media::AlistPlaybackLocator,
+) -> bool {
+    // Same convention as AlistProvider::resolve_item. Compare the existing
+    // server-side locator only; never resolve a client-provided path.
+    !synctv_core::provider::AlistProvider::is_shared_server(&source.server_id)
+        && source.server_id == locator.server_id
+        && source.password == locator.password
+        && relative.starts_with('/')
+        && synctv_core::validation::validate_path_for_traversal(relative).is_ok()
+        && locator.path.strip_prefix(source.path.trim_end_matches('/')) == Some(relative)
+}
+
 pub async fn get_alist_browser_direct_link(
     deps: AlistPlaybackProviderDeps<'_>,
     req: GetAlistFileStreamRequest,
@@ -478,6 +683,40 @@ mod tests {
     use synctv_proto::playback_provider::common::StreamChunk;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    #[test]
+    fn still_requires_the_exact_dynamic_file_in_its_own_binding() {
+        use synctv_core::models::{AlistPlaylistSourceConfig, UserId, media::AlistPlaybackLocator};
+        let mut source = AlistPlaylistSourceConfig {
+            server_id: "server-a".into(),
+            path: "/series/".into(),
+            password: None,
+            proxy_mode: synctv_core::models::PlaybackProxyMode::Only,
+        };
+        let mut locator = AlistPlaybackLocator {
+            server_id: source.server_id.clone(),
+            path: "/series/第二季/01.mkv".into(),
+            password: None,
+            credential_owner_id: UserId::expect_positive(1),
+            credential_revision: "r1".into(),
+            provider_instance_name: None,
+        };
+        let path = "/第二季/01.mkv";
+        assert!(matches_dynamic_file(&source, path, &locator));
+        assert!(!matches_dynamic_file(&source, "/第二季/02.mkv", &locator));
+        source.path = "/serie".into();
+        assert!(!matches_dynamic_file(&source, "s/第二季/01.mkv", &locator));
+        source.path = "/".into();
+        assert!(matches_dynamic_file(&source, &locator.path, &locator));
+        locator.path = "/../01.mkv".into();
+        assert!(!matches_dynamic_file(&source, &locator.path, &locator));
+        locator.path = path.into();
+        locator.server_id = "other".into();
+        assert!(!matches_dynamic_file(&source, path, &locator));
+        locator.server_id = "violet-baidu-room_1".into();
+        source.server_id.clone_from(&locator.server_id);
+        assert!(!matches_dynamic_file(&source, path, &locator));
+    }
 
     fn status_stream(status: u32) -> super::super::common::PlaybackProviderChunkStream {
         Box::pin(futures::stream::once(async move {

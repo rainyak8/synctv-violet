@@ -51,6 +51,7 @@ RoomPlaybackEntry _playing({
   Map<String, String> headers = const {},
   Map<String, dynamic> metadata = const {},
   List<SyncTvPlaybackModeOption> modes = const [],
+  String selected = '',
 }) => RoomPlaybackEntry(
   id: _media,
   roomId: _room,
@@ -63,6 +64,7 @@ RoomPlaybackEntry _playing({
   headers: headers,
   metadata: metadata,
   playbackModes: modes,
+  selectedPlaybackMode: selected,
 );
 
 void main() {
@@ -329,6 +331,64 @@ void main() {
       }
     },
   );
+
+  test('AList still accepts the exact file or its signed MKV wrapper', () {
+    const direct = '$_proxy/alist/v1/files/direct/0?$_signed';
+    const file = '$_proxy/alist/v1/files/violet_mkv/0?$_signed';
+    const wrapper = '/api/violet-mkv/v1/master.m3u8$file';
+    expect(frame(_playing(url: direct)), Uri.parse('$_base$direct'));
+    expect(
+      frame(_playing(url: wrapper, format: 'hls')),
+      Uri.parse('$_base$file'),
+    );
+    for (final value in [
+      file,
+      wrapper.replaceFirst('master', 'other'),
+      wrapper.replaceFirst('violet_mkv', 'direct'),
+      wrapper.replaceFirst(_room, 'room_B'),
+      wrapper.replaceFirst('/0?', '/1?'),
+      '$wrapper&rid=$_room',
+      '$wrapper&uid=other',
+      wrapper.replaceFirst('v1/files', '../files'),
+      wrapper.replaceFirst('v1/files', 'v1%2ffiles'),
+      '$wrapper&path=secret',
+    ]) {
+      expect(frame(_playing(url: value, format: 'hls')), isNull);
+    }
+  });
+
+  test('a transcoded AList manifest can use only its signed original', () {
+    const manifest =
+        '$_proxy/alist/v1/transcoded-hls-manifests/transcoded/0?$_signed';
+    const file = '$_proxy/alist/v1/files/direct/0?$_signed';
+    Uri? resolve(String original) => frame(
+      _playing(
+        url: manifest,
+        format: 'hls',
+        selected: 'proxy_transcoded',
+        modes: [
+          const SyncTvPlaybackModeOption(
+            key: 'proxy_transcoded',
+            urls: [SyncTvPlaybackUrlOption(name: '', url: manifest)],
+          ),
+          SyncTvPlaybackModeOption(
+            key: 'proxy_direct',
+            urls: [SyncTvPlaybackUrlOption(name: '', url: original)],
+          ),
+        ],
+      ),
+    );
+    expect(resolve(file), Uri.parse('$_base$file'));
+    for (final value in [
+      file.replaceFirst(_room, 'room_B'),
+      file.replaceFirst('v1', 'v2'),
+      file.replaceFirst('user_1', 'user_2'),
+      file.split('?').first,
+      'https://another.test$file',
+    ]) {
+      expect(resolve(value), isNull);
+    }
+  });
 
   test('only server-selected signed progressive resources are eligible', () {
     expect(frame(_playing()), Uri.parse(_stream));

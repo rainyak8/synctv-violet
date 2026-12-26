@@ -16,6 +16,13 @@ class AppLocalizationsEn extends AppLocalizations {
   String get appTagline => 'Together, wherever you are';
 
   @override
+  String get homeWelcomeTitle => 'Watch together';
+
+  @override
+  String get homeWelcomeDetail =>
+      'Start a room or join friends with an invite link.';
+
+  @override
   String get language => 'Language';
 
   @override

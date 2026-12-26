@@ -13,7 +13,7 @@ import 'package:synctv_app/features/home/application/spotlight_session.dart';
 import 'package:synctv_app/features/home/domain/spotlight_policy.dart';
 import 'package:synctv_app/features/home/presentation/widgets/room_spotlight.dart';
 import 'package:synctv_app/features/home/presentation/widgets/cinema_room_card.dart';
-import 'package:synctv_app/core/presentation/widgets/synctv_brand_mark.dart';
+import 'package:synctv_app/features/home/presentation/widgets/cinema_billboard.dart';
 import 'package:synctv_app/core/presentation/widgets/cinema_backdrop.dart';
 import 'package:synctv_app/theme/app_colors.dart';
 
@@ -111,13 +111,9 @@ class HomeViewCallbacks {
   final ValueChanged<int> goToPage;
 }
 
-double _homeInset(BuildContext context) {
-  final width = MediaQuery.sizeOf(context).width;
-  return ((width - 1480) / 2).clamp(
-    (width * 0.04).clamp(16.0, 64.0),
-    double.infinity,
-  );
-}
+bool _searchInHeader(BuildContext context) =>
+    MediaQuery.sizeOf(context).width >= 1180 &&
+    MediaQuery.textScalerOf(context).scale(16) <= 18;
 
 class HomeView extends StatelessWidget {
   const HomeView({
@@ -137,11 +133,15 @@ class HomeView extends StatelessWidget {
     return AppScaffold(
       backgroundColor: theme.scaffoldBackgroundColor,
       appBar: AppPageBar(
-        toolbarHeight: AppBreakpoints.isCompact(context) ? 60 : 76,
+        toolbarHeight: AppBreakpoints.isCompact(context) ? 56 : 68,
         automaticallyImplyLeading: false,
         backgroundColor: theme.appBarTheme.backgroundColor,
         elevation: 0,
-        title: _HomeHeader(state: state, callbacks: callbacks),
+        title: _HomeHeader(
+          state: state,
+          callbacks: callbacks,
+          searchController: searchController,
+        ),
       ),
       body: Column(
         children: [
@@ -165,10 +165,15 @@ class HomeView extends StatelessWidget {
 }
 
 class _HomeHeader extends StatelessWidget {
-  const _HomeHeader({required this.state, required this.callbacks});
+  const _HomeHeader({
+    required this.state,
+    required this.callbacks,
+    required this.searchController,
+  });
 
   final HomeViewState state;
   final HomeViewCallbacks callbacks;
+  final TextEditingController searchController;
 
   @override
   Widget build(BuildContext context) {
@@ -183,7 +188,9 @@ class _HomeHeader extends StatelessWidget {
         return Padding(
           padding: EdgeInsets.symmetric(
             // AppBar already insets the title by NavigationToolbar.kMiddleSpacing.
-            horizontal: _homeInset(context) - NavigationToolbar.kMiddleSpacing,
+            horizontal:
+                cinemaInset(MediaQuery.sizeOf(context).width) -
+                NavigationToolbar.kMiddleSpacing,
           ),
           child: Row(
             children: [
@@ -194,31 +201,33 @@ class _HomeHeader extends StatelessWidget {
                     fit: BoxFit.scaleDown,
                     child: AppInkSurface(
                       color: Colors.transparent,
-                      borderRadius: BorderRadius.circular(8),
+                      borderRadius: BorderRadius.circular(4),
                       onTap: callbacks.openServerSettings,
                       onLongPress: callbacks.openServerSettings,
                       semanticLabel: l10n.openServerSettings,
-                      child: Row(
-                        children: [
-                          SyncTvBrandMark(
-                            semanticLabel: l10n.appTitle,
-                            size: 36,
-                          ),
-                          const SizedBox(width: 10),
-                          Text(
-                            l10n.appTitle,
-                            style: theme.textTheme.titleLarge?.copyWith(
-                              fontSize: extraCompact ? 22 : 26,
-                              letterSpacing: -0.6,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ],
+                      child: Text(
+                        l10n.appTitle.toUpperCase(),
+                        semanticsLabel: l10n.appTitle,
+                        style: theme.textTheme.titleLarge?.copyWith(
+                          color: theme.colorScheme.primary,
+                          fontSize: extraCompact ? 24 : 31,
+                          letterSpacing: -0.85,
+                          fontWeight: FontWeight.w900,
+                        ),
                       ),
                     ),
                   ),
                 ),
               ),
+              if (_searchInHeader(context))
+                SizedBox(
+                  width: 390,
+                  child: _RoomSearch(
+                    state: state,
+                    callbacks: callbacks,
+                    searchController: searchController,
+                  ),
+                ),
               if (!state.isAccount || !extraCompact) ...[
                 AppIconButton(
                   tooltip: l10n.serverSettings,
@@ -241,14 +250,13 @@ class _HomeHeader extends StatelessWidget {
                     tooltip: l10n.joinRoom,
                     onPressed: callbacks.openJoinRoom,
                     icon: Icons.login_rounded,
-                    style: AppIconButtonStyle.tonal,
                   )
                 else if (!compact)
                   AppActionButton(
                     onPressed: callbacks.openJoinRoom,
-                    icon: Icons.login_rounded,
                     label: l10n.joinRoom,
-                    style: AppActionButtonStyle.outlined,
+                    style: AppActionButtonStyle.text,
+                    foregroundColor: theme.colorScheme.onSurface,
                   ),
                 if (!extraCompact) SizedBox(width: compact ? 8 : 10),
                 if (compact)
@@ -280,7 +288,6 @@ class _HomeHeader extends StatelessWidget {
               else
                 AppActionButton(
                   onPressed: callbacks.openLogin,
-                  icon: Icons.login_rounded,
                   label: l10n.login,
                 ),
             ],
@@ -486,7 +493,7 @@ class _AccountMenuState extends State<_AccountMenu> {
   );
 }
 
-class _DiscoveryBody extends StatelessWidget {
+class _DiscoveryBody extends StatefulWidget {
   const _DiscoveryBody({
     required this.state,
     required this.callbacks,
@@ -497,12 +504,84 @@ class _DiscoveryBody extends StatelessWidget {
   final HomeViewCallbacks callbacks;
   final TextEditingController searchController;
 
+  @override
+  State<_DiscoveryBody> createState() => _DiscoveryBodyState();
+}
+
+class _DiscoveryBodyState extends State<_DiscoveryBody> {
+  HomeViewState get state => widget.state;
+  HomeViewCallbacks get callbacks => widget.callbacks;
+  TextEditingController get searchController => widget.searchController;
+
+  final _denied = <String>{};
+  final _deferred = <String>[];
+  final _leadKey = GlobalKey();
+  int _firstMember = 0;
+  bool _pastLead = false;
+
+  @override
+  void didUpdateWidget(_DiscoveryBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final old = oldWidget.state;
+    if (state.isLoading ||
+        state.currentUser?.id != old.currentUser?.id ||
+        state.spotlightSession?.generation !=
+            old.spotlightSession?.generation ||
+        state.spotlightSession?.server != old.spotlightSession?.server) {
+      _denied.clear();
+      _deferred.clear();
+    }
+    if (state.joinedRooms.isEmpty) _firstMember = 0;
+    if (state.isLoading) _pastLead = false;
+  }
+
+  void _releasePreview(String id, PreviewFailure reason) {
+    if (!mounted || _denied.contains(id)) return;
+    if (reason == PreviewFailure.denied) {
+      setState(() => _denied.add(id));
+    } else if (!_deferred.contains(id)) {
+      setState(() => _deferred.insert(0, id));
+    }
+  }
+
+  static double _memberWidth(double width) =>
+      width < 520 ? (width * 0.80).clamp(236, 292) : 264;
+
+  // Rotate watches only after scrolling settles. Do not open a new pair on
+  // every pixel or for an offscreen item built by the list's cache extent.
+  bool _memberViewport(ScrollMetrics metrics, int depth) {
+    if (depth != 0 || metrics.axis != Axis.horizontal) return false;
+    final stride = _memberWidth(metrics.viewportDimension) + 12;
+    final first = (metrics.pixels / stride).round().clamp(
+      0,
+      state.joinedRooms.length,
+    );
+    if (first != _firstMember) setState(() => _firstMember = first);
+    return false;
+  }
+
+  bool _memberResized(ScrollMetricsNotification event) {
+    // A lazy rail can revise its extent repeatedly during a single fling.
+    final position = Scrollable.maybeOf(event.context)?.position;
+    if (position?.isScrollingNotifier.value == true) return false;
+    return _memberViewport(event.metrics, event.depth);
+  }
+
+  bool _feedScrollEnded(ScrollEndNotification event) {
+    if (event.depth != 0 || event.metrics.axis != Axis.vertical) return false;
+    final height = _leadKey.currentContext?.size?.height;
+    final past = height != null && event.metrics.pixels >= height;
+    if (past != _pastLead) setState(() => _pastLead = past);
+    return false;
+  }
+
   // Prefer the original objects over merging membership and access data.
   // If the snapshots disagree, keep both sections until the next refresh.
   Map<String, SyncTvRoom> _spotlights(
     List<SyncTvRoom> featured,
-    List<SyncTvRoom> joined,
-  ) {
+    List<SyncTvRoom> joined, {
+    required bool allowCatalogHero,
+  }) {
     if (state.pageCount > 1 ||
         state.page != 1 ||
         state.loadError != null ||
@@ -532,8 +611,14 @@ class _DiscoveryBody extends StatelessWidget {
         if (other.onlineCount > 0) active--;
       }
       if (room.onlineCount > 0) active++;
-      if (active > 2) return const {};
       rooms[room.roomId] = room;
+    }
+    // With a larger catalog keep a single lead and leave the other items
+    // available in their original rails. Never promote an arbitrary search hit.
+    if (active > 2) {
+      if (featured.isEmpty || !allowCatalogHero) return const {};
+      final id = featured.first.roomId;
+      return {id: rooms[id]!};
     }
     // A quiet room remains accessible below the occupied ones.
     if (rooms.length > 2) rooms.removeWhere((_, room) => room.onlineCount == 0);
@@ -547,94 +632,174 @@ class _DiscoveryBody extends StatelessWidget {
         state.selectedLabelCount > 0 ||
         searchController.text.trim().isNotEmpty;
     final pagePadding = AppMetrics.pagePadding(context);
-    final horizontalPadding = _homeInset(context);
+    final horizontalPadding = cinemaInset(MediaQuery.sizeOf(context).width);
     final featured = state.page == 1 && !hasFilters
         ? state.featuredRooms
         : const <SyncTvRoom>[];
     final joined = !hasFilters && state.isAccount
         ? state.joinedRooms
         : const <SyncTvRoom>[];
-    final spotlights = _spotlights(featured, joined);
-    List<SyncTvRoom> remaining(List<SyncTvRoom> source) => spotlights.isEmpty
-        ? source
-        : source
-              .where((room) => !spotlights.containsKey(room.roomId))
-              .toList(growable: false);
+    final spotlights = hasFilters
+        ? const <String, SyncTvRoom>{}
+        : _spotlights(
+            featured,
+            joined,
+            // A large-text hero can push search and categories several screens
+            // down a phone. Keep these rooms in their browsable rails instead.
+            allowCatalogHero: MediaQuery.textScalerOf(context).scale(16) <= 32,
+          );
+    // A feed can re-use the very same room in several rails. Keep distinct
+    // snapshots even if their IDs match: one may carry different permissions.
+    final visible = Set<SyncTvRoom>.identity();
+    List<SyncTvRoom> remaining(List<SyncTvRoom> source) => source
+        .where(
+          (room) => !spotlights.containsKey(room.roomId) && visible.add(room),
+        )
+        .toList(growable: false);
     final featuredRooms = remaining(featured);
     final joinedRooms = remaining(joined);
+    // Only eligible cards consume a watch. A recommendation the viewer
+    // hasn't joined must not displace previews in their own room rail.
+    final previews = Map<SyncTvRoom, SpotlightSession>.identity();
+    final railWidth = MediaQuery.sizeOf(context).width - horizontalPadding * 2;
+    final visibleCount = (railWidth / (_memberWidth(railWidth) + 12))
+        .ceil()
+        .clamp(1, 12);
+    final members = joinedRooms.skip(_firstMember).take(visibleCount);
+    final leads = _pastLead ? const <SyncTvRoom>[] : spotlights.values;
+    final candidates = leads.followedBy(members);
+    // Keep the newest deferred cards mounted when all candidates fail.
+    // Remounting the oldest ones would reset their retry timers in a loop.
+    final ordered = [
+      for (final room in candidates)
+        if (!_deferred.contains(room.roomId)) room,
+      for (final id in _deferred)
+        ...candidates.where((room) => room.roomId == id),
+    ];
+    for (final room in ordered) {
+      if (_denied.contains(room.roomId)) continue;
+      final lead = spotlights.containsKey(room.roomId);
+      final source = _previewSession(
+        state,
+        room,
+        memberPreview:
+            !lead ||
+            (joined.any((r) => r.roomId == room.roomId) &&
+                !featured.any((r) => r.roomId == room.roomId)),
+      );
+      if (source != null) previews[room] = source;
+      if (previews.length == 2) break;
+    }
     final results = remaining(state.rooms);
     final showEmpty =
-        spotlights.isEmpty && state.loadError == null && featured.isEmpty;
-    return AppRefreshIndicator(
+        spotlights.isEmpty &&
+        state.loadError == null &&
+        featured.isEmpty &&
+        (joined.isEmpty || state.isLoading) &&
+        results.isEmpty;
+    final welcome = showEmpty && !state.isLoading && !hasFilters;
+    final feed = AppRefreshIndicator(
       onRefresh: callbacks.refresh,
       child: CustomScrollView(
         physics: const AlwaysScrollableScrollPhysics(),
-        // The search field lives inside this scrollable, so onDrag would let
+        // On phones the search field lives inside this scrollable. onDrag would let
         // the adjustResize jolt while the field is being tapped count as a
         // drag and close the keyboard right after it opens.
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
         slivers: [
-          SliverPadding(
-            padding: EdgeInsets.fromLTRB(
-              horizontalPadding,
-              6,
-              horizontalPadding,
-              0,
-            ),
-            sliver: SliverToBoxAdapter(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  _RoomControls(
-                    state: state,
-                    callbacks: callbacks,
-                    searchController: searchController,
-                  ),
-                  SizedBox(height: AppBreakpoints.isCompact(context) ? 14 : 22),
-                  if (state.loadError != null) ...[
-                    _DiscoveryError(state: state, onRetry: callbacks.refresh),
-                    const SizedBox(height: 20),
-                  ],
-                  if (spotlights.isNotEmpty) ...[
-                    _SpotlightRooms(
-                      rooms: spotlights.values.toList(growable: false),
-                      state: state,
-                      callbacks: callbacks,
-                    ),
-                    const SizedBox(height: 28),
-                  ],
-                  if (featuredRooms.isNotEmpty) ...[
-                    _SectionHeading(title: context.l10n.featuredRooms),
-                    const SizedBox(height: 12),
-                    _FeaturedRooms(
-                      rooms: featuredRooms,
-                      state: state,
-                      callbacks: callbacks,
-                    ),
-                    const SizedBox(height: 24),
-                  ],
-                  if (joinedRooms.isNotEmpty) ...[
-                    _SectionHeading(title: context.l10n.continueWatchingRooms),
-                    const SizedBox(height: 12),
-                    _HorizontalRoomRail(
-                      height: _scaledRoomHeight(context, 196),
-                      itemCount: joinedRooms.length,
-                      itemWidth: (width) =>
-                          width < 520 ? (width * 0.80).clamp(236, 292) : 264,
-                      previousTooltip: context.l10n.previousRooms,
-                      nextTooltip: context.l10n.nextRooms,
-                      itemBuilder: (_, index) => _RoomCard(
-                        room: joinedRooms[index],
+          // Keep a stable slot before the controls. Changing the search query
+          // must not replace the search field or dismiss the mobile keyboard.
+          SliverToBoxAdapter(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                spotlights.isNotEmpty
+                    ? _SpotlightRooms(
+                        key: _leadKey,
+                        rooms: spotlights.values.toList(growable: false),
+                        previews: previews,
+                        onUnavailable: _releasePreview,
+                        hasRails:
+                            featuredRooms.isNotEmpty ||
+                            joinedRooms.isNotEmpty ||
+                            results.isNotEmpty,
                         state: state,
                         callbacks: callbacks,
+                      )
+                    : welcome
+                    ? _WelcomeBillboard(state: state, callbacks: callbacks)
+                    : const SizedBox.shrink(),
+                Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    horizontalPadding,
+                    14,
+                    horizontalPadding,
+                    0,
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _RoomControls(
+                        state: state,
+                        callbacks: callbacks,
+                        searchController: searchController,
                       ),
-                    ),
-                    const SizedBox(height: 24),
-                  ],
-                  if (results.isNotEmpty && state.loadError == null)
-                    _SectionHeading(title: context.l10n.popularRooms),
-                ],
-              ),
+                      SizedBox(
+                        height: AppBreakpoints.isCompact(context) ? 14 : 22,
+                      ),
+                      if (state.loadError != null) ...[
+                        _DiscoveryError(
+                          state: state,
+                          onRetry: callbacks.refresh,
+                        ),
+                        const SizedBox(height: 20),
+                      ],
+                      if (featuredRooms.isNotEmpty) ...[
+                        _SectionHeading(title: context.l10n.featuredRooms),
+                        const SizedBox(height: 12),
+                        _FeaturedRooms(
+                          rooms: featuredRooms,
+                          state: state,
+                          callbacks: callbacks,
+                        ),
+                        const SizedBox(height: 24),
+                      ],
+                      if (joinedRooms.isNotEmpty) ...[
+                        _SectionHeading(
+                          title: context.l10n.continueWatchingRooms,
+                        ),
+                        const SizedBox(height: 12),
+                        // A shorter list or a resized viewport can clamp
+                        // the offset without producing a scroll-end event.
+                        NotificationListener<ScrollMetricsNotification>(
+                          onNotification: _memberResized,
+                          child: NotificationListener<ScrollEndNotification>(
+                            onNotification: (event) =>
+                                _memberViewport(event.metrics, event.depth),
+                            child: _HorizontalRoomRail(
+                              height: _scaledRoomHeight(context, 184),
+                              itemCount: joinedRooms.length,
+                              itemWidth: _memberWidth,
+                              previousTooltip: context.l10n.previousRooms,
+                              nextTooltip: context.l10n.nextRooms,
+                              itemBuilder: (_, index) => _RoomCard(
+                                room: joinedRooms[index],
+                                preview: previews[joinedRooms[index]],
+                                onUnavailable: _releasePreview,
+                                state: state,
+                                callbacks: callbacks,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 24),
+                      ],
+                      if (results.isNotEmpty && state.loadError == null)
+                        _SectionHeading(title: context.l10n.popularRooms),
+                    ],
+                  ),
+                ),
+              ],
             ),
           ),
           if (results.isNotEmpty)
@@ -676,7 +841,7 @@ class _DiscoveryBody extends StatelessWidget {
                 },
               ),
             )
-          else if (showEmpty)
+          else if (showEmpty && !welcome)
             SliverPadding(
               padding: EdgeInsets.fromLTRB(
                 horizontalPadding,
@@ -690,6 +855,10 @@ class _DiscoveryBody extends StatelessWidget {
             ),
         ],
       ),
+    );
+    return NotificationListener<ScrollEndNotification>(
+      onNotification: _feedScrollEnded,
+      child: feed,
     );
   }
 }
@@ -745,14 +914,130 @@ double _scaledRoomHeight(BuildContext context, double baseHeight) {
       ((scaler.scale(14) / 14 - 1) * 88).clamp(0, double.infinity);
 }
 
+double _billboardHeight(BuildContext context, {bool hasRails = false}) {
+  final viewport = MediaQuery.sizeOf(context);
+  if (viewport.width < 800) {
+    return (viewport.height * (hasRails ? 0.50 : 0.66)).clamp(330.0, 620.0);
+  }
+  return hasRails
+      ? (viewport.height * 0.48).clamp(360.0, 560.0)
+      : (viewport.height * 0.83).clamp(420.0, 860.0);
+}
+
+class _WelcomeBillboard extends StatelessWidget {
+  const _WelcomeBillboard({required this.state, required this.callbacks});
+
+  final HomeViewState state;
+  final HomeViewCallbacks callbacks;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    final text = Theme.of(context).textTheme;
+    final width = MediaQuery.sizeOf(context).width;
+    final configured = state.hasServer;
+    return ConstrainedBox(
+      constraints: BoxConstraints(minHeight: _billboardHeight(context)),
+      child: CinemaBillboard(
+        backdrop: const CinemaStill(),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Semantics(
+              header: true,
+              child: Text(
+                configured ? l10n.homeWelcomeTitle : l10n.addServerToStart,
+                style: text.displaySmall?.copyWith(
+                  fontSize: (width * 0.064).clamp(36.0, 76.0),
+                  height: 1.12,
+                  fontWeight: FontWeight.w900,
+                  letterSpacing: -1,
+                  color: Colors.white,
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              configured ? l10n.homeWelcomeDetail : l10n.addServerDescription,
+              style: text.bodyLarge?.copyWith(
+                fontSize: width < 520 ? 15 : 18,
+                color: Colors.white,
+                height: 1.5,
+              ),
+            ),
+            const SizedBox(height: 26),
+            Wrap(
+              spacing: 12,
+              runSpacing: 8,
+              children: [
+                AppOverlayActionButton(
+                  onPressed: !configured
+                      ? callbacks.openServerSettings
+                      : state.isAccount
+                      ? callbacks.openCreateRoom
+                      : callbacks.openLogin,
+                  label: !configured
+                      ? l10n.addServer
+                      : state.isAccount
+                      ? l10n.createRoom
+                      : l10n.signInToJoin,
+                  icon: !configured
+                      ? Icons.add_link
+                      : state.isAccount
+                      ? Icons.add
+                      : Icons.play_arrow_rounded,
+                  minimumSize: const Size(146, 48),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 22,
+                    vertical: 12,
+                  ),
+                  borderRadius: 5,
+                  foregroundColor: Colors.black,
+                  backgroundColor: Colors.white,
+                  textStyle: text.titleMedium?.copyWith(
+                    color: Colors.black,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                if (configured && state.isAccount)
+                  AppOverlayActionButton(
+                    icon: Icons.login_rounded,
+                    label: l10n.joinRoom,
+                    onPressed: callbacks.openJoinRoom,
+                    minimumSize: const Size(132, 48),
+                    foregroundColor: Colors.white,
+                    backgroundColor: Colors.white24,
+                    borderRadius: 5,
+                    textStyle: text.titleMedium?.copyWith(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _SpotlightRooms extends StatelessWidget {
   const _SpotlightRooms({
+    super.key,
     required this.rooms,
+    required this.previews,
+    required this.onUnavailable,
+    required this.hasRails,
     required this.state,
     required this.callbacks,
   });
 
   final List<SyncTvRoom> rooms;
+  final Map<SyncTvRoom, SpotlightSession> previews;
+  final PreviewFailureCallback onUnavailable;
+  final bool hasRails;
   final HomeViewState state;
   final HomeViewCallbacks callbacks;
 
@@ -762,13 +1047,13 @@ class _SpotlightRooms extends StatelessWidget {
       final width = constraints.maxWidth;
       final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
       final pair = rooms.length == 2;
-      final sideBySide = pair && width >= 800 && scale <= 1.4;
+      final sideBySide = pair && width >= 860 && scale <= 1.4;
       final viewport = MediaQuery.sizeOf(context);
       final height = sideBySide
-          ? (viewport.height * 0.68).clamp(420.0, 640.0)
+          ? (viewport.height * 0.54).clamp(380.0, 540.0)
           : pair
           ? (width * 0.79).clamp(300.0, 410.0)
-          : (viewport.height * 0.68).clamp(390.0, 720.0);
+          : _billboardHeight(context, hasRails: hasRails);
       final artwork = {
         for (final room in rooms)
           if (state.spotlightArtwork != null &&
@@ -786,57 +1071,22 @@ class _SpotlightRooms extends StatelessWidget {
               !room.creatorBlocked)
             room.roomId: state.spotlightArtwork?.call(room.roomId),
       };
-      final session = state.spotlightSession;
-      final allowed = <String>{
-        if (session != null &&
-            state.hasServer &&
-            state.isAccount &&
-            !state.isLoading &&
-            state.loadError == null &&
-            session.isCurrent())
-          for (final room in rooms)
-            if (canPreviewRoom(
-              roomId: room.roomId,
-              userId: state.currentUser?.id ?? '',
-              discovery: state.featuredRooms.followedBy(state.rooms),
-              memberships: state.joinedRooms,
-            ))
-              room.roomId,
-      };
-      final hasArt =
-          allowed.isNotEmpty ||
-          rooms.any(
-            (room) =>
-                room.coverUrl.trim().isNotEmpty || artwork[room.roomId] != null,
-          );
       Widget poster(SyncTvRoom room) {
-        Widget card(SpotlightArtwork? art) => _RoomCard(
-          key: ValueKey(room.roomId),
-          room: room,
-          state: state,
-          callbacks: callbacks,
-          spotlight: true,
-          artwork: art,
-        );
         return ConstrainedBox(
-          constraints: BoxConstraints(
-            minHeight: hasArt
-                ? height
-                : height.clamp(0.0, width < 520 ? 320.0 : 440.0),
+          constraints: BoxConstraints(minHeight: height),
+          child: _RoomCard(
+            key: ValueKey(room.roomId),
+            room: room,
+            state: state,
+            callbacks: callbacks,
+            spotlight: true,
+            preview: previews[room],
+            onUnavailable: onUnavailable,
+            artwork: artwork[room.roomId],
+            placeholder: pair && room == rooms.last
+                ? CinemaBackdrop(seed: room.roomName)
+                : null,
           ),
-          child: session != null && allowed.contains(room.roomId)
-              ? RoomSpotlight(
-                  key: ValueKey((
-                    session.server,
-                    session.generation ?? state.identity,
-                    state.currentUser?.id,
-                    room.roomId,
-                  )),
-                  session: session,
-                  roomId: room.roomId,
-                  builder: card,
-                )
-              : card(artwork[room.roomId]),
         );
       }
 
@@ -846,7 +1096,7 @@ class _SpotlightRooms extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Expanded(child: poster(rooms.first)),
-            const SizedBox(width: 20),
+            const SizedBox(width: 6),
             Expanded(child: poster(rooms.last)),
           ],
         );
@@ -855,7 +1105,7 @@ class _SpotlightRooms extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           poster(rooms.first),
-          const SizedBox(height: 16),
+          const SizedBox(height: 6),
           poster(rooms.last),
         ],
       );
@@ -877,7 +1127,7 @@ class _FeaturedRooms extends StatelessWidget {
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
       return _HorizontalRoomRail(
-        height: _scaledRoomHeight(context, 300),
+        height: _scaledRoomHeight(context, 216),
         itemCount: rooms.length,
         itemWidth: (width) => width < 520
             ? (width * 0.88).clamp(240, 340)
@@ -940,8 +1190,8 @@ class _CategoryStrip extends StatelessWidget {
   );
 }
 
-class _RoomControls extends StatefulWidget {
-  const _RoomControls({
+class _RoomSearch extends StatefulWidget {
+  const _RoomSearch({
     required this.state,
     required this.callbacks,
     required this.searchController,
@@ -951,10 +1201,10 @@ class _RoomControls extends StatefulWidget {
   final TextEditingController searchController;
 
   @override
-  State<_RoomControls> createState() => _RoomControlsState();
+  State<_RoomSearch> createState() => _RoomSearchState();
 }
 
-class _RoomControlsState extends State<_RoomControls> {
+class _RoomSearchState extends State<_RoomSearch> {
   Timer? _searchDebounce;
 
   HomeViewState get state => widget.state;
@@ -962,7 +1212,7 @@ class _RoomControlsState extends State<_RoomControls> {
   TextEditingController get searchController => widget.searchController;
 
   @override
-  void didUpdateWidget(covariant _RoomControls oldWidget) {
+  void didUpdateWidget(covariant _RoomSearch oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.searchController != searchController ||
         oldWidget.state.identity != state.identity) {
@@ -1001,8 +1251,7 @@ class _RoomControlsState extends State<_RoomControls> {
         state.selectedCategoryId.isNotEmpty || state.selectedLabelCount > 0;
     final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
     final desktop = AppBreakpoints.widthOf(context) >= 960 && scale <= 1.4;
-    final hasCategories = state.categories.isNotEmpty;
-    final search = Row(
+    return Row(
       children: [
         Expanded(
           child: AppSearchField(
@@ -1052,31 +1301,41 @@ class _RoomControlsState extends State<_RoomControls> {
         ),
       ],
     );
-    final categories = _CategoryStrip(state: state, callbacks: callbacks);
+  }
+}
+
+class _RoomControls extends StatelessWidget {
+  const _RoomControls({
+    required this.state,
+    required this.callbacks,
+    required this.searchController,
+  });
+
+  final HomeViewState state;
+  final HomeViewCallbacks callbacks;
+  final TextEditingController searchController;
+
+  @override
+  Widget build(BuildContext context) {
+    final header = _searchInHeader(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (desktop)
-          Row(
-            children: [
-              Expanded(
-                child: hasCategories
-                    ? categories
-                    : _SectionHeading(title: context.l10n.rooms),
-              ),
-              const SizedBox(width: 24),
-              SizedBox(width: 400, child: search),
-            ],
-          )
-        else ...[
+        if (!header)
           Align(
             alignment: Alignment.centerLeft,
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 520),
-              child: search,
+              child: _RoomSearch(
+                state: state,
+                callbacks: callbacks,
+                searchController: searchController,
+              ),
             ),
           ),
-          if (hasCategories) ...[const SizedBox(height: 8), categories],
+        if (state.categories.isNotEmpty) ...[
+          if (!header) const SizedBox(height: 8),
+          _CategoryStrip(state: state, callbacks: callbacks),
         ],
         if (state.pageCount > 1) ...[
           const SizedBox(height: 8),
@@ -1128,82 +1387,18 @@ class _RoomEmptyState extends StatelessWidget {
         ),
       );
     }
-    if (state.rooms.isEmpty) {
-      return AppPanelSurface(
-        borderRadius: BorderRadius.circular(18),
-        child: Stack(
-          children: [
-            const Positioned.fill(child: CinemaBackdrop(seed: '')),
-            const Positioned.fill(child: ColoredBox(color: Color(0xBC090911))),
-            ConstrainedBox(
-              constraints: BoxConstraints(
-                minHeight: (MediaQuery.sizeOf(context).height * 0.56).clamp(
-                  340.0,
-                  580.0,
-                ),
-              ),
-              child: Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 460),
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Icon(
-                          state.hasServer
-                              ? Icons.meeting_room_outlined
-                              : Icons.dns_rounded,
-                          size: 44,
-                          color: AppColors.primaryDark,
-                        ),
-                        const SizedBox(height: 14),
-                        Text(
-                          state.hasServer
-                              ? context.l10n.noRooms
-                              : context.l10n.addServerToStart,
-                          textAlign: TextAlign.center,
-                          style: theme.textTheme.titleLarge?.copyWith(
-                            fontWeight: FontWeight.w600,
-                            color: Colors.white,
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          state.hasServer
-                              ? context.l10n.filteredRoomsEmptyDescription
-                              : context.l10n.addServerDescription,
-                          textAlign: TextAlign.center,
-                          style: theme.textTheme.bodyMedium?.copyWith(
-                            color: Colors.white.withValues(alpha: 0.86),
-                          ),
-                        ),
-                        const SizedBox(height: 20),
-                        AppActionButton(
-                          onPressed: state.hasServer
-                              ? () => callbacks.refresh()
-                              : callbacks.openServerSettings,
-                          icon: state.hasServer
-                              ? Icons.refresh_rounded
-                              : Icons.add_link,
-                          label: state.hasServer
-                              ? context.l10n.refresh
-                              : context.l10n.addServer,
-                          style: state.hasServer
-                              ? AppActionButtonStyle.tonal
-                              : AppActionButtonStyle.filled,
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ],
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 54),
+      child: Center(
+        child: Text(
+          context.l10n.filteredRoomsEmptyDescription,
+          textAlign: TextAlign.center,
+          style: theme.textTheme.bodyLarge?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
         ),
-      );
-    }
-    return const SizedBox.shrink();
+      ),
+    );
   }
 }
 
@@ -1220,14 +1415,20 @@ class _RoomCard extends StatelessWidget {
   const _RoomCard({
     super.key,
     this.spotlight = false,
+    this.preview,
+    this.onUnavailable,
     this.artwork,
+    this.placeholder,
     required this.room,
     required this.state,
     required this.callbacks,
   });
   final SyncTvRoom room;
   final bool spotlight;
+  final SpotlightSession? preview;
+  final PreviewFailureCallback? onUnavailable;
   final SpotlightArtwork? artwork;
+  final Widget? placeholder;
   final HomeViewState state;
   final HomeViewCallbacks callbacks;
 
@@ -1243,9 +1444,10 @@ class _RoomCard extends StatelessWidget {
             room.canJoin ||
             room.discoveryAccess ==
                 client_enum.RoomDiscoveryAccess.ROOM_DISCOVERY_ACCESS_SIGN_IN);
-    return CinemaRoomCard(
+    Widget card(SpotlightArtwork? image) => CinemaRoomCard(
       spotlight: spotlight,
-      artwork: artwork,
+      artwork: image,
+      placeholder: placeholder,
       details: spotlight
           ? {
               if (room.category != null) room.category!.name.trim(),
@@ -1274,7 +1476,70 @@ class _RoomCard extends StatelessWidget {
       favoriteLoading: state.favoriteRoomIdsInFlight.contains(room.roomId),
       onLongPress: isOwner ? () => callbacks.deleteRoom(room) : null,
     );
+    final source = preview;
+    if (source == null) return card(artwork);
+    return RoomSpotlight(
+      key: ValueKey((
+        source.server,
+        source.generation ?? state.identity,
+        state.currentUser?.id,
+        room.roomId,
+        source.memberOnly ? 'member' : 'public',
+      )),
+      session: source,
+      onUnavailable: onUnavailable,
+      roomId: room.roomId,
+      builder: card,
+    );
   }
+}
+
+SpotlightSession? _previewSession(
+  HomeViewState state,
+  SyncTvRoom room, {
+  required bool memberPreview,
+}) {
+  final session = state.spotlightSession;
+  if (session == null ||
+      session.memberOnly ||
+      !state.hasServer ||
+      !state.isAccount ||
+      state.isLoading ||
+      state.loadError != null ||
+      !room.joined ||
+      !session.isCurrent()) {
+    return null;
+  }
+  final discovery = state.featuredRooms.followedBy(state.rooms);
+  final userId = state.currentUser?.id ?? '';
+  if (session.userId.isNotEmpty && session.userId != userId) {
+    return null;
+  }
+  final usePublic = canPreviewRoom(
+    roomId: room.roomId,
+    userId: userId,
+    discovery: discovery,
+    memberships: state.joinedRooms,
+  );
+  if (usePublic) return session;
+  final member = session.memberSession;
+  if (!memberPreview ||
+      member == null ||
+      !member.memberOnly ||
+      member.userId != userId ||
+      member.server != session.server ||
+      member.generation != session.generation ||
+      !member.isCurrent()) {
+    return null;
+  }
+  return canPreviewMemberRoom(
+        roomId: room.roomId,
+        userId: userId,
+        discovery: discovery,
+        memberships: state.joinedRooms,
+      )
+      ? member
+      : null;
 }
 
 class _HorizontalRoomRail extends StatefulWidget {

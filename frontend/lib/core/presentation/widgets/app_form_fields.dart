@@ -574,6 +574,7 @@ class AppSearchField extends StatelessWidget {
 
 class AppSlider extends StatelessWidget {
   final double value;
+  final double? secondaryTrackValue;
   final ValueChanged<double>? onChanged;
   final ValueChanged<double>? onChangeStart;
   final ValueChanged<double>? onChangeEnd;
@@ -590,6 +591,7 @@ class AppSlider extends StatelessWidget {
     super.key,
     required this.value,
     required this.onChanged,
+    this.secondaryTrackValue,
     this.onChangeStart,
     this.onChangeEnd,
     this.min = 0,
@@ -606,6 +608,7 @@ class AppSlider extends StatelessWidget {
   Widget build(BuildContext context) {
     return Slider(
       value: value,
+      secondaryTrackValue: secondaryTrackValue,
       min: min,
       max: max,
       divisions: divisions,

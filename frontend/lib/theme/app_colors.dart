@@ -18,10 +18,13 @@ abstract final class AppColors {
   static const Color warning = Color(0xFFF59E0B);
   static const Color warningDeep = Color(0xFFB45309);
 
-  /// Violet accents shared by the theme and fixed-color surfaces.
-  static const Color primary = Color(0xFF644793);
-  static const Color primaryDark = Color(0xFFCDB9ED);
-  static const Color secondary = Color(0xFF5E576B);
+  /// Violet's red is reserved for the mark, progress and small accents.
+  static const Color primary = Color(0xFFC5102B);
+  static const Color primaryDark = Color(0xFFFF4556);
+  static const Color secondary = Color(0xFF525252);
+
+  static Color brand(Brightness brightness) =>
+      brightness == Brightness.dark ? primaryDark : primary;
 
   /// Destructive and error accents outside `colorScheme.error` contexts
   /// (brand-adjacent danger badges, overlay chips).
@@ -30,12 +33,12 @@ abstract final class AppColors {
   /// Accent used by the video-player overlay kit (route and quality
   /// selection on the dark scrubber surface). Distinct from the app
   /// primary so player controls stay readable over video.
-  static const Color playerAccent = Color(0xFF8967C2);
-  static const Color playerAccentSoft = primaryDark;
+  static const Color playerAccent = Color(0xFFF4253D);
+  static const Color playerAccentSoft = Color(0xFFFF7581);
 
   /// The dark translucent surface the player overlay kit paints on.
-  static const Color playerScrim = Color(0xF218171D);
-  static const Color playerSurface = Color(0xFF24222B);
+  static const Color playerScrim = Color(0xF2141414);
+  static const Color playerSurface = Color(0xFF202020);
 
   /// Media provider brand accents (single source used by
   /// `media_provider_brand.dart` and any badge or icon that needs to match

@@ -1,4 +1,5 @@
 import 'package:synctv_app/contracts/synctv_models.dart';
+import 'package:synctv_app/features/room/domain/playback_mode_config.dart';
 
 class PlaybackSyncTarget {
   final double positionSeconds;
@@ -43,13 +44,42 @@ bool shouldAutoSeekToPlaybackSyncTarget({
       driftThresholdSeconds;
 }
 
+/// A second cold seek discards data loaded for the first one. Once the
+/// target and a second of playback at the room rate fit in the same range,
+/// we can catch up without another round trip. A player with sparse or
+/// missing buffer reports still gets a bounded retry when it can play.
+bool shouldDeferPlaybackDrift({
+  required bool isBuffering,
+  required Duration? sinceSeek,
+  required double targetSeconds,
+  required double playbackRate,
+  required Iterable<(Duration, Duration)> buffered,
+}) {
+  if (isBuffering) return true;
+  // Skip up to two cold one-second snapshots, but allow the third even
+  // when the browser never reported a usable buffered range.
+  if (sinceSeek == null || sinceSeek >= const Duration(milliseconds: 2600)) {
+    return false;
+  }
+  if (sinceSeek < const Duration(milliseconds: 750)) return true;
+  final target = targetSeconds * Duration.millisecondsPerSecond;
+  final through = target + playbackRate * Duration.millisecondsPerSecond;
+  return !buffered.any(
+    (range) =>
+        range.$1.inMilliseconds <= target && range.$2.inMilliseconds >= through,
+  );
+}
+
 /// A periodic snapshot can arrive between Safari's seeking and seeked events.
 /// Do not let it overwrite the gesture or WebKit's transient pause.
 bool canDriveRoomPlayer({
   required bool nativeInteractionPending,
   required bool explicit,
   required bool newRoomCommand,
-}) => !nativeInteractionPending || explicit || newRoomCommand;
+  bool awaitingRoomClock = false,
+}) =>
+    explicit ||
+    (!awaitingRoomClock && (!nativeInteractionPending || newRoomCommand));
 
 bool roomPlaybackCommandChanged({
   required SyncTvPlaybackStatus? previous,
@@ -85,6 +115,32 @@ bool roomPositionJumped({
     if (elapsed > 0) expected += elapsed / 1000 * previous.playbackRate;
   }
   return (next.currentTime - expected).abs() >= driftThresholdSeconds;
+}
+
+/// While paused the clock never catches up on its own. A new position
+/// command should move the viewer even inside the automatic drift tolerance.
+bool shouldFollowRoomSeek({
+  required SyncTvPlaybackStatus? previous,
+  required SyncTvPlaybackStatus next,
+  required PlaybackModeConfig config,
+  required bool deferDriftSeek,
+  required bool nativeInteractionPending,
+  bool recoveredRoomClock = false,
+}) {
+  if (config.freeModeEnabled) return false;
+  // An offline viewer may have missed a pause or a short scrub. Reconcile
+  // the first paused snapshot against the actual player, even if the room
+  // position itself did not change during the outage.
+  if (recoveredRoomClock && !next.isPlaying && !nativeInteractionPending) {
+    return true;
+  }
+  // Pause and scrub can be coalesced into one update before it arrives.
+  return (deferDriftSeek || nativeInteractionPending || !next.isPlaying) &&
+      roomPositionJumped(
+        previous: previous,
+        next: next,
+        driftThresholdSeconds: config.manualSeekDriftThresholdSeconds,
+      );
 }
 
 /// Only a real browser position can confirm that the startup hint worked.

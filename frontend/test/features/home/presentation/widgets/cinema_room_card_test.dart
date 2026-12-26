@@ -1,5 +1,8 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synctv_app/l10n/l10n.dart';
 import 'package:synctv_app/src/generated/proto/client.pbenum.dart'
@@ -58,6 +61,91 @@ CinemaRoomCard _card({
 }
 
 void main() {
+  testWidgets(
+    'phone artwork keeps a wide frame above the action and drops it immediately',
+    (tester) async {
+      final recorder = ui.PictureRecorder();
+      ui.Canvas(recorder);
+      final picture = recorder.endRecording();
+      final image = picture.toImageSync(160, 90);
+      picture.dispose();
+      addTearDown(image.dispose);
+      Widget spotlight({required bool active}) => _app(
+        CinemaRoomCard(
+          spotlight: true,
+          roomName: 'Cinema',
+          joined: true,
+          onlineMemberCount: 1,
+          onlineGuestCount: 0,
+          artwork: active ? (image: image, sourceLabel: 'Video frame') : null,
+          placeholder: const ColoredBox(color: Colors.black),
+          onTap: () {},
+        ),
+        height: 540,
+      );
+      await tester.pumpWidget(spotlight(active: true));
+      final frame = find.byWidgetPredicate(
+        (widget) => widget is RawImage && widget.image == image,
+      );
+      expect(tester.getSize(frame), const Size.square(340));
+      expect(
+        tester.getRect(frame).bottom,
+        lessThan(tester.getRect(find.byType(AppOverlayActionButton)).top),
+      );
+      expect(find.text('Video frame'), findsOneWidget);
+      await tester.pumpWidget(spotlight(active: false));
+      expect(frame, findsNothing);
+      expect(find.text('Video frame'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('the focused card and favorite can be activated independently', (
+    tester,
+  ) async {
+    var opens = 0;
+    var stars = 0;
+    await tester.pumpWidget(
+      _app(
+        _card(
+          joined: true,
+          onTap: () => opens++,
+          onFavoritePressed: () => stars++,
+        ),
+        height: 216,
+      ),
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(opens, 1);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(stars, 1);
+    expect(opens, 1);
+  });
+
+  testWidgets(
+    'a blocked creator warning clears the title on a short, large-print card',
+    (tester) async {
+      await tester.pumpWidget(
+        _app(
+          _card(creatorBlocked: true, description: 'A long description'),
+          textScale: 2,
+          height: 196,
+        ),
+      );
+      final warning = tester.getRect(find.text('Blocked creator'));
+      final title = tester.getRect(find.text('Open cinema'));
+      expect(warning.bottom, lessThan(title.top));
+      expect(find.text('Online: 7'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('cards retain actions and content at large text sizes', (
     tester,
   ) async {

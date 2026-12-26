@@ -161,6 +161,20 @@ void main() {
     expect(player.ops, ['pause', 'seek:60000']);
   });
 
+  test('repeated past-end pushes settle once and replay still seeks', () async {
+    final player = _FakeSyncPlayer(
+      isPlaying: true,
+      duration: const Duration(microseconds: 360928125),
+    );
+    for (var i = 0; i < 5; i++) {
+      await run(player, status(currentTime: 400));
+    }
+    expect(player.ops, ['pause', 'seek:360928']);
+    expect(player.position, player.duration);
+    await run(player, status(currentTime: 0));
+    expect(player.ops.sublist(2), ['seek:0', 'play']);
+  });
+
   test('forced seeks respect the tighter manual drift threshold', () async {
     final player = _FakeSyncPlayer(
       isPlaying: true,
@@ -196,6 +210,88 @@ void main() {
       await run(player, status(), deferAutoSeek: true, forceSeek: true);
       await run(player, status(isPlaying: false), deferAutoSeek: true);
       expect(player.ops, ['seek:10000', 'pause']);
+    },
+  );
+
+  test('cold retries wait for continuous buffer at the requested rate', () {
+    const before = Duration(seconds: 9);
+    const gap = Duration(milliseconds: 10800);
+    const end = Duration(milliseconds: 11500);
+    const full = [(before, end)];
+    bool defer({
+      int? elapsed = 1000,
+      bool buffering = false,
+      double rate = 1.5,
+      List<(Duration, Duration)> ranges = full,
+    }) => shouldDeferPlaybackDrift(
+      isBuffering: buffering,
+      sinceSeek: elapsed == null ? null : Duration(milliseconds: elapsed),
+      targetSeconds: 10,
+      playbackRate: rate,
+      buffered: ranges,
+    );
+
+    expect(defer(elapsed: 100), isTrue);
+    expect(defer(), isFalse);
+    expect(defer(rate: 2), isTrue);
+    expect(defer(buffering: true), isTrue);
+    expect(
+      defer(ranges: [(before, gap), (end, const Duration(seconds: 20))]),
+      isTrue,
+    );
+    expect(defer(elapsed: 2500, ranges: []), isTrue);
+    expect(defer(elapsed: 2600, ranges: []), isFalse);
+    // New controller or first snapshot on a reconnected room.
+    expect(defer(elapsed: null, ranges: []), isFalse);
+  });
+
+  test(
+    'slow playback bounds corrections and accepts a new distant seek',
+    () async {
+      final player = _FakeSyncPlayer(isPlaying: true);
+      int? lastSeek;
+      var command = status().copyWith(version: 1);
+      Future<void> push(int second, SyncTvPlaybackStatus next) async {
+        final deferred = shouldDeferPlaybackDrift(
+          isBuffering: false,
+          sinceSeek: lastSeek == null
+              ? null
+              : Duration(seconds: second - lastSeek!),
+          targetSeconds: next.currentTime,
+          playbackRate: next.playbackRate,
+          buffered: const [(Duration.zero, Duration(seconds: 2))],
+        );
+        final force = shouldFollowRoomSeek(
+          previous: command,
+          next: next,
+          config: PlaybackModeConfig.defaults,
+          deferDriftSeek: deferred,
+          nativeInteractionPending: false,
+        );
+        command = next;
+        final count = player.ops.length;
+        await run(player, next, forceSeek: force, deferAutoSeek: deferred);
+        if (player.ops.skip(count).any((op) => op.startsWith('seek:'))) {
+          lastSeek = second;
+        }
+      }
+
+      for (var i = 0; i <= 4; i++) {
+        await push(i, command.copyWith(currentTime: 10.0 + 2 * i));
+      }
+      expect(player.ops, ['seek:10000', 'seek:16000']);
+      await push(
+        5,
+        command.copyWith(
+          currentTime: 178,
+          version: 2,
+          clientOperationId: 'jump',
+        ),
+      );
+      await push(6, command);
+      expect(player.ops, ['seek:10000', 'seek:16000', 'seek:178000']);
+      await push(7, command.copyWith(isPlaying: false, playbackRate: 1.5));
+      expect(player.ops.sublist(3), ['speed:1.5', 'pause']);
     },
   );
 
@@ -265,6 +361,62 @@ void main() {
       pending = false;
       await push(previous);
       expect(player.ops.sublist(5), ['seek:10000', 'play']);
+    },
+  );
+
+  test(
+    'an outage holds stale timer corrections until a fresh room clock',
+    () async {
+      final player = _FakeSyncPlayer(
+        isPlaying: true,
+        position: const Duration(milliseconds: 81500),
+      );
+      bool canDrive({required bool waiting, bool explicit = false}) =>
+          canDriveRoomPlayer(
+            nativeInteractionPending: false,
+            explicit: explicit,
+            newRoomCommand: false,
+            awaitingRoomClock: waiting,
+          );
+      expect(canDrive(waiting: true, explicit: true), isTrue);
+      final stale = status(currentTime: 90, playbackRate: 2);
+      await run(
+        player,
+        stale,
+        isCurrentSyncOverride: () => canDrive(waiting: true),
+      );
+      expect(player.ops, isEmpty);
+
+      final paused = status(
+        isPlaying: false,
+        currentTime: 81.05,
+        playbackRate: 1.5,
+      );
+      bool follow({
+        bool recovered = true,
+        bool free = false,
+        bool gesture = false,
+      }) => shouldFollowRoomSeek(
+        previous: stale,
+        next: paused,
+        config: PlaybackModeConfig(freeModeEnabled: free),
+        deferDriftSeek: false,
+        nativeInteractionPending: gesture,
+        recoveredRoomClock: recovered,
+      );
+      expect(follow(free: true), isFalse);
+      expect(follow(gesture: true), isFalse);
+      expect(follow(recovered: false), isFalse);
+      await run(
+        player,
+        paused,
+        forceSeek: follow(),
+        isCurrentSyncOverride: () => canDrive(waiting: false),
+      );
+      await run(player, paused);
+      expect(player.ops, ['speed:1.5', 'pause', 'seek:81050']);
+      await run(player, paused.copyWith(isPlaying: true));
+      expect(player.ops.last, 'play');
     },
   );
 
@@ -342,6 +494,98 @@ void main() {
       isFalse,
     );
     expect(jumped(rewind, rewind), isFalse);
+  });
+
+  test(
+    'paused remote seeks use the manual threshold once per command',
+    () async {
+      final player = _FakeSyncPlayer(
+        position: const Duration(milliseconds: 80300),
+      );
+      var previous = status(
+        isPlaying: false,
+        currentTime: 80.30,
+      ).copyWith(version: 1, playingMediaId: 'episode');
+      bool follow(SyncTvPlaybackStatus next, {bool free = false}) =>
+          shouldFollowRoomSeek(
+            previous: previous,
+            next: next,
+            config: PlaybackModeConfig(freeModeEnabled: free),
+            deferDriftSeek: false,
+            nativeInteractionPending: false,
+          );
+
+      final forward = previous.copyWith(
+        version: 2,
+        currentTime: 81.05,
+        clientOperationId: 'forward',
+      );
+      expect(follow(forward, free: true), isFalse);
+      expect(follow(forward.copyWith(playingMediaId: 'other')), isFalse);
+      expect(follow(forward.copyWith(currentTime: 80.45)), isFalse);
+      expect(
+        follow(forward.copyWith(currentTime: 80.30, playbackRate: 1.5)),
+        isFalse,
+      );
+      expect(follow(forward.copyWith(isPlaying: true)), isFalse);
+      await run(player, forward, forceSeek: follow(forward));
+      expect(player.ops, ['seek:81050']);
+      previous = forward;
+      expect(follow(forward.copyWith(currentTime: 81.65)), isFalse);
+      final backward = forward.copyWith(
+        version: 3,
+        currentTime: 80.45,
+        clientOperationId: 'backward',
+      );
+      await run(player, backward, forceSeek: follow(backward));
+      expect(player.ops, ['seek:81050', 'seek:80450']);
+      expect(player.isPlaying, isFalse);
+    },
+  );
+
+  test(
+    'a combined pause and small jump aligns both sides of an outage',
+    () async {
+      final before = status(currentTime: 80.30).copyWith(version: 1);
+      final paused = before.copyWith(
+        isPlaying: false,
+        currentTime: 81.05,
+        version: 2,
+      );
+      for (final recovered in [false, true]) {
+        final player = _FakeSyncPlayer(
+          isPlaying: true,
+          position: const Duration(milliseconds: 80300),
+        );
+        final follow = shouldFollowRoomSeek(
+          previous: before,
+          next: paused,
+          config: PlaybackModeConfig.defaults,
+          deferDriftSeek: false,
+          nativeInteractionPending: false,
+          recoveredRoomClock: recovered,
+        );
+        await run(player, paused, forceSeek: follow);
+        await run(player, paused);
+        expect(player.ops, ['pause', 'seek:81050']);
+      }
+    },
+  );
+
+  test('playing viewers keep drift tolerance outside waits and gestures', () {
+    final previous = status(currentTime: 12).copyWith(version: 1);
+    final next = previous.copyWith(currentTime: 12.75, version: 2);
+    bool follow({bool waiting = false, bool gesture = false}) =>
+        shouldFollowRoomSeek(
+          previous: previous,
+          next: next,
+          config: PlaybackModeConfig.defaults,
+          deferDriftSeek: waiting,
+          nativeInteractionPending: gesture,
+        );
+    expect(follow(), isFalse);
+    expect(follow(waiting: true), isTrue);
+    expect(follow(gesture: true), isTrue);
   });
 
   test('free mode never auto-seeks but honors explicit forced seeks', () async {

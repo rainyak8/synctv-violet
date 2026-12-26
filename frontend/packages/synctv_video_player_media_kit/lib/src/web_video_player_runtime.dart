@@ -3,6 +3,7 @@ import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 import 'dart:ui_web' as ui_web;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
@@ -16,6 +17,16 @@ import 'web_video_fullscreen.dart';
 import 'web_video_playback_controller.dart';
 
 const bool usesPlatformWebVideoPlayerRuntime = true;
+
+// Only the bitrate-limited variants can afford a longer rewind window.
+// At the HD peak of 2.2 Mbps, 210 seconds holds at most ~58 MB of media.
+@visibleForTesting
+int renditionRewindSeconds(double? memoryGiB) => switch (memoryGiB ?? 4) {
+  >= 8 => 210,
+  <= 2 => 24,
+  _ => 60,
+};
+
 bool get browserPictureInPictureAvailable =>
     web.document.has('pictureInPictureEnabled') &&
     web.document.pictureInPictureEnabled &&
@@ -79,6 +90,9 @@ class WebVideoPlayerRuntime
     integrity: 'sha256-z8cMyen8Y9BxkZ4IdnCrx2DI/RvIibiFiAJuTSIZO74=',
     globalName: 'Hls',
   );
+  static final _renditionPath = RegExp(
+    r'^/api/violet-mkv/v1/(adaptive|smooth|hd)\.m3u8/api/playback-providers/',
+  );
   static const _dashBundle = WebEngineBundle(
     path: 'playback/dash-5.3.0.min.js',
     integrity: 'sha256-39n1yw49U3LT5e7HCb3aZE8hw4GvSgG+L3piQ50B49s=',
@@ -113,10 +127,13 @@ class WebVideoPlayerRuntime
   String? _nativeRetry;
   WebPlaybackEngine? _engineKind;
   bool _mkvHls = false;
+  void Function()? _onAdaptiveSeek;
   bool _sharpeningEnabled = true;
   web.SVGSVGElement? _sharpeningSvg;
   bool _initialized = false;
   bool _buffering = false;
+  final _bufferSampleAge = Stopwatch();
+  List<DurationRange> _lastBuffered = const [];
   bool _disposed = false;
   int _mediaGeneration = 0;
   Timer? _initializationTimeoutTimer;
@@ -238,17 +255,16 @@ class WebVideoPlayerRuntime
     final hint = media.extras?['formatHint'] as String?;
     final isLive = media.extras?['isLive'] == 'true';
     final start = media.extras?['startSeconds'];
+    // Media fragments are local to the element, outside the signed query.
+    final fragment =
+        !isLive &&
+            !uri.hasFragment &&
+            start is num &&
+            start.isFinite &&
+            start >= 0.001
+        ? '#t=${start.toStringAsFixed(3)}'
+        : '';
     Future<void> openFile(String format) async {
-      // A media fragment is local to the video element. Append it verbatim
-      // so the signed query remains unchanged. Room sync still corrects
-      // players that ignore it and commands received while opening.
-      final positioned =
-          !isLive &&
-          !uri.hasFragment &&
-          start is num &&
-          start.isFinite &&
-          start >= 0.001;
-      final fragment = positioned ? '#t=${start.toStringAsFixed(3)}' : '';
       final local = !isLive && !uri.hasFragment && !isMobileAppleWebKit
           ? await _openReader(resolvedUri, format, generation)
           : null;
@@ -289,7 +305,11 @@ class WebVideoPlayerRuntime
       case WebPlaybackEngine.progressive:
         await openFile(hint?.trim().toLowerCase() ?? '');
       case WebPlaybackEngine.nativeHls:
-        _openNative(resolvedUri);
+        _openNative(
+          uri.path.contains('/api/violet-mkv/v1/')
+              ? '$resolvedUri$fragment'
+              : resolvedUri,
+        );
       case WebPlaybackEngine.hlsJs:
         final hint = _mkvHls && !isLive && start is double ? start : null;
         if (await _openHls(resolvedUri, generation, hint)) {
@@ -453,12 +473,22 @@ class WebVideoPlayerRuntime
         message: 'HLS.js cannot initialize in this browser.',
       );
     }
+    final rendition = _renditionPath.firstMatch(Uri.parse(uri).path)?[1];
+    final rewindSeconds = rendition == null
+        ? 24
+        : renditionRewindSeconds(
+            web.window.navigator
+                .getProperty<JSNumber?>('deviceMemory'.toJS)
+                ?.toDartDouble,
+          );
     final config = <String, Object?>{
       'enableWorker': true,
       'lowLatencyMode': !_mkvHls,
-      'backBufferLength': _mkvHls ? 24 : 60,
+      'backBufferLength': _mkvHls ? rewindSeconds : 60,
       if (_mkvHls) ...{
         'startPosition': ?startSeconds,
+        // A cold seek may start in the last few frames of the first segment.
+        if (rendition == 'adaptive') 'startLevel': 0,
         'maxBufferLength': 60,
         'maxMaxBufferLength': 90,
         // hls.js uses this byte target to extend the 60s buffer up to 90s.
@@ -513,6 +543,12 @@ class WebVideoPlayerRuntime
         _asObject(data)?.getProperty<JSAny?>('response'.toJS),
         'code',
       );
+      // A rendition already had hls.js's internal retries. Let the room
+      // player restore the original once, without a second retry loop here.
+      if (rendition != null) {
+        _reportHlsFatal(data, statusCode: statusCode);
+        return;
+      }
       switch (fatalErrorPolicy.handle(
         type: _readString(data, 'type'),
         statusCode: statusCode,
@@ -533,11 +569,46 @@ class WebVideoPlayerRuntime
           _reportHlsFatal(data, statusCode: statusCode);
       }
     });
-    _bindEngineEvent(
-      hls,
-      events.getProperty<JSAny>('MANIFEST_PARSED'.toJS),
-      (_, _) => _refreshHlsTracks(),
-    );
+    // A single fast response (especially a cache hit) is a poor bandwidth
+    // estimate. Let the player append a full follow-up segment before it
+    // starts paying the higher decode and transfer cost of HD.
+    final adaptive = rendition == 'adaptive';
+    var bufferedSegments = 0;
+    _bindEngineEvent(hls, events.getProperty<JSAny>('MANIFEST_PARSED'.toJS), (
+      _,
+      _,
+    ) {
+      if (adaptive && bufferedSegments < 2) {
+        hls.setProperty('autoLevelCapping'.toJS, 0.toJS);
+      }
+      _refreshHlsTracks();
+    });
+    if (adaptive) {
+      _onAdaptiveSeek = () {
+        if (_readBool(hls, 'autoLevelEnabled') != true) return;
+        final position = _video.currentTime;
+        final ranges = _video.buffered;
+        for (var i = 0; i < ranges.length; i++) {
+          if (ranges.start(i) <= position && position < ranges.end(i)) return;
+        }
+        // A distant seek discards the buffer in front of the playhead.
+        // Capping alone leaves hls.js's previous HD choice queued.
+        bufferedSegments = 0;
+        hls.setProperty('autoLevelCapping'.toJS, 0.toJS);
+        hls.setProperty('nextAutoLevel'.toJS, 0.toJS);
+      };
+      _bindEngineEvent(hls, events.getProperty<JSAny>('FRAG_BUFFERED'.toJS), (
+        _,
+        data,
+      ) {
+        if (bufferedSegments >= 2) return;
+        final frag = _asObject(data)?.getProperty<JSAny?>('frag'.toJS);
+        if (_readString(frag, 'type') != 'main') return;
+        if (++bufferedSegments == 2) {
+          hls.setProperty('autoLevelCapping'.toJS, (-1).toJS);
+        }
+      });
+    }
     _bindEngineEvent(hls, events.getProperty<JSAny>('LEVEL_SWITCHED'.toJS), (
       _,
       data,
@@ -732,9 +803,16 @@ class WebVideoPlayerRuntime
     void Function(JSAny? event, JSAny? data) callback, {
     bool singleArgument = false,
   }) {
+    final generation = _mediaGeneration;
+    void dispatch(JSAny? event, JSAny? data) {
+      if (_isCurrentMediaGeneration(generation) && identical(_engine, engine)) {
+        callback(event, data);
+      }
+    }
+
     final jsCallback = singleArgument
-        ? ((JSAny? data) => callback(null, data)).toJS
-        : callback.toJS;
+        ? ((JSAny? data) => dispatch(null, data)).toJS
+        : dispatch.toJS;
     _engineCallbacks.add(jsCallback);
     engine.callMethod<JSAny?>('on'.toJS, eventName, jsCallback);
   }
@@ -1100,10 +1178,16 @@ class WebVideoPlayerRuntime
         _setBuffering(false);
       }),
       _video.onCanPlayThrough.listen((_) => _setBuffering(false)),
-      _video.onPlaying.listen((_) => _setBuffering(false)),
+      _video.onPlaying.listen((_) {
+        _setBuffering(false);
+        _sendBufferingRanges();
+      }),
+      // MediaSource can append fragments without a media progress event.
+      _video.onTimeUpdate.listen((_) => _sampleBufferingRanges()),
       // A progressive seek may start a new byte range before "waiting"
       // fires. Defer clock corrections while that request is outstanding.
       _video.onSeeking.listen((_) {
+        _onAdaptiveSeek?.call();
         if (_engineKind == WebPlaybackEngine.progressive &&
             _initialized &&
             _video.seeking &&
@@ -1122,6 +1206,7 @@ class WebVideoPlayerRuntime
           .forTarget(_video)
           .listen((_) {
             if (_directMonitor != null) _directProgress++;
+            _sampleBufferingRanges();
           }),
       _video.onWaiting.listen((_) {
         _setBuffering(true);
@@ -1254,25 +1339,38 @@ class WebVideoPlayerRuntime
     );
   }
 
+  void _sampleBufferingRanges() {
+    if (_bufferSampleAge.isRunning &&
+        _bufferSampleAge.elapsedMilliseconds < 750) {
+      return;
+    }
+    _sendBufferingRanges();
+  }
+
   void _sendBufferingRanges() {
-    if (_disposed) return;
+    if (_disposed || !_initialized) return;
+    _bufferSampleAge
+      ..reset()
+      ..start();
+    final buffered = _video.buffered;
     final ranges = <DurationRange>[];
-    for (var index = 0; index < _video.buffered.length; index++) {
+    for (var index = 0; index < buffered.length; index++) {
       ranges.add(
         DurationRange(
           Duration(
             milliseconds:
-                (_video.buffered.start(index) * Duration.millisecondsPerSecond)
+                (buffered.start(index) * Duration.millisecondsPerSecond)
                     .round(),
           ),
           Duration(
-            milliseconds:
-                (_video.buffered.end(index) * Duration.millisecondsPerSecond)
-                    .round(),
+            milliseconds: (buffered.end(index) * Duration.millisecondsPerSecond)
+                .round(),
           ),
         ),
       );
     }
+    if (listEquals(ranges, _lastBuffered)) return;
+    _lastBuffered = ranges;
     _sendEvent(
       VideoEvent(eventType: VideoEventType.bufferingUpdate, buffered: ranges),
     );
@@ -1455,6 +1553,8 @@ class WebVideoPlayerRuntime
     _initializationTimeoutTimer?.cancel();
     _initializationTimeoutTimer = null;
     _buffering = false;
+    _bufferSampleAge.stop();
+    _lastBuffered = const [];
     _tracks = const [];
     _audioTracks = const [];
     _dashRepresentationIds.clear();
@@ -1472,6 +1572,7 @@ class WebVideoPlayerRuntime
     _engine = null;
     _engineKind = null;
     _mkvHls = false;
+    _onAdaptiveSeek = null;
     _updateSharpening();
     _engineCallbacks.clear();
     if (engine != null) {

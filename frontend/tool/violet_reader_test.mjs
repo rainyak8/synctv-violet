@@ -36,11 +36,11 @@ function setup(t, alter = () => {}, flags = {}) {
   };
   runInNewContext(script, {
     window, navigator: {serviceWorker, connection: {saveData: flags.saveData}},
-    location: {origin}, fetch, crypto, performance, URL, MessageChannel,
+    location: {origin}, fetch, crypto, performance: flags.clock || performance, URL, MessageChannel,
     AbortController, AbortSignal, clearTimeout, setTimeout,
   });
   async function open(url = direct, format = 'mp4', signal) {
-    const session = await window.VioletReader.open(url, format, video, signal);
+    const session = await window.VioletReader.open(url, format, flags.video || video, signal);
     if (session) t.after(() => session.dispose());
     return session;
   }
@@ -67,6 +67,10 @@ function setup(t, alter = () => {}, flags = {}) {
         }
       };
       listen({source, ports: [port2], data: {id, range, method, type: 'violet-reader-fetch'}});
+      if (flags.advance) {
+        const receive = port2.onmessage;
+        port2.onmessage = event => { receive(event); flags.advance(); };
+      }
       port1.postMessage({type: 'pull'});
     });
   }
@@ -176,4 +180,86 @@ test('disposing during negotiation aborts the pending request', async t => {
     cancel.abort();
   }));
   assert.equal(await open(direct, 'webm', cancel.signal), null);
+});
+
+test('signed MP4 cold seek streams at the aligned byte and reuses the upstream response', async t => {
+  const {open, read, requests} = setup(t);
+  const session = await open(signed);
+  const start = block * 36 + 71;
+  const result = await read(session, 'bytes=' + start + '-');
+  assert.deepEqual(result.body, movie.subarray(start));
+  assert.deepEqual(requests.map(r => r.init.headers.Range), ['bytes=0-', 'bytes=' + block * 36 + '-']);
+  assert.equal(session.stats().peak, 1);
+  const again = await read(session, 'bytes=' + start + '-');
+  assert.deepEqual(again.body, result.body);
+  assert.equal(requests.at(-1).init.headers.Range, 'bytes=' + start + '-' + start);
+});
+
+test('explicit small requests stay bounded on the signed proxy', async t => {
+  const {open, read, requests} = setup(t);
+  const session = await open(signed);
+  const start = block * 40 + 8;
+  const result = await read(session, 'bytes=' + start + '-' + (start + 65535));
+  assert.deepEqual(result.body, movie.subarray(start, start + 65536));
+  assert.equal(requests.at(-1).init.headers.Range, 'bytes=' + block * 40 + '-' + (block * 43 - 1));
+});
+
+
+test('only a sustained playback deficit probes a second lane and a late helper is cancelled', async t => {
+  for (const mode of ['slow', 'buffered', 'fast', 'paused', 'seeking', 'busy', 'denied', 'changed', 'retryAfter']) {
+    let now = 100;
+    const media = {...video, duration: 6, playbackRate: 1.5, paused: mode === 'paused',
+      seeking: mode === 'seeking', currentTime: 1,
+      buffered: {length: 1, start: () => 0, end: () => mode === 'buffered' ? 5 : 1.5}};
+    let release;
+    const {open, read, requests} = setup(t, (row, n, signal) => {
+      if (n === 1) return;
+      if (n > 2) {
+        if (mode === 'busy') { row.status = 503; return; }
+        if (mode === 'denied') { row.status = 403; return; }
+        if (mode === 'changed') { row.headers.ETag = '"replaced"'; return; }
+        if (mode === 'retryAfter') {
+          row.headers['Retry-After'] = '30';
+          row.status = 503;
+          return;
+        }
+        // Model an eager proxy which has not finished assembling the helper.
+        return new Promise((_, reject) => signal.addEventListener('abort', () => reject(Error('cancelled'))));
+      }
+      const bytes = row.body;
+      let offset = 0;
+      row.body = new ReadableStream({
+        start(controller) {
+          release = () => {
+            if (offset >= bytes.length) return;
+            now += mode === 'fast' ? 5 : 85;
+            controller.enqueue(bytes.subarray(offset, offset + block));
+            offset += block;
+            if (offset >= bytes.length) controller.close();
+          };
+
+        },
+      });
+    }, {clock: {now: () => now}, video: media, advance: () => release?.()});
+    const session = await open(signed);
+    const start = block * 32;
+    const result = await read(session, 'bytes=' + start + '-');
+    if (['denied', 'changed', 'retryAfter'].includes(mode)) {
+      assert.equal(result.end, 'error', mode);
+      assert.equal(session.stats().cachedBlocks, 0);
+      assert.equal(requests.length, 3);
+      continue;
+    }
+    assert.deepEqual(result.body, movie.subarray(start));
+    assert.equal(session.stats().peak, ['slow', 'busy'].includes(mode) ? 2 : 1, mode);
+    assert.equal(requests[1].init.headers.Range, 'bytes=' + start + '-');
+    if (mode === 'slow' || mode === 'busy') {
+      assert.equal(requests.length, 3);
+      assert.equal(session.stats().parallel, 'shared');
+      assert(requests[2].init.signal.aborted);
+      assert.match(requests[2].init.headers.Range, /^bytes=\d+-\d+$/);
+    } else {
+      assert.equal(requests.length, 2);
+    }
+  }
 });

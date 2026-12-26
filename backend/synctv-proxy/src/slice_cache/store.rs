@@ -9,6 +9,7 @@
 //! behavior.
 
 mod full_response;
+mod read_ahead;
 mod window;
 
 use std::collections::BinaryHeap;
@@ -90,14 +91,15 @@ const META_RETENTION_TARGET_DIVISOR: usize = 2;
 /// header timeout.
 const BACKGROUND_REVALIDATION_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Whether `current` names a different resource than `previous`. Two present
-/// validators of the same kind decide; one that appears or disappears does not.
+/// HEAD may omit validators. A transition from a timestamp to a tag does
+/// not establish that the old slices belong to the newly tagged entity.
 fn validators_changed(
     previous: &(Option<String>, Option<String>),
     current: &(Option<String>, Option<String>),
 ) -> bool {
     match (&previous.0, &current.0) {
         (Some(previous), Some(current)) => previous != current,
+        (None, Some(_)) => previous.1.is_some(),
         (None, None) => match (&previous.1, &current.1) {
             (Some(previous), Some(current)) => previous != current,
             _ => false,
@@ -117,6 +119,7 @@ struct SliceRangeRequest {
 struct SliceResponseContext<'a> {
     meta_key: &'a str,
     key: &'a str,
+    requested_validators: Option<(Option<String>, Option<String>)>,
     slice_index: u64,
     known_total_size: Option<u64>,
     range_start: u64,
@@ -204,6 +207,7 @@ pub struct SliceCache {
     pub(super) meta: Arc<dashmap::DashMap<String, CachedResourceMeta>>,
     /// Keys currently being updated (STALE/UPDATING support).
     updating_keys: Arc<dashmap::DashSet<String>>,
+    read_ahead: read_ahead::ReadAhead,
     /// Counter for periodic stale lock cleanup.
     lock_ops: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -439,6 +443,7 @@ impl SliceCache {
             locks: Arc::new(dashmap::DashMap::new()),
             meta: Arc::new(dashmap::DashMap::new()),
             updating_keys: Arc::new(dashmap::DashSet::new()),
+            read_ahead: read_ahead::ReadAhead::default(),
             lock_ops: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -500,6 +505,7 @@ impl SliceCache {
 
     /// Remove every cached body/slice entry and clear in-memory metadata.
     pub async fn purge_all(&self) -> SliceCachePurgeResult {
+        self.read_ahead.clear();
         let freed_bytes = self.backend.current_size();
         let keys = self.backend.keys().await;
         let removed_entries = u64::try_from(keys.len()).unwrap_or(u64::MAX);
@@ -869,6 +875,22 @@ impl SliceCache {
 
         if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
             Self::drain_not_modified_body(resp, request_control).await?;
+            let lock = self.resource_meta_lock(meta_key);
+            let guard = run_with_proxy_cancellation(
+                "slice revalidation metadata lock",
+                request_control,
+                lock.lock(),
+            )
+            .await?;
+            if let Some(previous) = validators {
+                anyhow::ensure!(
+                    self.resource_validators(meta_key)
+                        .is_some_and(|(tag, date)| {
+                            tag == previous.etag && date == previous.last_modified
+                        }),
+                    "Resource changed while revalidating slice"
+                );
+            }
             if validators.is_some()
                 && let Some(existing) = self.backend.get(key).await
                 && let Some(total_size) = effective_total_size
@@ -882,6 +904,7 @@ impl SliceCache {
                     CacheStatus::Revalidated,
                 )));
             }
+            drop(guard);
             // An unsolicited 304 or an eviction during revalidation requires fresh bytes.
             let retry = self.build_slice_range_request(url, provider_headers, slice_index, None)?;
             resp = send_with_redirect_validation_with_control_and_timeout(
@@ -905,6 +928,7 @@ impl SliceCache {
             SliceResponseContext {
                 meta_key,
                 key,
+                requested_validators: cached_meta.map(|meta| (meta.etag, meta.last_modified)),
                 slice_index,
                 known_total_size: effective_total_size,
                 range_start,
@@ -930,6 +954,7 @@ impl SliceCache {
         let SliceResponseContext {
             meta_key,
             key,
+            requested_validators,
             slice_index,
             known_total_size,
             range_start,
@@ -937,6 +962,26 @@ impl SliceCache {
             request_control,
         } = context;
 
+        // Do not let an older request evict a newer version learned while
+        // waiting for the origin. Never hold the metadata lock over the body.
+        let lock = self.resource_meta_lock(meta_key);
+        let acquire =
+            || run_with_proxy_cancellation("slice metadata lock", request_control, lock.lock());
+        let guard = acquire().await?;
+        let validators = self.resource_validators(meta_key);
+        anyhow::ensure!(
+            validators == requested_validators
+                || (requested_validators.is_none()
+                    && validators.as_ref().is_some_and(|(tag, date)| {
+                        tag.as_deref() == resp.headers().get("etag").and_then(|h| h.to_str().ok())
+                            && date.as_deref()
+                                == resp
+                                    .headers()
+                                    .get("last-modified")
+                                    .and_then(|h| h.to_str().ok())
+                    })),
+            "Resource changed while awaiting slice headers"
+        );
         let (total_size, expected_len, meta) = self
             .validate_slice_response(
                 &resp,
@@ -947,7 +992,17 @@ impl SliceCache {
                 self.config.slice_size,
             )
             .await?;
+        drop(guard);
         let data = read_exact_slice_body(resp, expected_len, request_control).await?;
+        let _guard = acquire().await?;
+        let current = self.resource_validators(meta_key);
+        anyhow::ensure!(
+            current == validators
+                || current.as_ref().is_some_and(|(tag, date)| {
+                    tag == &meta.etag && date == &meta.last_modified
+                }),
+            "Resource changed while reading slice body"
+        );
         let fetched =
             Self::fetched_slice_from_meta(total_size, Some(&meta), data.clone(), cache_status);
         self.put_resource_meta_by_key(meta_key.to_owned(), meta);
@@ -985,6 +1040,16 @@ impl SliceCache {
                 "Upstream returned 206 Partial Content without a valid Content-Range header",
             )?;
         let cr = parse_content_range(content_range)?;
+        // Only a well-formed response for the requested range can establish
+        // that the stored length is obsolete. Never pin later seeks to it.
+        if let (Some(known), Some(reported)) = (known_total_size, cr.complete_length)
+            && reported != known
+            && response_extent(range_start, width, cr.start, cr.end, Some(reported), None).is_some()
+            && self.meta.get(meta_key).and_then(|meta| meta.total_size) == Some(known)
+        {
+            self.invalidate_resource(meta_key).await;
+            anyhow::bail!("Content-Range total changed while fetching slices");
+        }
         let (total_size, expected_len) = response_extent(
             range_start,
             width,
@@ -1057,11 +1122,14 @@ impl SliceCache {
                 }
             }
         } else if let Some((None, Some(existing_last_modified))) = &existing_validators
-            && resp_last_modified.as_ref() != Some(existing_last_modified)
+            && (resp_etag.is_some() || resp_last_modified.as_ref() != Some(existing_last_modified))
         {
+            // Two revisions can have the same timestamp and length. A new
+            // ETag cannot relabel those bytes, or leave the next seek pinned
+            // to a date which the merged reader can no longer accept.
             self.invalidate_resource(meta_key).await;
             return Err(anyhow::anyhow!(
-                "Last-Modified mismatch: resource modified between slice fetches"
+                "Last-Modified mismatch or ETag appeared between slice fetches"
             ));
         }
 
@@ -1091,6 +1159,7 @@ impl SliceCache {
     }
 
     async fn invalidate_resource(&self, resource: &str) {
+        self.read_ahead.forget(resource);
         self.drop_resource_slices(resource).await;
         self.meta.remove(resource);
     }

@@ -24,7 +24,7 @@ use crate::{
     send_with_redirect_validation_with_control_and_timeout,
 };
 
-use super::etag::CachedResourceMeta;
+use super::etag::{CachedResourceMeta, WindowVersion};
 use super::head;
 use super::passthrough::{
     StreamThroughRequest, stream_existing_response_with_status, stream_head_through_with_status,
@@ -545,26 +545,42 @@ async fn proxy_slice_cache(
     let cached_meta = cache.get_resource_meta(url, provider_headers);
     let known_total_size = cached_meta.as_ref().and_then(|meta| meta.total_size);
     if let Some(total_size) = known_total_size {
-        range_bounds_for_total(plan, total_size).map_err(proxy_error_from_client_range_error)?;
+        let (start, end) = range_bounds_for_total(plan, total_size)
+            .map_err(proxy_error_from_client_range_error)?;
         // A previous range has already established the size and version.
-        // On a long seek we can include the first slice in the first window.
-        if let ClientRangePlan::OpenEnded { start } = plan
-            && start > 0
-            && total_size - start >= progressive::WINDOW_BYTES as u64
+        // A bounded seek can also include its first slice in the same request.
+        // Keep small explicit ranges fully validated before committing the 206.
+        let length = end - start + 1;
+        let open_ended = matches!(plan, ClientRangePlan::OpenEnded { .. });
+        let merge_first = match plan {
+            ClientRangePlan::OpenEnded { .. } => {
+                start > 0 && length >= progressive::WINDOW_BYTES as u64
+            }
+            ClientRangePlan::Explicit { .. } => {
+                let size = cache.config().slice_size as u64;
+                start >= size && length >= size.saturating_mul(2)
+            }
+            _ => false,
+        };
+        if merge_first
             && let Some(meta) = cached_meta
             && meta.supports_ranges
             && meta.status == Some(StatusCode::PARTIAL_CONTENT.as_u16())
-            && let Some(etag) = meta.etag.filter(|s| super::etag::strong_etag(s))
-            && progressive::read_mode(cache, url, Some((plan, total_size - start)))
+            && let Some(version) = WindowVersion::from_headers(meta.etag, meta.last_modified)
+            && version.reusable()
+            && progressive::read_mode(cache, url, Some((plan, length)))
                 == progressive::ReadMode::Merged
         {
             return progressive::respond(
                 cache,
                 request,
-                progressive::Initial::Seek { etag },
+                progressive::Initial::Seek {
+                    version,
+                    total_size,
+                },
                 start,
-                total_size - 1,
-                true,
+                end,
+                open_ended,
             )
             .await;
         }
@@ -586,14 +602,53 @@ async fn proxy_slice_cache(
         .await;
     }
 
-    range_slice_cache_path(RangeSliceRequest {
+    let response = range_slice_cache_path(RangeSliceRequest {
         cache,
         range_str,
         context: request,
         plan,
         known_total_size,
     })
-    .await
+    .await?;
+    // Mobile players often issue a series of 64 KiB reads. Use only
+    // completed, cacheable requests as evidence of sequential playback.
+    if let ClientRangePlan::Explicit { start, end } = plan
+        && (32 * 1024 - 1..128 * 1024).contains(&(end - start))
+        && response.status() == StatusCode::PARTIAL_CONTENT
+        && response
+            .headers()
+            .get("x-cache-status")
+            .is_some_and(|s| s == "HIT" || s == "MISS")
+        && progressive::read_mode(cache, url, None) == progressive::ReadMode::Merged
+        && let Some(meta) = cache.get_resource_meta(url, provider_headers)
+        && let Some(total) = meta.total_size
+        && end < total
+        && let Some(version) = WindowVersion::from_headers(meta.etag, meta.last_modified)
+        && version.reusable()
+        && version.matches(
+            response.headers().get("etag").and_then(|h| h.to_str().ok()),
+            response
+                .headers()
+                .get("last-modified")
+                .and_then(|h| h.to_str().ok()),
+        )
+    {
+        cache.read_ahead(
+            &super::types::SliceFetchRequest {
+                url,
+                provider_headers,
+                slice_index: slice_index_for_byte(end, cache.config().slice_size) + 1,
+                known_total_size: Some(total),
+                request_control,
+                upstream_header_timeout,
+                bypass_on_non_partial: true,
+            },
+            start,
+            end,
+            version,
+        );
+    }
+    Ok(response)
 }
 
 /// Serve an ordinary GET through the shared full-response cache.

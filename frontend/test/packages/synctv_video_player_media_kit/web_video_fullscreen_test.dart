@@ -50,6 +50,51 @@ void main() {
   });
 
   test(
+    'buffer samples refresh on recovery and throttle progress events',
+    () async {
+      final runtime = WebVideoPlayerRuntime(81236);
+      final ends = <int>[];
+      final events = runtime.events.listen((event) {
+        final ranges = event.buffered;
+        if (ranges != null) ends.add(ranges.single.end.inMilliseconds);
+      });
+      final video = web.document.getElementById(
+        'synctv-video-element-81236',
+      ) as web.HTMLVideoElement;
+      var end = 19.50;
+      _metadata(video);
+      _define(
+        video,
+        'buffered',
+        JSObject()
+          ..setProperty('length'.toJS, 1.toJS)
+          ..setProperty('start'.toJS, ((JSNumber _) => 19.toJS).toJS)
+          ..setProperty('end'.toJS, ((JSNumber _) => end.toJS).toJS),
+      );
+      void emit(String type) => video.dispatchEvent(web.Event(type));
+      try {
+        emit('loadedmetadata');
+        emit('waiting');
+        end = 20.75;
+        emit('playing');
+        emit('playing');
+        end = 26;
+        emit('progress');
+        emit('timeupdate');
+        await Future<void>.delayed(Duration.zero);
+        expect(ends, [19500, 20750]);
+        await Future<void>.delayed(const Duration(milliseconds: 800));
+        emit('timeupdate');
+        await Future<void>.delayed(Duration.zero);
+        expect(ends, [19500, 20750, 26000]);
+      } finally {
+        await events.cancel();
+        await runtime.dispose();
+      }
+    },
+  );
+
+  test(
     'desktop, not ready, denied and ignored requests retain inline video',
     () async {
       final video = web.HTMLVideoElement();
@@ -179,6 +224,32 @@ void main() {
         mode.reset();
         video.remove();
       }
+    },
+  );
+
+  test(
+    'native HLS attaches the resume time outside the signed query',
+    () async {
+      _device('Macintosh', 5);
+      const source =
+          'https://fixture.invalid/api/violet-mkv/v1/smooth.m3u8'
+          '/api/playback-providers/room/alist/v1/files/direct/0'
+          '?sig=sample%2Bvalue&uid=one&exp=2000000000';
+      final runtime = WebVideoPlayerRuntime(81235);
+      addTearDown(runtime.dispose);
+      final video = web.document.getElementById(
+        'synctv-video-element-81235',
+      ) as web.HTMLVideoElement;
+      _define(video, 'src', ''.toJS);
+      _define(video, 'canPlayType', ((JSString _) => 'probably'.toJS).toJS);
+      await runtime.open(
+        Media(
+          source,
+          extras: const {'formatHint': 'hls', 'startSeconds': 306.25},
+        ),
+      );
+      expect(runtime.hasActiveEngineForTesting, isFalse);
+      expect(video.src, '$source#t=306.250');
     },
   );
 

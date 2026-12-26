@@ -6,10 +6,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta content="IE=Edge" http-equiv="X-UA-Compatible">
   <meta name="description" content="Violet synchronized media playback">
-  <meta name="color-scheme" content="light dark">
+  <meta name="color-scheme" content="dark light">
   <meta name="referrer" content="same-origin">
-  <meta name="theme-color" content="#F6F7FA" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#111318" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#0A0A0A" id="theme-color">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -19,11 +18,25 @@
   <link rel="manifest" href="manifest.json">
   <title>Violet</title>
   <style>
+    :root {
+      color-scheme: dark;
+      --background: #0a0a0a;
+      --foreground: #fff;
+      --brand: #ff4556;
+      --track: #292929;
+    }
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --background: #f6f6f6;
+      --foreground: #161616;
+      --brand: #c5102b;
+      --track: #ddd;
+    }
     html, body {
       margin: 0;
       min-height: 100%;
-      background: #F6F7FA;
-      color: #111827;
+      background: var(--background);
+      color: var(--foreground);
       font-family: system-ui, sans-serif;
     }
     #startup {
@@ -33,35 +46,63 @@
       align-items: center;
       justify-content: center;
       flex-direction: column;
-      gap: 16px;
+      padding: 24px;
+      gap: 24px;
+      overflow: auto;
     }
-    #startup img { width: 64px; height: 64px; }
-    #startup h1 { margin: 0; font-size: 24px; font-weight: 700; }
-    #startup p { margin: 0; max-width: 280px; text-align: center; }
-    #startup progress { width: 160px; height: 4px; accent-color: #2563EB; }
+    #startup h1 {
+      display: flex;
+      align-items: center;
+      gap: .02em;
+      margin: 0;
+      font-size: clamp(32px, 8vw, 48px);
+      font-weight: 900;
+      text-transform: uppercase;
+      line-height: 1;
+      letter-spacing: -.03em;
+    }
+    #startup svg { width: .84em; fill: var(--brand); }
+    #startup p { margin: 0; max-width: 280px; text-align: center; line-height: 1.5; }
+    #startup progress {
+      width: min(160px, 60vw);
+      height: 3px;
+      appearance: none;
+      background: linear-gradient(var(--brand), var(--brand)) 0 0 / 40% 100% no-repeat var(--track);
+      border: 0;
+      animation: loading 1.2s ease-in-out infinite alternate;
+    }
+    #startup progress::-webkit-progress-bar { background: transparent; }
+    #startup progress::-moz-progress-bar { background: transparent; }
+    @keyframes loading {
+      to { background-position: 100% 0; }
+    }
     #startup button {
       min-height: 44px;
       padding: 8px 20px;
       border: 0;
-      border-radius: 8px;
-      background: #2563EB;
-      color: white;
+      border-radius: 5px;
+      background: var(--foreground);
+      color: var(--background);
       font: inherit;
+      font-weight: 700;
       cursor: pointer;
     }
+    #startup button:hover { opacity: .86; }
+    #startup button:focus-visible { outline: 2px solid var(--brand); outline-offset: 4px; }
     #startup [hidden] { display: none; }
-    @media (prefers-color-scheme: dark) {
-      html, body { background: #111318; color: #F8FAFC; }
-    }
     @media (prefers-reduced-motion: reduce) {
-      #startup progress { visibility: hidden; }
+      #startup progress { animation: none; background-position: center; }
     }
   </style>
 </head>
 <body>
   <div id="startup" role="status" aria-live="polite">
-    <img src="icons/Icon-192.png" alt="" width="64" height="64">
-    <h1>Violet</h1>
+    <h1 aria-label="Violet">
+      <svg viewBox="0 0 40 36" aria-hidden="true">
+        <path d="M0 0H11L24 36H13Z M29 0H40L26 36L20.5 20.75Z"/>
+      </svg>
+      iolet
+    </h1>
     <progress aria-label="Loading"></progress>
     <p id="startup-error" hidden></p>
     <button id="startup-retry" type="button" hidden>Retry</button>

@@ -18,6 +18,12 @@ class PlaylistSearchField extends StatelessWidget {
     return AppTextField(
       controller: controller,
       label: label,
+      filled: true,
+      borderRadius: BorderRadius.circular(5),
+      enabledBorderSide: BorderSide.none,
+      focusedBorderSide: BorderSide(
+        color: Theme.of(context).colorScheme.onSurface,
+      ),
       prefixIcon: Icons.search_rounded,
       showClearButton: true,
       onChanged: (value) {

@@ -110,6 +110,18 @@ abstract class AppLocalizations {
   /// **'Together, wherever you are'**
   String get appTagline;
 
+  /// No description provided for @homeWelcomeTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Watch together'**
+  String get homeWelcomeTitle;
+
+  /// No description provided for @homeWelcomeDetail.
+  ///
+  /// In en, this message translates to:
+  /// **'Start a room or join friends with an invite link.'**
+  String get homeWelcomeDetail;
+
   /// No description provided for @language.
   ///
   /// In en, this message translates to:

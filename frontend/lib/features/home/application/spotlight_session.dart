@@ -5,6 +5,27 @@ import 'package:synctv_app/contracts/synctv_models.dart';
 
 typedef PlaybackNotice = RoomResourceWatchEvent<SyncTvPlaybackStatus>;
 typedef PlaybackWatch = Stream<PlaybackNotice> Function(String roomId);
+typedef SpotlightFrame = ({ui.Image image, String frameId});
+
+enum StillAccess { current, changed, denied }
+
+enum PreviewFailure { denied, disconnected }
+
+typedef PreviewFailureCallback = void Function(
+  String roomId,
+  PreviewFailure reason,
+);
+
+// Watch streams carry gRPC codes. Transport exceptions carry HTTP status.
+bool isTemporaryPreviewStatus(int code) =>
+    const {4, 8, 13, 14, 408, 429}.contains(code) ||
+    (code >= 500 && code < 600);
+
+/// A temporary watch failure or full extraction queue has no negative cache
+/// entry, so it can be retried sooner with a fresh playback grant.
+final class PreviewUnavailable implements Exception {
+  const PreviewUnavailable();
+}
 
 abstract interface class SpotlightProvider {
   SpotlightSession? spotlightSession(String userId);
@@ -15,6 +36,9 @@ abstract interface class SpotlightProvider {
 class SpotlightSession {
   const SpotlightSession({
     this.generation,
+    this.userId = '',
+    this.memberOnly = false,
+    this.memberSession,
     required this.server,
     required this.isCurrent,
     required this.checkAccess,
@@ -23,14 +47,34 @@ class SpotlightSession {
     required this.watchPlayback,
     required this.poster,
     this.still,
+    this.getPlaylist,
+    this.alistStill,
+    this.checkAlistStill,
+    this.transientFailure,
+    this.checkPublicVisibility,
   });
 
   final Uri server;
   final int? generation;
+  final String userId;
+  final bool memberOnly;
+  final SpotlightSession? memberSession;
   final bool Function() isCurrent;
+  final bool Function(Object error)? transientFailure;
   final Future<bool> Function(String roomId) checkAccess;
+  final Future<bool> Function(String roomId)? checkPublicVisibility;
   final PlaybackWatch watchState;
   final Future<RoomMediaItem> Function(String roomId, String mediaId) getMedia;
+  final Future<RoomPlaylistItem> Function(String roomId, String playlistId)?
+  getPlaylist;
+  final Stream<SpotlightFrame> Function(Uri uri, String targetHash)? alistStill;
+  final Future<StillAccess> Function(
+    String roomId,
+    String id,
+    String targetHash,
+    String frameId,
+  )?
+  checkAlistStill;
   final PlaybackWatch watchPlayback;
   final Stream<ui.Image> Function(Uri uri) poster;
   final Stream<ui.Image> Function(Uri uri, double seconds)? still;

@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "progressive/read_ahead.rs"]
+mod read_ahead;
+
 const BLOCK: usize = 128 * 1024;
 const MIB: usize = 8 * BLOCK;
 

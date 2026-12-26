@@ -7,8 +7,11 @@ import 'package:synctv_app/features/home/infrastructure/spotlight_frame_stub.dar
 import 'package:synctv_app/features/home/infrastructure/spotlight_poster.dart';
 import 'package:synctv_app/features/home/application/home_gateway.dart';
 import 'package:synctv_app/contracts/public_models.dart';
+import 'package:synctv_app/contracts/room_management_models.dart';
 import 'package:synctv_app/contracts/synctv_models.dart';
 import 'package:synctv_app/contracts/account_models.dart';
+import 'package:synctv_app/data/synctv_api/synctv_api_client.dart'
+    show SyncTvApiException;
 import 'package:synctv_app/data/synctv_api/synctv_service.dart';
 
 class SyncTvHomeGateway implements HomeGateway, SpotlightProvider {
@@ -46,10 +49,61 @@ class SyncTvHomeGateway implements HomeGateway, SpotlightProvider {
       return query['uid'] == userId && expiry > SyncedClock.nowMillis() ~/ 1000;
     }
 
-    return SpotlightSession(
+    final sameSite = !supportsVideoStill || server.origin == Uri.base.origin;
+    Future<StillAccess> checkStill(
+      String roomId,
+      String id,
+      String targetHash,
+      String frameId,
+      bool publicCard,
+    ) async {
+      if (!current()) return StillAccess.denied;
+      final event = await SyncTvService.watchPlaybackSnapshot(roomId)
+          .where((notice) => notice is! RoomResourceObserved)
+          .timeout(const Duration(seconds: 5))
+          .first;
+      if (event is RoomResourceWatchFailed<SyncTvPlaybackStatus> &&
+          isTemporaryPreviewStatus(event.code)) {
+        throw const PreviewUnavailable();
+      }
+      if (!current() || event is! RoomResourceChanged<SyncTvPlaybackStatus>) {
+        return StillAccess.denied;
+      }
+      final uri = roomFrameUri(
+        server,
+        roomId,
+        id,
+        event.snapshot?.entry,
+        targetHash: targetHash,
+      );
+      if (uri == null || !authorized(uri)) return StillAccess.denied;
+      return checkAlistStillAccess(
+        server,
+        uri,
+        SyncTvService.authenticatedResourceHeaders,
+        targetHash: targetHash,
+        frameId: frameId,
+        publicCard: publicCard,
+      );
+    }
+
+    SpotlightSession create({required bool member}) => SpotlightSession(
       generation: generation,
+      userId: userId,
+      memberOnly: member,
+      memberSession: member || !sameSite ? null : create(member: true),
       server: server,
       isCurrent: current,
+      transientFailure: (error) =>
+          error is SyncTvApiException &&
+          isTemporaryPreviewStatus(error.statusCode),
+      checkPublicVisibility: member
+          ? null
+          : (roomId) async {
+              if (!current()) return false;
+              final room = await SyncTvService.getRoomDiscovery(roomId);
+              return current() && stillPubliclyVisible(roomId, room);
+            },
       checkAccess: (roomId) async {
         if (!current()) return false;
         final discovery = await SyncTvService.getRoomDiscovery(roomId);
@@ -59,30 +113,56 @@ class SyncTvHomeGateway implements HomeGateway, SpotlightProvider {
           pageSize: 12,
           refresh: true,
         );
-        return current() &&
-            canPreviewRoom(
-              roomId: roomId,
-              userId: userId,
-              discovery: [discovery],
-              memberships: membership.rooms,
-            );
+        if (!current() || discovery.roomId != roomId) return false;
+        if (member) {
+          return canPreviewMemberRoom(
+            roomId: roomId,
+            userId: userId,
+            discovery: [discovery],
+            memberships: membership.rooms,
+          );
+        }
+        return canPreviewRoom(
+          roomId: roomId,
+          userId: userId,
+          discovery: [discovery],
+          memberships: membership.rooms,
+        );
       },
       watchState: SyncTvService.watchPlaybackState,
       getMedia: SyncTvService.getMedia,
+      getPlaylist: (room, id) async =>
+          (await SyncTvService.getPlaylist(room, id)).playlist,
       watchPlayback: SyncTvService.watchPlaybackSnapshot,
-      poster: (uri) => authorized(uri)
+      checkAlistStill: sameSite
+          ? (roomId, id, hash, frameId) =>
+                checkStill(roomId, id, hash, frameId, !member)
+          : null,
+      poster: (uri) => !member && authorized(uri)
           ? loadSpotlightPoster(
               server,
               uri,
               SyncTvService.authenticatedResourceHeaders,
             )
           : const Stream.empty(),
-      still: supportsVideoStill && server.origin == Uri.base.origin
+      alistStill: sameSite
+          ? (uri, target) => authorized(uri)
+                ? loadAlistStill(
+                    server,
+                    uri,
+                    SyncTvService.authenticatedResourceHeaders,
+                    targetHash: target,
+                    publicCard: !member,
+                  )
+                : const Stream.empty()
+          : null,
+      still: !member && sameSite && supportsVideoStill
           ? (uri, seconds) => authorized(uri)
                 ? extractVideoStill(uri, seconds)
                 : const Stream.empty()
           : null,
     );
+    return create(member: false);
   }
 
   @override

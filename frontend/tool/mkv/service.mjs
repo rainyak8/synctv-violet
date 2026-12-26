@@ -8,12 +8,14 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {gzipSync} from 'node:zlib';
 import {readIndex, mediaWindow, subtitleCues, earlierText} from './index.mjs';
 import {mux, subtitleAnchor} from './mux.mjs';
-import {movieDemuxer, probeMovie, convertSegment} from './fallback.mjs';
+import {movieDemuxer, isMp4, renditions, renditionSize, probeMovie, convertSegment} from './fallback.mjs';
 
 const MiB = 1024 * 1024;
 const prefix = '/api/violet-mkv/v1/';
 const playlist = 'application/vnd.apple.mpegurl';
-const resource = /^(master\.m3u8|external\.m3u8|video\.m3u8|cc-\d{1,8}\.m3u8|v-\d{1,5}\.ts|s-\d{1,8}-\d{1,5}\.vtt)(\/api\/playback-providers\/[\w~-]+\/alist\/[\w~-]+\/files\/violet_mkv\/0\?sig=[\w.%~-]+&uid=[\w.%~-]+&exp=\d{1,16})$/;
+const signedFile = /^\/api\/playback-providers\/[\w~-]+\/alist\/[\w~-]+\/files\/(violet_mkv|direct)\/0\?sig=[\w.%~-]+&uid=[\w.%~-]+&exp=\d{1,16}$/;
+const original = /^(?:master\.m3u8|external\.m3u8|video\.m3u8|cc-\d{1,8}\.m3u8|v-\d{1,5}\.ts|s-\d{1,8}-\d{1,5}\.vtt)$/;
+const quality = /^(?:adaptive\.m3u8|(?:smooth|hd)(?:\.m3u8|-\d{1,5}\.ts))$/;
 class Failure extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
@@ -21,9 +23,15 @@ function requireThat(ok, code, message) { if (!ok) throw new Failure(code,messag
 
 function parse(url) {
   requireThat(url.length <= 1536 && url.startsWith(prefix),404,'unknown resource');
-  const m = resource.exec(url.slice(prefix.length));
-  requireThat(m,404,'invalid resource');
-  return {name:m[1], source:m[2]};
+  const slash=url.indexOf('/',prefix.length);
+  const name=url.slice(prefix.length,slash);
+  const source=url.slice(slash);
+  const mode=signedFile.exec(source)?.[1];
+  // Only the additional quality routes can accept a signed direct file.
+  // The original alias, subtitle and mux routes remain MKV-only.
+  const variant=quality.test(name);
+  requireThat(mode && (variant || (mode==='violet_mkv' && original.test(name))),404,'invalid resource');
+  return {name,source,mode,variant};
 }
 
 // Cache only by exact signed resource, size and validator. Deduplicate
@@ -219,12 +227,31 @@ function master(index, link, external) {
   return lines.join('\n')+'\n';
 }
 
-function list(index,link,track) {
+function adaptive(index,link) {
+  const lines=['#EXTM3U','#EXT-X-VERSION:3','#EXT-X-INDEPENDENT-SEGMENTS'];
+  for (const level of renditions) {
+    const dimensions=renditionSize(index,level).join('x');
+    lines.push('#EXT-X-STREAM-INF:BANDWIDTH='+level.bandwidth+',RESOLUTION='+dimensions,
+      link(level.name+'.m3u8'));
+  }
+  return lines.join('\n')+'\n';
+}
+
+function list(index,link,track,video='v') {
   const target=Math.ceil(Math.max(...index.segments.map(s=>s.end-s.start)));
   const lines=['#EXTM3U','#EXT-X-VERSION:3','#EXT-X-PLAYLIST-TYPE:VOD',
     '#EXT-X-TARGETDURATION:'+target,'#EXT-X-MEDIA-SEQUENCE:0'];
+  // Chromium can report an AAC boundary at 81.919999 instead of 81.920000.
+  // Across levels hls.js can then select the segment it just appended.
+  // Leave 3 us of headroom at startup. After a seek hls.js realigns the
+  // playlist to the last HD PTS, so allow 0.2 us for each further segment.
+  // At the 24-hour input limit the largest adjustment is under 4.3 ms.
+  // Correct the last EXTINF so the total and the actual TS clocks stay exact.
+  const adjust=video==='hd' && index.audio!=null;
+  const margin=i=>adjust && i>0 && i<index.segments.length ? 0.000003+i*0.0000002 : 0;
   index.segments.forEach(({start,end},i)=>{
-    lines.push('#EXTINF:'+(end-start).toFixed(6)+',',link(track?`s-${track}-${i}.vtt`:`v-${i}.ts`));
+    const duration=end-start+margin(i)-margin(i+1);
+    lines.push('#EXTINF:'+duration.toFixed(adjust?7:6)+',',link(track?`s-${track}-${i}.vtt`:`${video}-${i}.ts`));
   });
   return lines.join('\n')+'\n#EXT-X-ENDLIST\n';
 }
@@ -266,7 +293,7 @@ export function createHandler(origin, report=()=>{}, {
 
   async function serve(req,res) {
     requireThat(req.method==='GET',405,'GET only');
-    const {name,source}=parse(req.url);
+    const {name,source,mode,variant}=parse(req.url);
     const url=base.origin+source;
     // A one-byte GET exercises the same access and Range path as all
     // subsequent reads. A stale or revoked URL cannot hit a warm cache.
@@ -323,7 +350,22 @@ export function createHandler(origin, report=()=>{}, {
     };
     const read=(a,b,signal)=>readParts([a,b],signal);
     const file={size:auth.size,block:read};
-    const index=await indexes.get(key,client.signal,shared=>metadata(shared,async signal=>{
+    if (variant) {
+      file.rendition=true;
+      file.headSize=Math.min(rangeBytes,128*1024,auth.size);
+      file.block=(a,b,signal)=>readParts([a,b],signal,false,true);
+    }
+    // Scaled versions have a shared, AAC-aligned time grid. Their index
+    // must stay separate from the original keyframe-based MKV timeline.
+    const index=await indexes.get(variant?key+':quality':key,client.signal,shared=>metadata(shared,async signal=>{
+      if (variant) {
+        const head=await read(0,file.headSize,signal);
+        const demuxer=mode==='direct'?(isMp4(head)?'mov':null):movieDemuxer(head,false);
+        requireThat(demuxer,422,'unsupported rendition container');
+        // An input probe can also decode full-resolution frames. Share
+        // the existing transcode budget across probes and both qualities.
+        return encode(signal,job=>probeMovie(file,job,demuxer));
+      }
       // Reuse the Matroska index prefix or the first compatibility block.
       // The signed alias alone never selects an FFmpeg input demuxer.
       const prefixBytes=legacyVideo && auth.data[0]!==0x1a ? Math.min(rangeBytes,512*1024) : 65536;
@@ -361,18 +403,21 @@ export function createHandler(origin, report=()=>{}, {
       res.end(body);
     };
     if (name==='master.m3u8'||name==='external.m3u8') return send(playlist,master(index,link,name==='external.m3u8'));
+    if (name==='adaptive.m3u8') return send(playlist,adaptive(index,link));
+    const rendition=variant?renditions.find(item=>name.startsWith(item.name)):undefined;
+    requireThat(!variant || rendition,404,'unknown rendition');
     const track=Number(/^(?:cc|s)-(\d+)/.exec(name)?.[1]||0);
     if (name.startsWith('cc-')||name.startsWith('s-')) {
       requireThat(index.subtitles.some(s=>s.track===track),404,'unknown subtitle');
     }
-    if (name.endsWith('.m3u8')) return send(playlist,list(index,link,track));
+    if (name.endsWith('.m3u8')) return send(playlist,list(index,link,track,rendition?.name));
     const n=Number(/-(\d+)\./.exec(name)?.[1]);
     const span=index.segments[n];
     requireThat(span,404,'unknown segment');
     if (index.compat) {
-      const body=await results.get(key+':compat:'+n,client.signal,shared=>encode(shared,async signal=>{
-        const ts=await convertSegment(file,index,span,signal);
-        report({n,start:span.start,end:span.end,bytes:ts.length,compat:true});
+      const body=await results.get(key+':'+(rendition?.name??'compat')+':'+n,client.signal,shared=>encode(shared,async signal=>{
+        const ts=await convertSegment(file,index,span,signal,rendition);
+        report({n,start:span.start,end:span.end,bytes:ts.length,compat:true,rendition:rendition?.name});
         return ts;
       }));
       return send('video/mp2t',body);

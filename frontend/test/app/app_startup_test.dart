@@ -2,10 +2,72 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:synctv_app/app/app_startup.dart';
 import 'package:synctv_app/core/presentation/widgets/app_form_controls.dart';
+import 'package:synctv_app/core/theme/app_theme_mode_controller.dart';
+import 'package:synctv_app/theme/violet_mark.dart';
 
 void main() {
+  final binding = TestWidgetsFlutterBinding.ensureInitialized();
+  setUpAll(() async {
+    // The shared controller serializes writes. Initialize it outside each
+    // widget's simulated clock so one test cannot retain another's queue.
+    SharedPreferences.setMockInitialValues({});
+    await appThemeModeController.load();
+  });
+  setUp(() {
+    binding.platformDispatcher.localesTestValue = const [Locale('en')];
+    addTearDown(binding.platformDispatcher.clearLocalesTestValue);
+  });
+
+  testWidgets('Chinese startup announces loading and exposes a retry', (
+    tester,
+  ) async {
+    tester.platformDispatcher.localesTestValue = const [Locale('zh')];
+    final pending = Completer<void>();
+    await tester.pumpWidget(
+      AppStartup(initialize: () => pending.future, child: const SizedBox()),
+    );
+    expect(find.bySemanticsLabel('加载中'), findsOneWidget);
+    pending.completeError(StateError('offline'));
+    await tester.pumpAndSettle();
+    expect(find.text('Violet 启动失败。'), findsOneWidget);
+    expect(find.text('重试').hitTestable(), findsOneWidget);
+  });
+
+  testWidgets('startup follows the restored theme before services are ready', (
+    tester,
+  ) async {
+    final original = appThemeModeController.preference;
+    addTearDown(() => appThemeModeController.setPreference(original));
+    final request = Completer<void>();
+    await tester.pumpWidget(
+      AppStartup(initialize: () => request.future, child: const SizedBox()),
+    );
+    for (final mode in [
+      AppThemeModePreference.dark,
+      AppThemeModePreference.light,
+    ]) {
+      await tester.runAsync(() => appThemeModeController.setPreference(mode));
+      await tester.pump();
+      final mark = find.byType(VioletMark);
+      expect(mark, findsOneWidget);
+      expect(
+        Theme.of(tester.element(mark)).brightness,
+        mode == AppThemeModePreference.dark
+            ? Brightness.dark
+            : Brightness.light,
+      );
+      expect(find.bySemanticsLabel('Violet'), findsOneWidget);
+      expect(find.bySemanticsLabel('Loading'), findsOneWidget);
+      expect(tester.getSize(find.byType(AppLinearProgress)).width, 160);
+    }
+    request.complete();
+    await tester.pumpAndSettle();
+    expect(find.byType(VioletMark), findsNothing);
+  });
+
   testWidgets('disposed failed startup ignores a retained retry callback', (
     tester,
   ) async {

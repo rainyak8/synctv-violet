@@ -13,6 +13,7 @@
   const worker = navigator.serviceWorker;
   const cooling = new Map();
   let last = {mode: 'native', reason: 'idle'};
+  class ProxyBusy extends Error {}
 
   function supported(controller) {
     return new Promise(resolve => {
@@ -57,6 +58,10 @@
       this.video = video;
       this.mime = MIME.get(format);
       this.local = source.origin === location.origin;
+      // The same-origin proxy already runs two upstream windows. Splitting
+      // its stream again makes the server assemble each bounded Range before
+      // releasing any bytes, including the keyframe after a seek.
+      this.proxyStream = this.local && (format === 'mp4' || format === 'm4v');
       this.expiry = this.local ? Number(source.searchParams.get('exp')) * 1000 : 0;
       this.id = Array.from(crypto.getRandomValues(new Uint8Array(16)),
         n => n.toString(16).padStart(2, '0')).join('');
@@ -114,6 +119,10 @@
         headers: {Range: 'bytes=' + start + '-' + (continuous ? '' : end - 1)},
       });
       const h = res.headers;
+      if ([502, 503, 504].includes(res.status) && !h.has('retry-after')) {
+        res.body?.cancel().catch(() => {});
+        throw new ProxyBusy();
+      }
       const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(h.get('content-range') || '');
       const total = Number(match?.[3]);
       const validator = h.get('etag') || h.get('last-modified') || '';
@@ -170,7 +179,7 @@
 
     // Windows are split as data arrives. Deliver a complete 32 KiB block
     // without waiting for the rest of the window. Never cache a partial block.
-    async start(first, limit, {probe = false, continuous = false, opening = false} = {}) {
+    async start(first, limit, {probe = false, continuous = false, opening = false, primary} = {}) {
       const job = {first, limit, continuous, abort: new AbortController()};
       this.jobs.add(job);
       this.metrics.peak = Math.max(this.metrics.peak, this.jobs.size);
@@ -199,6 +208,8 @@
             clearTimeout(timeout);
             while (!job.abort.signal.aborted && ![...this.streams].some(s =>
               job.first <= s.index + 8 && s.index <= job.first + 8)) {
+              // Downstream backpressure is not a slow network sample.
+              if (this.proxyStream) this.single = null;
               await this.changed;
             }
             if (job.abort.signal.aborted) return;
@@ -210,7 +221,18 @@
           this.metrics.bytes += packet.length;
           this.sample(job);
           if (job.abort.signal.aborted) return;
-          if (job.continuous) length = this.size - first * BLOCK;
+          // A proxy can hold bounded reads until every slice is ready.
+          // If the helper proved no gain before the split, keep the live pipe.
+          if (job.trial && this.parallel === 'testing' &&
+              count + packet.length >= (job.limit - first) * BLOCK) {
+            this.parallel = 'shared';
+            job.continuous = true;
+            job.limit = Math.ceil(this.size / BLOCK);
+            this.trim();
+          }
+          if (job.continuous || job.prefix) {
+            length = Math.min(this.size, job.limit * BLOCK) - first * BLOCK;
+          }
           const prefix = job.prefix && !job.continuous;
           const value = prefix ? packet.subarray(0, length - count) : packet;
           if (value.length + count > length) throw Error('oversize');
@@ -236,31 +258,79 @@
         if (count !== length) throw Error('truncated');
         const rate = count * 1000 / Math.max(1, performance.now() - began);
         this.rate = this.rate ? this.rate * 0.65 + rate * 0.35 : rate;
-      } catch {
+      } catch (error) {
         if (!job.abort.signal.aborted || job.timeout) {
           job.abort.abort();
+          // The helper is speculative. If the proxy is busy before it sends
+          // any bytes, keep the already authorized response feeding playback.
+          // A denial, invalid validator or malformed range must still fail.
+          if (error instanceof ProxyBusy && primary && this.jobs.has(primary) &&
+              !primary.abort.signal.aborted && this.parallel === 'testing') {
+            this.parallel = 'shared';
+            primary.continuous = true;
+            primary.limit = Math.ceil(this.size / BLOCK);
+            return;
+          }
           this.dispose(probe ? 'probe-unavailable' : 'range-failed');
         }
       } finally {
         clearTimeout(timeout);
         this.jobs.delete(job);
+        if (job.trial && this.parallel === 'testing') this.split = false;
         this.pair = this.single = null;
         this.advance();
       }
     }
 
+    runway() {
+      const {currentTime, buffered} = this.video;
+      for (let i = 0; i < buffered.length; i++) {
+        if (buffered.start(i) <= currentTime && currentTime < buffered.end(i)) {
+          return buffered.end(i) - currentTime;
+        }
+      }
+      return 0;
+    }
+
     // Bias short, cold seeks toward the requested keyframe. Use a second
     // reader for low runway or slow transfers; release it as the buffer fills.
     plan(cursor, end, cold) {
-      const {currentTime, buffered, duration, playbackRate} = this.video;
-      let runway = 0;
-      for (let i = 0; i < buffered.length; i++) {
-        if (buffered.start(i) <= currentTime && currentTime < buffered.end(i)) {
-          runway = buffered.end(i) - currentTime;
-          break;
-        }
-      }
+      const {duration, playbackRate, seeking, paused, readyState} = this.video;
       const demand = duration > 0 ? this.size / duration * (playbackRate || 1) : 0;
+      if (this.proxyStream && end === this.size && (!this.split || this.parallel === 'shared')) {
+        const wanted = Math.floor(cursor / BLOCK);
+        const stop = Math.ceil(end / BLOCK);
+        // Reuse the open probe as soon as the demuxer accepts this resource.
+        // A different offset (tail index or seek) starts at its own block.
+        for (const job of this.jobs) {
+          if (job.abort.signal.aborted || !job.prefix || job.continuous) continue;
+          if (job.first >= wanted && job.first <= wanted + 8) {
+            job.continuous = true;
+            job.limit = stop;
+          }
+        }
+        if (this.cache.has(wanted)) return;
+        const feeding = [...this.jobs].find(job => !job.abort.signal.aborted &&
+          job.first <= wanted && wanted - job.first <= 8 && wanted < job.limit);
+        if (!feeding) {
+          if (this.jobs.size < 2) void this.start(wanted, stop, {continuous: true});
+          return;
+        }
+        // Only test a second lane when a sustained single transfer cannot
+        // cover playback. Retain the current response through the next
+        // window, then let the same throughput comparison decide as below.
+        if (!feeding.continuous || this.jobs.size !== 1 || this.parallel !== 'testing' ||
+            !this.single || performance.now() - this.single.now < 800 ||
+            seeking || paused || readyState < 2 || stop - wanted < 32 ||
+            !(this.solo > 0 && this.solo < 0.92 * demand) || this.runway() >= 3) return;
+        feeding.continuous = false;
+        feeding.prefix = true;
+        feeding.trial = true;
+        feeding.limit = wanted + 8;
+        this.split = true;
+        this.rate = this.solo;
+      }
+      const runway = this.runway();
       // Don't spend a second connection before the demuxer has read the
       // index. It often switches from the head to the tail immediately.
       const initial = !this.video.readyState ||
@@ -268,8 +338,12 @@
       const parallel = !initial && this.parallel !== 'shared' &&
         (runway < 3 || (runway < 12 && this.rate < 1.2 * demand));
       const lanes = parallel ? 2 : 1;
+      // Amortize request/authorization latency once two proxy transfers
+      // have proved faster and we can play through a window's download.
+      const bufferedPair = this.proxyStream && this.parallel === 'beneficial' &&
+        runway * this.rate >= MiB * (playbackRate || 1);
       const width = this.rate > 2 * MiB ? 64 :
-        this.parallel === 'shared' || this.rate > MiB / 2 ? 32 : 16;
+        this.parallel === 'shared' || this.rate > MiB / 2 || bufferedPair ? 32 : 16;
       const stop = Math.ceil(end / BLOCK);
       const available = i => this.cache.has(i) ||
         [...this.jobs].some(job => job.first <= i && i < job.limit);
@@ -289,7 +363,8 @@
         // independent, non-overlapping window for the next frames.
         const span = cold && wanted === first && parallel ? 8 : width;
         while (i < stop && i - first < span && !available(i)) i++;
-        void this.start(first, i, {opening: initial && cold && end === this.size});
+        const primary = [...this.jobs].find(j => j.trial && j.limit === first);
+        void this.start(first, i, {opening: initial && cold && end === this.size, primary});
       }
     }
 
@@ -331,7 +406,7 @@
             this.cache.set(index, block);
             cursor += bytes.length;
             stream.index = Math.floor(cursor / BLOCK);
-            if (this.parallel === 'shared') this.advance();
+            if (this.proxyStream || this.parallel === 'shared') this.advance();
             this.metrics.delivered += bytes.length;
             if (before.has(index)) this.metrics.reused += bytes.length;
             port.postMessage({type: 'chunk', bytes: bytes.buffer}, [bytes.buffer]);

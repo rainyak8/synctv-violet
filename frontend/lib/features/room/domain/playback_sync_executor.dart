@@ -99,9 +99,14 @@ Future<void> _runPlaybackSync({
           );
       final shouldManualSeek =
           forceSeek && positionDrift >= config.manualSeekDriftThresholdSeconds;
-      if (target.isAtEnd || shouldManualSeek || shouldAutoSeek) {
+      // Replayed past-end snapshots must not reissue a completed seek.
+      // Preserve the player's precise duration instead of rounding it twice.
+      final seekToEnd = target.isAtEnd && player.position != player.duration;
+      if (seekToEnd || shouldManualSeek || shouldAutoSeek) {
         await player.seekTo(
-          Duration(milliseconds: (target.positionSeconds * 1000).toInt()),
+          target.isAtEnd
+              ? player.duration
+              : Duration(milliseconds: (target.positionSeconds * 1000).toInt()),
         );
         if (!isCurrentSync()) return;
         onPlayerMutated();

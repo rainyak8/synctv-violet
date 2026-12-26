@@ -2,6 +2,8 @@
   "@@locale": "en",
   "appTitle": "Violet",
   "appTagline": "Together, wherever you are",
+  "homeWelcomeTitle": "Watch together",
+  "homeWelcomeDetail": "Start a room or join friends with an invite link.",
   "language": "Language",
   "languageSettingsTitle": "Display language",
   "languageSettingsDescription": "Choose the language used by Violet.",

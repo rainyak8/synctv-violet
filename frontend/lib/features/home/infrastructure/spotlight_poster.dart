@@ -4,12 +4,15 @@ import 'dart:ui' as ui;
 
 import 'package:http/http.dart' as http;
 import 'package:synctv_app/core/network/resource_url_resolver.dart';
+import 'package:synctv_app/features/home/application/spotlight_session.dart';
+import 'package:synctv_app/features/home/domain/spotlight_policy.dart';
 
 import 'spotlight_poster_io.dart'
     if (dart.library.js_interop) 'spotlight_poster_web.dart';
 
 const _maxBytes = 4 * 1024 * 1024;
 const _formats = {'image/jpeg', 'image/png', 'image/webp'};
+final _frameId = RegExp(r'^[a-f0-9]{32}$');
 
 /// Prevent a fallback request when the server explicitly denies access.
 /// Carry no URI, headers or response body.
@@ -25,8 +28,144 @@ Stream<ui.Image> loadSpotlightPoster(
   Uri uri,
   Map<String, String> headers, {
   http.Client Function() clientFactory = createPosterClient,
+}) => _loadImage(
+  server,
+  uri,
+  headers,
+  clientFactory,
+  still: false,
+).map((frame) => frame.image);
+
+/// A playback grant alone is insufficient. Require a current bearer on the
+/// same API. An older server may return one video byte, discarded unread.
+Stream<SpotlightFrame> loadAlistStill(
+  Uri server,
+  Uri uri,
+  Map<String, String> headers, {
+  String targetHash = '',
+  required bool publicCard,
+  http.Client Function() clientFactory = createPosterClient,
 }) {
-  final output = StreamController<ui.Image>(sync: true);
+  if (!isAlistStillSource(server, uri) ||
+      (targetHash.isNotEmpty && !isAlistTargetHash(targetHash))) {
+    return const Stream.empty();
+  }
+  return _loadImage(
+    server,
+    uri,
+    headers,
+    clientFactory,
+    still: true,
+    targetHash: targetHash,
+    publicCard: publicCard,
+  );
+}
+
+http.AbortableRequest? _request(
+  Uri server,
+  Uri uri,
+  Map<String, String> headers,
+  Future<void> abort, {
+  required bool still,
+  required String targetHash,
+  required bool publicCard,
+  bool check = false,
+}) {
+  final auth = headers['authorization'] ?? headers['Authorization'];
+  if (auth == null ||
+      !RegExp(r'^Bearer \S+$').hasMatch(auth) ||
+      server.scheme != 'https' ||
+      server.host.isEmpty ||
+      server.userInfo.isNotEmpty ||
+      server.hasQuery ||
+      server.hasFragment ||
+      uri.userInfo.isNotEmpty ||
+      uri.hasFragment ||
+      uri.path.contains('%') ||
+      uri.path.contains('//') ||
+      !isServerApiResourceUrl(uri.toString(), server.toString())) {
+    return null;
+  }
+  return http.AbortableRequest('GET', uri, abortTrigger: abort)
+    ..followRedirects = false
+    ..headers.addAll({
+      'authorization': auth,
+      if (still) ...{
+        'x-violet-still': publicCard
+            ? (check ? 'public-check' : 'public')
+            : (check ? 'check' : '1'),
+        'range': 'bytes=0-0',
+        if (targetHash.isNotEmpty) 'x-violet-target': targetHash,
+      },
+      'accept': still ? 'image/jpeg' : _formats.join(', '),
+      'cache-control': 'no-store',
+    });
+}
+
+/// Confirm that a fresh grant still authorizes the cached frame. Neither the
+/// signed URL nor a second copy of the image is retained between checks.
+Future<StillAccess> checkAlistStillAccess(
+  Uri server,
+  Uri uri,
+  Map<String, String> headers, {
+  required String targetHash,
+  required String frameId,
+  required bool publicCard,
+  http.Client Function() clientFactory = createPosterClient,
+}) async {
+  if (!_frameId.hasMatch(frameId) ||
+      !isAlistStillSource(server, uri) ||
+      (targetHash.isNotEmpty && !isAlistTargetHash(targetHash))) {
+    return StillAccess.denied;
+  }
+  final abort = Completer<void>();
+  final request = _request(
+    server,
+    uri,
+    headers,
+    abort.future,
+    still: true,
+    targetHash: targetHash,
+    publicCard: publicCard,
+    check: true,
+  );
+  if (request == null) return StillAccess.denied;
+  final client = clientFactory();
+  try {
+    final response = await client
+        .send(request)
+        .timeout(const Duration(seconds: 5));
+    if (response.statusCode == 204) {
+      final actual = response.headers['x-violet-frame'];
+      if (actual == null || !_frameId.hasMatch(actual)) {
+        return StillAccess.denied;
+      }
+      return actual == frameId ? StillAccess.current : StillAccess.changed;
+    }
+    if (response.statusCode == 409) return StillAccess.changed;
+    if (response.statusCode == 429 || response.statusCode >= 500) {
+      throw const PreviewUnavailable();
+    }
+    return StillAccess.denied;
+  } catch (_) {
+    throw const PreviewUnavailable();
+  } finally {
+    abort.complete();
+    client.close();
+  }
+}
+
+Stream<SpotlightFrame> _loadImage(
+  Uri server,
+  Uri uri,
+  Map<String, String> headers,
+  http.Client Function() clientFactory, {
+  required bool still,
+  String targetHash = '',
+  bool publicCard = false,
+}) {
+  final limit = still ? 512 * 1024 : _maxBytes;
+  final output = StreamController<SpotlightFrame>(sync: true);
   final abort = Completer<void>();
   http.Client? client;
   Timer? deadline;
@@ -45,30 +184,17 @@ Stream<ui.Image> loadSpotlightPoster(
 
   Future<void> load() async {
     try {
-      final auth = headers['authorization'] ?? headers['Authorization'];
-      if (abort.isCompleted ||
-          auth == null ||
-          !RegExp(r'^Bearer \S+$').hasMatch(auth) ||
-          server.scheme != 'https' ||
-          server.host.isEmpty ||
-          server.userInfo.isNotEmpty ||
-          server.hasQuery ||
-          server.hasFragment ||
-          uri.userInfo.isNotEmpty ||
-          uri.hasFragment ||
-          uri.path.contains('%') ||
-          uri.path.contains('//') ||
-          !isServerApiResourceUrl(uri.toString(), server.toString())) {
-        return;
-      }
-      final request =
-          http.AbortableRequest('GET', uri, abortTrigger: abort.future)
-            ..followRedirects = false
-            ..headers.addAll({
-              'authorization': auth,
-              'accept': _formats.join(', '),
-              'cache-control': 'no-store',
-            });
+      if (abort.isCompleted) return;
+      final request = _request(
+        server,
+        uri,
+        headers,
+        abort.future,
+        still: still,
+        targetHash: targetHash,
+        publicCard: publicCard,
+      );
+      if (request == null) return;
       client = clientFactory();
       final response = await client!.send(request);
       if (abort.isCompleted) return;
@@ -76,6 +202,14 @@ Stream<ui.Image> loadSpotlightPoster(
         output.addError(const PosterAccessDenied());
         return;
       }
+      if (still &&
+          response.statusCode == 503 &&
+          response.headers['retry-after'] == '5') {
+        output.addError(const PreviewUnavailable());
+        return;
+      }
+      final frameId = response.headers['x-violet-frame'] ?? '';
+      if (still && !_frameId.hasMatch(frameId)) return;
       final type = response.headers['content-type']
           ?.split(';')
           .first
@@ -85,14 +219,14 @@ Stream<ui.Image> loadSpotlightPoster(
           response.statusCode != 200 ||
           response.isRedirect ||
           type == null ||
-          !_formats.contains(type) ||
-          (response.contentLength ?? 0) > _maxBytes) {
+          (still ? type != 'image/jpeg' : !_formats.contains(type)) ||
+          (response.contentLength ?? 0) > limit) {
         return;
       }
 
       final bytes = BytesBuilder(copy: false);
       await for (final chunk in response.stream) {
-        if (abort.isCompleted || bytes.length + chunk.length > _maxBytes) {
+        if (abort.isCompleted || bytes.length + chunk.length > limit) {
           return;
         }
         bytes.add(chunk);
@@ -101,7 +235,7 @@ Stream<ui.Image> loadSpotlightPoster(
       final image = await _decode(bytes.takeBytes(), type);
       if (image == null) return;
       if (!abort.isCompleted && output.hasListener && !output.isPaused) {
-        output.add(image);
+        output.add((image: image, frameId: frameId));
       } else {
         image.dispose();
       }
@@ -114,7 +248,7 @@ Stream<ui.Image> loadSpotlightPoster(
 
   output.onCancel = cancel;
   output.onListen = () {
-    deadline = Timer(const Duration(seconds: 5), finish);
+    deadline = Timer(Duration(seconds: still ? 17 : 5), finish);
     scheduleMicrotask(load);
   };
   return output.stream;

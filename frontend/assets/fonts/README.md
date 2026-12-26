@@ -2,7 +2,8 @@
 
 `SyncTvUiCjk.ttf` is a subset of Noto Sans SC under the SIL Open Font License
 in `OFL.txt`. The font retains its variable weight axis and covers printable
-characters in `lib/l10n/app_zh.arb`. Other text can use Flutter's normal fallback.
+characters in `lib/l10n/app_zh.arb` and common room and video title characters
+listed in `TITLE_TEXT` in the generator. Other text can use Flutter's normal fallback.
 Flutter Web loads this font from its asset manifest before running the app,
 avoiding delayed external fallback downloads for Chinese interface labels.
 
@@ -20,7 +21,8 @@ build/font-tools/bin/python tool/subset_ui_font.py --source build/NotoSansSC.ttf
 build/font-tools/bin/python tool/subset_ui_font.py --check
 ```
 
-CI checks the committed font's character map against localization messages.
+CI checks the committed font's character map against localization messages
+and the title character list.
 Normal application builds use the committed subset and require no Python or
 upstream font download. New user-generated characters are outside this subset's
 coverage guarantee. The font's retained copyright and license metadata and the

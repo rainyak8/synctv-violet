@@ -77,11 +77,6 @@ class _ThemeModeSelectorSheetState extends State<_ThemeModeSelectorSheet> {
           children: [
             Row(
               children: [
-                Icon(
-                  Icons.brightness_6_rounded,
-                  color: theme.colorScheme.primary,
-                ),
-                const SizedBox(width: 10),
                 Expanded(
                   child: Text(
                     l10n.appearanceSettingsTitle,
@@ -172,19 +167,14 @@ class _ThemeModeOption extends StatelessWidget {
         child: AppInkSurface(
           onTap: onTap,
           color: selected
-              ? theme.colorScheme.primaryContainer
+              ? theme.colorScheme.surfaceContainerHighest
               : theme.colorScheme.surface,
-          borderRadius: BorderRadius.circular(8),
-          borderSide: BorderSide(
-            color: selected
-                ? theme.colorScheme.primary
-                : theme.colorScheme.outlineVariant,
-          ),
+          borderRadius: BorderRadius.circular(5),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
             child: Row(
               children: [
-                Icon(icon, color: theme.colorScheme.primary),
+                Icon(icon, color: theme.colorScheme.onSurfaceVariant),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Text(

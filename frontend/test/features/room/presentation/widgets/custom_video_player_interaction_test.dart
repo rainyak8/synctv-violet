@@ -6,6 +6,8 @@ import 'package:flutter/gestures.dart'
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:synctv_app/core/presentation/widgets/app_form_controls.dart';
+import 'package:synctv_app/features/media_playback/viewer_quality.dart';
 import 'package:synctv_app/features/room/application/danmaku_stream_controller.dart';
 import 'package:synctv_app/l10n/app_localizations.dart';
 import 'package:synctv_app/features/room/presentation/widgets/custom_video_player.dart';
@@ -150,6 +152,7 @@ class _RecordingVideoPlayerController extends VideoPlayerController {
   }
 
   final List<Duration> seekPositions = [];
+  Completer<void>? pendingSeek;
   var playCalls = 0;
   var pauseCalls = 0;
   Object? nextPlayError;
@@ -159,6 +162,7 @@ class _RecordingVideoPlayerController extends VideoPlayerController {
   @override
   Future<void> seekTo(Duration position) async {
     seekPositions.add(position);
+    if (pendingSeek case final gate?) await gate.future;
     value = value.copyWith(position: position, isCompleted: false);
   }
 
@@ -205,7 +209,12 @@ bool _bottomBarVisible(WidgetTester tester) {
 }
 
 void main() {
+  final binding = TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() {
+    // Most tooltip assertions below use English. Individual players can
+    // still request another locale regardless of the browser's language.
+    binding.platformDispatcher.localesTestValue = const [Locale('en')];
+    addTearDown(binding.platformDispatcher.clearLocalesTestValue);
     documentParseRunner = parseInline;
   });
 
@@ -486,7 +495,7 @@ void main() {
   test('narrow playback controls retain only essential visible actions', () {
     final visibility = PlayerControlVisibility.forWidth(300, desktop: true);
 
-    expect(visibility.showTime, isFalse);
+    expect(visibility.showTime, isTrue);
     expect(visibility.showFullscreen, isTrue);
     expect(visibility.showVolume, isFalse);
     expect(visibility.showSync, isFalse);
@@ -654,6 +663,680 @@ void main() {
     },
   );
 
+  group('delayed seeks', () {
+    late _RecordingVideoPlayerController controller;
+    late DanmakuController danmaku;
+    late List<Duration> reported;
+
+    _RecordingVideoPlayerController player(int seconds) {
+      final value = _RecordingVideoPlayerController(
+        VideoPlayerValue(
+          duration: const Duration(minutes: 10),
+          position: Duration(seconds: seconds),
+          isInitialized: true,
+          isPlaying: true,
+          size: const Size(1920, 1080),
+        ),
+      );
+      addTearDown(value.dispose);
+      return value;
+    }
+
+    setUp(() {
+      controller = player(25);
+      danmaku = DanmakuController(const _EmptyDanmakuSource());
+      addTearDown(danmaku.dispose);
+      reported = [];
+    });
+
+    Widget app({String entry = 'A', bool enabled = true, bool pip = false}) =>
+        MaterialApp(
+          builder: buildThemedTestApp,
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: pip
+              ? PictureInPicturePlaybackSurface(
+                  controller: controller,
+                  danmakuController: danmaku,
+                  emptyState: const SizedBox.shrink(),
+                  canControlPlayback: enabled,
+                  playbackResourceIdentity: entry,
+                  onSeek: reported.add,
+                )
+              : CustomVideoPlayer(
+                  controller: controller,
+                  volumePreferences: _volumePreferences(),
+                  subtitleSource: const _EmptySubtitleSource(),
+                  title: 'Movie',
+                  playbackResourceIdentity: entry,
+                  canControlPlayback: enabled,
+                  onUserSeek: reported.add,
+                ),
+        );
+
+    Slider timeline(WidgetTester tester, {bool pip = false}) => tester.widget(
+      pip
+          ? find.byKey(const Key('picture_in_picture_progress_slider'))
+          : find.descendant(
+              of: find.byKey(const Key('playback_progress_slider')),
+              matching: find.byType(Slider),
+            ),
+    );
+
+    Completer<void> drag(
+      WidgetTester tester,
+      double value, {
+      bool pip = false,
+    }) {
+      final gate = controller.pendingSeek = Completer<void>();
+      final slider = timeline(tester, pip: pip);
+      slider.onChangeStart!(slider.value);
+      slider.onChanged!(value);
+      slider.onChangeEnd!(value);
+      return gate;
+    }
+
+    testWidgets('a failed seek releases the preview and accepts another seek', (
+      tester,
+    ) async {
+      await tester.pumpWidget(app());
+      final failed = drag(tester, 56000);
+      await tester.pump();
+      expect(timeline(tester).value, 56000);
+      failed.completeError(StateError('sensitive source information'));
+      await tester.pump();
+      controller.value = controller.value.copyWith(
+        position: const Duration(seconds: 27),
+      );
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.textContaining('sensitive source'), findsNothing);
+      expect(find.text('Operation failed: Playback progress'), findsOneWidget);
+      expect(timeline(tester).value, 27000);
+      expect(reported, isEmpty);
+      await tester.pump(const Duration(seconds: 5));
+      expect(_bottomBarVisible(tester), isFalse);
+      drag(tester, 78000).complete();
+      await tester.pump();
+      expect(reported, [const Duration(seconds: 78)]);
+      expect(tester.takeException(), isNull);
+    });
+
+    for (final change in [
+      'controller',
+      'attachment',
+      'permission',
+      'dispose',
+    ]) {
+      testWidgets('a late seek cannot act after a $change change', (
+        tester,
+      ) async {
+        await tester.pumpWidget(app());
+        final old = controller;
+        final pending = drag(tester, 56000);
+        await tester.pump();
+        old.value = old.value.copyWith(isPlaying: false);
+        if (change == 'controller') controller = player(4);
+        await tester.pumpWidget(
+          change == 'dispose'
+              ? const SizedBox()
+              : app(
+                  entry: change == 'attachment' ? 'B' : 'A',
+                  enabled: change != 'permission',
+                ),
+        );
+        if (change != 'dispose') {
+          expect(
+            timeline(tester).value,
+            controller.value.position.inMilliseconds,
+          );
+        }
+        pending.complete();
+        await tester.pump();
+        expect(old.playCalls, 0);
+        expect(reported, isEmpty);
+        expect(tester.takeException(), isNull);
+      });
+    }
+
+    testWidgets(
+      'completing an older request does not clear the latest preview',
+      (tester) async {
+        await tester.pumpWidget(app());
+        final first = drag(tester, 56000);
+        final second = drag(tester, 90000);
+        first.complete();
+        await tester.pump();
+        await tester.pump();
+        expect(timeline(tester).value, 90000);
+        expect(reported, isEmpty);
+        second.complete();
+        await tester.pump();
+        expect(reported, [const Duration(seconds: 90)]);
+      },
+    );
+
+    testWidgets('changing the entry while dragging discards the old release', (
+      tester,
+    ) async {
+      await tester.pumpWidget(app());
+      final slider = timeline(tester);
+      slider.onChangeStart!(slider.value);
+      slider.onChanged!(56000);
+      await tester.pumpWidget(app(entry: 'B'));
+      slider.onChanged!(58000);
+      slider.onChangeEnd!(58000);
+      await tester.pump();
+      expect(controller.seekPositions, isEmpty);
+      expect(timeline(tester).value, 25000);
+    });
+
+    testWidgets(
+      'picture-in-picture ignores stale failures after an entry change',
+      (tester) async {
+        await tester.pumpWidget(app(pip: true));
+        final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await mouse.addPointer(location: Offset.zero);
+        await mouse.moveTo(
+          tester.getCenter(find.byKey(const Key('picture_in_picture_surface'))),
+        );
+        await tester.pump();
+        final pending = drag(tester, 56, pip: true);
+        await tester.pump();
+        expect(timeline(tester, pip: true).value, 56);
+        await tester.pumpWidget(app(pip: true, entry: 'B'));
+        pending.completeError(StateError('old media'));
+        await tester.pump();
+        expect(timeline(tester, pip: true).value, 25);
+        expect(reported, isEmpty);
+        expect(find.textContaining('Operation failed'), findsNothing);
+        drag(tester, 32, pip: true).complete();
+        await tester.pump();
+        expect(reported, [const Duration(seconds: 32)]);
+        await mouse.removePointer();
+      },
+    );
+  });
+
+  group('long original quality stalls', () {
+    final action = find.byKey(const Key('playback_switch_smooth'));
+    late _RecordingVideoPlayerController controller;
+    late List<ViewerQuality> selected;
+
+    _RecordingVideoPlayerController createPlayer() {
+      final player = _RecordingVideoPlayerController(
+        const VideoPlayerValue(
+          duration: Duration(minutes: 4),
+          position: Duration(seconds: 12),
+          isInitialized: true,
+          isPlaying: true,
+          size: Size(1280, 720),
+        ),
+      );
+      addTearDown(player.dispose);
+      return player;
+    }
+
+    setUp(() {
+      controller = createPlayer();
+      selected = [];
+    });
+
+    Widget app({
+      ViewerQuality? quality = ViewerQuality.original,
+      String entry = 'one',
+      bool control = true,
+      bool live = false,
+      bool desktop = false,
+      bool chinese = false,
+    }) => MaterialApp(
+      locale: Locale(chinese ? 'zh' : 'en'),
+      builder: buildThemedTestApp,
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: CustomVideoPlayer(
+        controller: controller,
+        volumePreferences: _volumePreferences(),
+        subtitleSource: const _EmptySubtitleSource(),
+        title: 'Weekend movie',
+        playbackResourceIdentity: entry,
+        canControlPlayback: control,
+        isLive: live,
+        interactionMode: desktop
+            ? VideoPlayerInteractionMode.desktop
+            : VideoPlayerInteractionMode.mobile,
+        viewerQuality: quality == null
+            ? null
+            : (selected: quality, onSelected: selected.add),
+      ),
+    );
+
+    void buffering(bool value) {
+      controller.value = controller.value.copyWith(isBuffering: value);
+    }
+
+    testWidgets(
+      'five seconds of continuous waiting offers a single local action at 320',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(320, 180));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await tester.pumpWidget(app(chinese: true, control: false));
+        buffering(true);
+        await tester.pump(const Duration(milliseconds: 4999));
+        expect(action, findsNothing);
+        buffering(false);
+        buffering(true);
+        await tester.pump(const Duration(milliseconds: 4999));
+        expect(action, findsNothing);
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(action.hitTestable(), findsOneWidget);
+        expect(find.text('切至流畅'), findsOneWidget);
+        expect(selected, isEmpty);
+        final button = tester.getRect(action);
+        expect(button.right, lessThanOrEqualTo(320));
+        expect(button.left, greaterThan(180));
+        expect(button.bottom, lessThanOrEqualTo(180));
+        await tester.tapAt(const Offset(16, 72));
+        await tester.pump();
+        expect(_bottomBarVisible(tester), isTrue);
+        expect(tester.getRect(action).bottom, lessThanOrEqualTo(96));
+        final callback = tester
+            .widget<AppOverlayActionButton>(action)
+            .onPressed!;
+        await tester.tap(action);
+        callback();
+        await tester.pump(const Duration(seconds: 10));
+        expect(selected, [ViewerQuality.smooth]);
+        expect(controller.pauseCalls, 0);
+        expect(controller.seekPositions, isEmpty);
+        expect(action, findsNothing);
+        buffering(false);
+        buffering(true);
+        await tester.pump(const Duration(seconds: 5));
+        callback();
+        expect(selected, [ViewerQuality.smooth]);
+        expect(action, findsOneWidget);
+        buffering(false);
+        await tester.pump();
+        expect(action, findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'the local quality action accepts the keyboard without pausing',
+      (tester) async {
+        await tester.pumpWidget(app(desktop: true));
+        buffering(true);
+        await tester.pump(const Duration(seconds: 5));
+        final label = find.text('Use 480p');
+        Focus.of(tester.element(label)).requestFocus();
+        await tester.pump();
+        expect(action.hitTestable(), findsOneWidget);
+        await tester.sendKeyEvent(LogicalKeyboardKey.space);
+        await tester.pump();
+        expect(selected, [ViewerQuality.smooth]);
+        expect(controller.pauseCalls, 0);
+        expect(action, findsNothing);
+      },
+    );
+
+    testWidgets(
+      'initial waiting, pause, live and other quality settings never suggest a switch',
+      (tester) async {
+        buffering(true);
+        await tester.pumpWidget(app());
+        await tester.pump(const Duration(seconds: 6));
+        expect(action, findsNothing);
+        for (final quality in [
+          null,
+          ViewerQuality.adaptive,
+          ViewerQuality.smooth,
+          ViewerQuality.hd,
+        ]) {
+          buffering(false);
+          await tester.pumpWidget(app(quality: quality));
+          buffering(true);
+          await tester.pump(const Duration(seconds: 6));
+          expect(action, findsNothing);
+        }
+        buffering(false);
+        await tester.pumpWidget(app(live: true));
+        buffering(true);
+        await tester.pump(const Duration(seconds: 6));
+        expect(action, findsNothing);
+        buffering(false);
+        await tester.pumpWidget(app());
+        buffering(true);
+        await tester.pump(const Duration(seconds: 3));
+        await controller.pause();
+        await tester.pump(const Duration(seconds: 6));
+        expect(action, findsNothing);
+        expect(selected, isEmpty);
+      },
+    );
+
+    testWidgets('a seek clears the action until actual playback resumes', (
+      tester,
+    ) async {
+      await tester.pumpWidget(app());
+      buffering(true);
+      await tester.pump(const Duration(seconds: 5));
+      expect(action, findsOneWidget);
+      final slider = tester.widget<Slider>(
+        find.descendant(
+          of: find.byKey(const Key('playback_progress_slider')),
+          matching: find.byType(Slider),
+        ),
+      );
+      slider.onChangeStart!(slider.value);
+      await tester.pump(const Duration(seconds: 6));
+      expect(action, findsNothing);
+      final pending = controller.pendingSeek = Completer<void>();
+      slider.onChangeEnd!(78000);
+      await tester.pump(const Duration(seconds: 6));
+      expect(action, findsNothing);
+      pending.complete();
+      await tester.pump(const Duration(seconds: 6));
+      expect(action, findsNothing);
+      buffering(false);
+      buffering(true);
+      await tester.pump(const Duration(seconds: 5));
+      expect(action, findsOneWidget);
+      expect(selected, isEmpty);
+    });
+
+    for (final change in [
+      'replacement',
+      'attachment',
+      'permission',
+      'quality',
+      'dispose',
+    ]) {
+      testWidgets('a retained action is inert after $change', (tester) async {
+        await tester.pumpWidget(app());
+        buffering(true);
+        await tester.pump(const Duration(seconds: 5));
+        final callback = tester
+            .widget<AppOverlayActionButton>(action)
+            .onPressed!;
+        if (change == 'replacement') controller = createPlayer();
+        await tester.pumpWidget(
+          change == 'dispose'
+              ? const SizedBox()
+              : app(
+                  entry: change == 'attachment' ? 'two' : 'one',
+                  control: change != 'permission',
+                  quality: change == 'quality' ? null : ViewerQuality.original,
+                ),
+        );
+        callback();
+        await tester.pump(const Duration(seconds: 8));
+        expect(action, findsNothing);
+        expect(selected, isEmpty);
+        expect(tester.takeException(), isNull);
+      });
+    }
+  });
+
+  group('cinema controls', () {
+    Future<_RecordingVideoPlayerController> mount(
+      WidgetTester tester, {
+      Size size = const Size(390, 220),
+      bool live = false,
+      bool playing = true,
+      bool owner = true,
+      VoidCallback? onPrevious,
+      ViewerQualityControl? quality,
+      Widget? diagnostics,
+    }) async {
+      await tester.binding.setSurfaceSize(size);
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final controller = _RecordingVideoPlayerController(
+        VideoPlayerValue(
+          duration: const Duration(hours: 2),
+          position: const Duration(minutes: 21, seconds: 39),
+          isInitialized: true,
+          isPlaying: playing,
+          size: const Size(1920, 1080),
+          buffered: [
+            DurationRange(
+              const Duration(minutes: 21),
+              const Duration(minutes: 26),
+            ),
+            DurationRange(
+              const Duration(minutes: 77),
+              const Duration(minutes: 80),
+            ),
+          ],
+        ),
+      );
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          builder: buildThemedTestApp,
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: CustomVideoPlayer(
+            volumePreferences: _volumePreferences(),
+            subtitleSource: const _EmptySubtitleSource(),
+            controller: controller,
+            title: 'The Midnight Express',
+            viewerQuality: quality,
+            diagnosticsBuilder: (_) => diagnostics,
+            interactionMode: size.width < 500
+                ? VideoPlayerInteractionMode.mobile
+                : VideoPlayerInteractionMode.desktop,
+            canControlPlayback: owner,
+            isLive: live,
+            onToggleFullScreen: () {},
+            onSurfaceFullScreen: () {},
+            onSync: () {},
+            onPrevious: onPrevious ?? () {},
+            onNext: () {},
+          ),
+        ),
+      );
+      await tester.pump();
+      return controller;
+    }
+
+    final track = find.byKey(const Key('playback_progress_slider'));
+    Slider slider(WidgetTester tester) => tester.widget<Slider>(
+      find.descendant(of: track, matching: find.byType(Slider)),
+    );
+
+    for (final size in const [
+      Size(320, 180),
+      Size(390, 220),
+      Size(580, 340),
+      Size(1280, 720),
+    ]) {
+      testWidgets('timeline spans the picture above the controls at $size', (
+        tester,
+      ) async {
+        await mount(tester, size: size);
+        final timeline = tester.getRect(track);
+        expect(timeline.width, greaterThanOrEqualTo(size.width - 48));
+        expect(
+          timeline.bottom,
+          lessThanOrEqualTo(
+            tester.getRect(find.byKey(const Key('playback_next_button'))).top,
+          ),
+        );
+        expect(find.text('21:39'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      });
+    }
+
+    testWidgets(
+      'buffer rail never crosses a gap or the end, including for spectators',
+      (tester) async {
+        final controller = await mount(tester, owner: false);
+        expect(slider(tester).onChanged, isNull);
+        expect(
+          slider(tester).secondaryTrackValue,
+          const Duration(minutes: 26).inMilliseconds,
+        );
+        controller.value = controller.value.copyWith(
+          position: const Duration(minutes: 30),
+        );
+        await tester.pump();
+        expect(slider(tester).secondaryTrackValue, isNull);
+        controller.value = controller.value.copyWith(
+          buffered: [DurationRange(Duration.zero, const Duration(hours: 3))],
+        );
+        await tester.pump();
+        expect(slider(tester).secondaryTrackValue, slider(tester).max);
+        controller.value = controller.value.copyWith(duration: Duration.zero);
+        await tester.pump();
+        expect(slider(tester).secondaryTrackValue, isNull);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'dragging previews the destination without seeking or showing stale buffer',
+      (tester) async {
+        final controller = await mount(tester);
+        final initial = slider(tester);
+        initial.onChangeStart!(initial.value);
+        initial.onChanged!(4023150);
+        await tester.pump();
+        expect(find.text('01:07:03'), findsOneWidget);
+        expect(slider(tester).secondaryTrackValue, isNull);
+        expect(controller.seekPositions, isEmpty);
+        await tester.pump(const Duration(seconds: 5));
+        expect(_bottomBarVisible(tester), isTrue);
+        initial.onChangeEnd!(4023150);
+        await tester.pump();
+        expect(controller.seekPositions, [
+          const Duration(milliseconds: 4023150),
+        ]);
+      },
+    );
+
+    testWidgets('live playback omits the seek rail', (tester) async {
+      await mount(tester, live: true);
+      expect(track, findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('a remote start dismisses idle controls after a long pause', (
+      tester,
+    ) async {
+      final controller = await mount(
+        tester,
+        size: const Size(940, 540),
+        playing: false,
+      );
+      await tester.pump(const Duration(seconds: 8));
+      expect(_bottomBarVisible(tester), isTrue);
+      controller.value = controller.value.copyWith(isPlaying: true);
+      await tester.pump(const Duration(seconds: 4));
+      expect(_bottomBarVisible(tester), isFalse);
+    });
+
+    testWidgets('speed can be selected by keyboard and remains visible', (
+      tester,
+    ) async {
+      final controller = await mount(tester, size: const Size(1200, 700));
+      final button = byAppTooltip('Playback speed 1.00x');
+      final icon = tester.element(
+        find.descendant(of: button, matching: find.byType(Icon)),
+      );
+      Focus.of(icon).requestFocus();
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(find.byType(SimpleDialog), findsOneWidget);
+      final choice = find.text('1.50x');
+      Focus.of(tester.element(choice)).requestFocus();
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(controller.playbackSpeeds, [1.5]);
+      expect(find.text('1.5×'), findsOneWidget);
+    });
+
+    testWidgets(
+      'large text leaves space for the title, diagnostics and quality menu',
+      (tester) async {
+        tester.platformDispatcher.textScaleFactorTestValue = 2;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        await mount(
+          tester,
+          size: const Size(320, 180),
+          diagnostics: const Wrap(
+            children: [Text('Delay 168 ms'), Text('Deviation 0.60 s')],
+          ),
+          quality: (selected: ViewerQuality.smooth, onSelected: (_) {}),
+        );
+        expect(
+          tester.getSize(find.text('The Midnight Express')).width,
+          greaterThan(90),
+        );
+        await tester.tap(find.byKey(const Key('playback_overflow_button')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('playback_quality_action')).hitTestable(),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets('brief stalls do not flash the buffering overlay', (
+      tester,
+    ) async {
+      final controller = await mount(tester);
+      final overlay = find.byKey(const Key('playback_buffering'));
+      controller.value = controller.value.copyWith(isBuffering: true);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(overlay, findsNothing);
+      controller.value = controller.value.copyWith(isBuffering: false);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(overlay, findsNothing);
+      controller.value = controller.value.copyWith(isBuffering: true);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(overlay, findsOneWidget);
+      controller.value = controller.value.copyWith(isBuffering: false);
+      await tester.pump();
+      expect(overlay, findsNothing);
+    });
+
+    testWidgets(
+      'desktop controls hide without pointer motion and return on keyboard navigation',
+      (tester) async {
+        var previous = 0;
+        final controller = await mount(
+          tester,
+          size: const Size(1200, 700),
+          onPrevious: () => previous++,
+        );
+        await tester.pump(const Duration(seconds: 4));
+        expect(_bottomBarVisible(tester), isFalse);
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pump();
+        expect(_bottomBarVisible(tester), isTrue);
+        await tester.pump(const Duration(seconds: 5));
+        expect(_bottomBarVisible(tester), isTrue);
+        final button = find.byKey(const Key('playback_previous_button'));
+        final icon = tester.element(
+          find.descendant(of: button, matching: find.byType(Icon)),
+        );
+        Focus.of(icon).requestFocus();
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.space);
+        await tester.pump();
+        expect(previous, 1);
+        expect(controller.pauseCalls, 0);
+      },
+    );
+  });
+
   testWidgets('progress slider seeks and reports the same millisecond target', (
     tester,
   ) async {
@@ -782,7 +1465,12 @@ void main() {
     );
     await tester.pump();
 
-    expect(find.byKey(const Key('playback_autoplay_unmute')), findsOneWidget);
+    final unmute = find.byKey(const Key('playback_autoplay_unmute'));
+    expect(unmute.hitTestable(), findsOneWidget);
+    expect(
+      tester.getRect(unmute).overlaps(tester.getRect(find.text('Video'))),
+      isFalse,
+    );
     expect(controller.value.volume, 0);
 
     await tester.tapAt(tester.getCenter(find.byType(CustomVideoPlayer)));
@@ -1819,7 +2507,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 120));
 
-    final option = find.byKey(const ValueKey('playback_speed_option_2.0'));
+    final option = find.text('2x');
     final menu = find.byKey(const Key('playback_speed_menu_hover_region'));
     expect(option, findsOneWidget);
     expect(menu, findsOneWidget);
@@ -1897,7 +2585,7 @@ void main() {
       final speedCenter = tester.getCenter(speed);
       await mouse.moveTo(speedCenter);
       await tester.pump(const Duration(milliseconds: 120));
-      final option = find.byKey(const ValueKey('playback_speed_option_2.0'));
+      final option = find.text('2x');
       expect(option, findsOneWidget);
 
       await mouse.moveTo(speedCenter);
@@ -2768,6 +3456,7 @@ void main() {
       VoidCallback? onSurfaceFullScreen,
       VoidCallback? onTrueFullScreen,
       VoidCallback? onUseProxy,
+      ViewerQualityControl? viewerQuality,
       bool canControlPlayback = true,
       ValueChanged<bool>? onUserPlaybackStateChanged,
     }) async {
@@ -2785,6 +3474,7 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           builder: buildThemedTestApp,
+          locale: viewerQuality == null ? null : const Locale('zh'),
           localizationsDelegates: AppLocalizations.localizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
           home: Scaffold(
@@ -2800,6 +3490,7 @@ void main() {
                 onSurfaceFullScreen: onSurfaceFullScreen,
                 onTrueFullScreen: onTrueFullScreen,
                 onUseProxy: onUseProxy,
+                viewerQuality: viewerQuality,
                 canControlPlayback: canControlPlayback,
                 isPlaybackExpectedToBePlaying: () => true,
                 onUserPlaybackStateChanged: onUserPlaybackStateChanged,
@@ -2865,6 +3556,7 @@ void main() {
       await tester.tap(overflow);
       await tester.pumpAndSettle();
       expect(find.descendant(of: menu, matching: action), findsOneWidget);
+      expect(find.byKey(const Key('playback_quality_action')), findsNothing);
       final l10n = AppLocalizations.of(tester.element(action));
       expect(
         find.descendant(
@@ -2877,6 +3569,49 @@ void main() {
       await tester.pumpAndSettle();
       expect(calls, 1);
       expect(menu, findsNothing);
+    });
+
+    testWidgets('viewers without room control can change only their quality', (
+      tester,
+    ) async {
+      final changes = <ViewerQuality>[];
+      final controller = await mount(
+        tester,
+        canControlPlayback: false,
+        onUseProxy: () => fail('Unexpected proxy switch'),
+        onUserPlaybackStateChanged: (_) => fail('Unexpected room command'),
+        viewerQuality: (selected: ViewerQuality.hd, onSelected: changes.add),
+      );
+      final quality = find.byKey(const Key('playback_quality_action'));
+      for (final choice in ViewerQuality.values) {
+        await tester.tap(overflow);
+        await tester.pumpAndSettle();
+        expect(
+          find.descendant(of: quality, matching: find.text('高清 720p')),
+          findsOneWidget,
+        );
+        await tester.tap(quality);
+        await tester.pumpAndSettle();
+        for (final label in ['原画', '自动', '流畅 480p', '高清 720p']) {
+          expect(
+            find.descendant(of: menu, matching: find.text(label)),
+            findsOneWidget,
+          );
+        }
+        expect(find.byIcon(Icons.radio_button_checked_rounded), findsOneWidget);
+        await tester.tap(find.byKey(Key('playback_quality_${choice.name}')));
+        await tester.pumpAndSettle();
+        expect(menu, findsNothing);
+      }
+      expect(changes, [
+        ViewerQuality.original,
+        ViewerQuality.adaptive,
+        ViewerQuality.smooth,
+      ]);
+      expect(controller.playCalls, 0);
+      expect(controller.pauseCalls, 0);
+      expect(controller.seekPositions, isEmpty);
+      expect(controller.playbackSpeeds, isEmpty);
     });
 
     testWidgets('a viewer can resume locally without controlling the room', (

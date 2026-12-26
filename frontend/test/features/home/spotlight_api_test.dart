@@ -41,6 +41,7 @@ void main() {
         return changed('playback-state', 'playbackState', {
           'roomId': room,
           'playingMediaId': mediaId,
+          'targetHash': 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
           'isPlaying': true,
           'speed': 1,
           'position': 3,
@@ -111,6 +112,7 @@ void main() {
         await service.watchPlaybackState(room).first
             as RoomResourceChanged<SyncTvPlaybackStatus>;
     expect(state.snapshot!.isPlaying, isTrue);
+    expect(hasNoPlaybackTarget(state.snapshot!), isTrue);
     expect(state.snapshot!.entry!.roomId, room);
     expect(state.snapshot!.entry!.id, mediaId);
     final media = await service.getMedia(room, mediaId);
@@ -124,6 +126,96 @@ void main() {
     expect(
       roomFrameUri(server, room, mediaId, snapshot.snapshot!.entry),
       server.resolve(video),
+    );
+  });
+
+  test('dynamic watch and playlist detail resolve one signed MKV file', () async {
+    const playlist = 'pl_1';
+    const hash =
+        'ecd01a6d1ef764976f5a7c27cc6b595e2188e4f15ffef3cda0d00376404a1ab9';
+    const file =
+        '/api/playback-providers/$room/alist/AbC-123/files/violet_mkv/0?sig=1.test&uid=usr_1&exp=4102444800';
+    final transport = MockClient((request) async {
+      expect(request.url.origin, base);
+      switch (request.url.path) {
+        case '/api/rooms/$room/watch/playback-state':
+          return changed('playback-state', 'playbackState', {
+            'roomId': room,
+            'playingPlaylistId': playlist,
+            'isPlaying': true,
+            'targetHash': hash,
+            'target': {
+              'alist': {'relativePath': '/episode-02.mkv'},
+            },
+          });
+        case '/api/rooms/$room/playlists/$playlist':
+          return http.Response(
+            jsonEncode({
+              'playlist': {
+                'id': playlist,
+                'roomId': room,
+                'isDynamic': true,
+                'sourceProvider': 'SOURCE_PROVIDER_ALIST',
+                'availability': 'RESOURCE_AVAILABILITY_AVAILABLE',
+                'creatorId': 'usr_1',
+              },
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        case '/api/rooms/$room/watch/playback':
+          return changed('playback', 'playback', {
+            'roomId': room,
+            'playlistId': playlist,
+            'target': {
+              'alist': {'relativePath': '/episode-02.mkv'},
+            },
+            'provider': 'SOURCE_PROVIDER_ALIST',
+            'defaultMode': 'proxy_direct',
+            'playbackInfos': {
+              'proxy_direct': {
+                'medias': [
+                  {
+                    'format': 'hls',
+                    'url': '/api/violet-mkv/v1/external.m3u8$file',
+                  },
+                ],
+              },
+            },
+          });
+        default:
+          fail('Unexpected request');
+      }
+    });
+    addTearDown(transport.close);
+    final media = SyncTvRoomMediaDomainService(
+      SyncTvApiClient(
+        baseUrl: base,
+        session: SyncTvSession(),
+        httpClient: transport,
+      ),
+    );
+    final state =
+        await media.watchPlaybackState(room).first
+            as RoomResourceChanged<SyncTvPlaybackStatus>;
+    expect(hasAlistPlaybackTarget(state.snapshot!), isTrue);
+    final detail = (await media.getPlaylist(room, playlist)).playlist;
+    expect(isPreviewablePlaylist(room, playlist, 'usr_1', detail), isTrue);
+    expect(isPreviewablePlaylist(room, playlist, 'usr_2', detail), isFalse);
+    final snapshot =
+        await media.watchPlaybackSnapshot(room).first
+            as RoomResourceChanged<SyncTvPlaybackStatus>;
+    final entry = snapshot.snapshot!.entry;
+    expect(roomFrameUri(server, room, playlist, entry), isNull);
+    expect(
+      roomFrameUri(
+        server,
+        room,
+        playlist,
+        entry,
+        targetHash: state.snapshot!.targetHash,
+      ),
+      server.resolve(file),
     );
   });
 }

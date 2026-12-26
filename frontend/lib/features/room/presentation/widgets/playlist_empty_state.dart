@@ -11,35 +11,58 @@ class PlaylistEmptyState extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Center(
-      child: AppSingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            AppEmptyState(
-              icon: Icons.movie_filter_outlined,
-              iconSize: compact ? 32 : 44,
-              iconColor: theme.colorScheme.primary,
-              titleStyle: theme.textTheme.titleMedium,
-              subtitleStyle: theme.textTheme.bodyMedium?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-              title: context.l10n.playlistEmpty,
-              subtitle: context.l10n.playlistEmptyDescription,
-              maxWidth: 280,
+    return LayoutBuilder(
+      builder: (context, bounds) {
+        final short = bounds.maxHeight < 150;
+        return Align(
+          alignment: compact ? const Alignment(0, -0.25) : Alignment.center,
+          child: AppSingleChildScrollView(
+            padding: EdgeInsets.symmetric(
+              horizontal: 12,
+              vertical: short ? 4 : 12,
             ),
-            if (onAdd != null) ...[
-              const SizedBox(height: 8),
-              AppActionButton(
-                onPressed: onAdd,
-                icon: Icons.add_rounded,
-                label: context.l10n.addMedia,
-                style: AppActionButtonStyle.tonal,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 280),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    context.l10n.playlistEmpty,
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  if (!short || onAdd == null) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      context.l10n.playlistEmptyDescription,
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                  if (onAdd != null) ...[
+                    SizedBox(
+                      height: short
+                          ? 8
+                          : compact
+                          ? 14
+                          : 20,
+                    ),
+                    AppActionButton(
+                      onPressed: onAdd,
+                      icon: Icons.add_rounded,
+                      label: context.l10n.addMedia,
+                    ),
+                  ],
+                ],
               ),
-            ],
-          ],
-        ),
-      ),
+            ),
+          ),
+        );
+      },
     );
   }
 }

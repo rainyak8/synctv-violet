@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -6,12 +7,194 @@ import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:synctv_app/features/home/application/spotlight_session.dart';
 import 'package:synctv_app/features/home/infrastructure/spotlight_poster.dart';
 
 void main() {
   final server = Uri.parse('https://example.test/violet');
   final poster = Uri.parse('$server/api/providers/synology/image?kind=poster');
   const headers = {'authorization': 'Bearer offline', 'X-Origin': 'discard'};
+  final file = Uri.parse(
+    '$server/api/playback-providers/room_1/alist/v1/files/violet_mkv/0?sig=1.test&uid=usr_1&exp=4102444800',
+  );
+  const hash =
+      'ecd01a6d1ef764976f5a7c27cc6b595e2188e4f15ffef3cda0d00376404a1ab9';
+  const frameId = '123456789abcdef0123456789abcdef0';
+
+  test(
+    'recheck uses a signed same-origin grant and never fetches a new frame',
+    () async {
+      var calls = 0;
+      Future<StillAccess> check(
+        Uri uri,
+        int status, {
+        String? id = frameId,
+        bool publicCard = false,
+      }) => checkAlistStillAccess(
+        server,
+        uri,
+        headers,
+        targetHash: hash,
+        frameId: frameId,
+        publicCard: publicCard,
+        clientFactory: () => MockClient((request) async {
+          calls++;
+          expect(request.url, file);
+          expect(request.followRedirects, isFalse);
+          expect(request.headers['authorization'], headers['authorization']);
+          expect(
+            request.headers['x-violet-still'],
+            publicCard ? 'public-check' : 'check',
+          );
+          expect(request.headers['x-violet-target'], hash);
+          expect(request.headers['range'], 'bytes=0-0');
+          return http.Response('', status, headers: {'x-violet-frame': ?id});
+        }),
+      );
+      expect(
+        await check(file.replace(host: 'other.test'), 204),
+        StillAccess.denied,
+      );
+      expect(calls, 0);
+      expect(await check(file, 204), StillAccess.current);
+      expect(await check(file, 204, publicCard: true), StillAccess.current);
+      expect(await check(file, 204, id: 'a' * 32), StillAccess.changed);
+      expect(await check(file, 204, id: null), StillAccess.denied);
+      expect(await check(file, 403, publicCard: true), StillAccess.denied);
+      expect(await check(file, 206), StillAccess.denied);
+      expect(await check(file, 409), StillAccess.changed);
+      await expectLater(check(file, 503), throwsA(isA<PreviewUnavailable>()));
+      expect(calls, 8);
+    },
+  );
+
+  testWidgets(
+    'a still requires session and signed file and decodes only a bounded JPEG',
+    (tester) async {
+      // A 32x18 solid red frame produced by FFmpeg.
+      final bytes = base64Decode(
+        '/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYzLjI0LjEwMAD/2wBDAAgEBAQEBAUFBQUFBQYGBgYGBgYGBgYGBgYHBwcICAgHBwcGBgcHCAgICAkJCQgICAgJCQoKCgwMCwsODg4RERT/xABNAAEBAAAAAAAAAAAAAAAAAAAABgEBAQEAAAAAAAAAAAAAAAAAAAYHEAEAAAAAAAAAAAAAAAAAAAAAEQEAAAAAAAAAAAAAAAAAAAAA/8AAEQgAEgAgAwEiAAIRAAMRAP/aAAwDAQACEQMRAD8AiwEm38AAAAAB/9k=',
+      );
+      late http.Request sent;
+      final client = MockClient((request) async {
+        sent = request;
+        return http.Response.bytes(
+          bytes,
+          200,
+          headers: {'content-type': 'image/jpeg', 'x-violet-frame': frameId},
+        );
+      });
+      final frame = await tester.runAsync(
+        () => loadAlistStill(
+          server,
+          file,
+          headers,
+          targetHash: hash,
+          publicCard: false,
+          clientFactory: () => client,
+        ).single,
+      );
+      expect(frame!.frameId, frameId);
+      final image = frame.image;
+      addTearDown(image.dispose);
+      expect((image.width, image.height), (32, 18));
+      expect(sent.url, file);
+      expect(sent.followRedirects, isFalse);
+      expect(sent.headers['authorization'], headers['authorization']);
+      expect(sent.headers['range'], 'bytes=0-0');
+      expect(sent.headers['x-violet-target'], hash);
+      expect(sent.headers['x-violet-still'], '1');
+      expect(sent.headers['x-violet-direct'], isNull);
+      expect(sent.headers['x-origin'], isNull);
+    },
+  );
+
+  test(
+    'public artwork requests require a public grant even on a warm cache',
+    () async {
+      for (final status in [403, 503]) {
+        final client = MockClient((request) async {
+          expect(request.headers['x-violet-still'], 'public');
+          return http.Response('', status, headers: {'retry-after': '5'});
+        });
+        await expectLater(
+          loadAlistStill(
+            server,
+            file,
+            headers,
+            publicCard: true,
+            clientFactory: () => client,
+          ).toList(),
+          throwsA(
+            status == 403
+                ? isA<PosterAccessDenied>()
+                : isA<PreviewUnavailable>(),
+          ),
+        );
+      }
+    },
+  );
+
+  test(
+    'invalid, unsigned or foreign still requests cannot send credentials',
+    () async {
+      var calls = 0;
+      final client = MockClient((_) async {
+        calls++;
+        return http.Response('', 403);
+      });
+      for (final uri in [
+        poster,
+        file.replace(host: 'other.test'),
+        file.replace(query: ''),
+        file.replace(fragment: 'invalid'),
+      ]) {
+        expect(
+          await loadAlistStill(
+            server,
+            uri,
+            headers,
+            publicCard: true,
+            clientFactory: () => client,
+          ).toList(),
+          isEmpty,
+        );
+      }
+      expect(
+        await loadAlistStill(
+          server,
+          file,
+          const {},
+          publicCard: false,
+          clientFactory: () => client,
+        ).toList(),
+        isEmpty,
+      );
+      expect(
+        await loadAlistStill(
+          server,
+          file,
+          headers,
+          targetHash: '/private',
+          publicCard: false,
+          clientFactory: () => client,
+        ).toList(),
+        isEmpty,
+      );
+      expect(calls, 0);
+      await expectLater(
+        loadAlistStill(
+          server,
+          file,
+          headers,
+          publicCard: false,
+          clientFactory: () => client,
+        ).toList(),
+        throwsA(isA<PosterAccessDenied>()),
+      );
+      expect(calls, 1);
+    },
+  );
 
   Stream<ui.Image> load(
     http.Client client, {

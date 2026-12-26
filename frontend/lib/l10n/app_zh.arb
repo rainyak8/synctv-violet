@@ -2,6 +2,8 @@
   "@@locale": "zh",
   "appTitle": "Violet",
   "appTagline": "让距离不再是距离",
+  "homeWelcomeTitle": "今晚一起看",
+  "homeWelcomeDetail": "创建房间分享影片，或打开邀请链接加入。",
   "language": "语言",
   "languageSettingsTitle": "显示语言",
   "languageSettingsDescription": "选择 Violet 界面使用的语言。",

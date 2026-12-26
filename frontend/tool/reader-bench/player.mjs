@@ -1,5 +1,6 @@
 // Serialized and evaluated in our isolated Chrome page.
-export async function playCase({ url, format, mode, start, jump, back, seconds, timeout }) {
+export async function playCase({ url, format, mode, start, jump, back, seconds, timeout,
+  speed = 1, sustain = 0 }) {
   const video = document.createElement('video');
   Object.assign(video, { muted: true, playsInline: true, preload: 'auto', width: 640, height: 360 });
   document.body.appendChild(video);
@@ -42,8 +43,9 @@ export async function playCase({ url, format, mode, start, jump, back, seconds, 
       video.requestVideoFrameCallback(onFrame);
     });
   }
-  async function advance(pos) {
-    while (video.currentTime < pos + seconds || video.seeking || video.readyState < 2) {
+  async function advance(stage) {
+    while (sustain ? time() - stage.playMs < sustain * 1000 :
+      video.currentTime < stage.playPos + seconds || video.seeking || video.readyState < 2) {
       await new Promise(resolve => setTimeout(resolve, 20));
       if (video.error || !video.isConnected) return;
     }
@@ -56,13 +58,17 @@ export async function playCase({ url, format, mode, start, jump, back, seconds, 
       info.reader = Boolean(session?.url);
     }
     info.prepareMs = time();
-    for (const [kind, pos] of [['open', start], ['cold', jump], ['back', back]]) {
+    const targets = [['open', start]];
+    if (!sustain) targets.push(['cold', jump], ['back', back]);
+    for (const [kind, pos] of targets) {
       const begins = kind === 'open' ? 0 : time();
       const ready = frame(pos);
       let playing;
       if (kind === 'open') {
         video.src = (session?.url || url) + (pos > 0 ? '#t=' + pos : '');
+        video.defaultPlaybackRate = speed;
         video.load();
+        video.playbackRate = speed;
         playing = video.play();
       } else {
         video.currentTime = pos;
@@ -71,12 +77,16 @@ export async function playCase({ url, format, mode, start, jump, back, seconds, 
       const stage = { kind, atMs: begins, frameMs: shown.ms - begins, shown: shown.mediaTime };
       info.stages.push(stage);
       const before = video.getVideoPlaybackQuality().totalVideoFrames;
-      await limit(advance(video.currentTime), kind + ' progression');
+      stage.playMs = time();
+      stage.playPos = video.currentTime;
+      await limit(advance(stage), kind + ' progression');
       const after = video.getVideoPlaybackQuality();
       Object.assign(stage, {
         untilMs: time(), position: +video.currentTime.toFixed(3),
         frames: after.totalVideoFrames - before, dropped: after.droppedVideoFrames,
       });
+      stage.actualSpeed = +((video.currentTime - stage.playPos) * 1000 /
+        Math.max(1, stage.untilMs - stage.playMs)).toFixed(3);
       if (stage.frames < 1) throw Error(kind + ' no decoded frames');
     }
     info.duration = +video.duration.toFixed(3);

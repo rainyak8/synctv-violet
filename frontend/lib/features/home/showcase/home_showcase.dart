@@ -171,6 +171,7 @@ HomeViewState homeShowcaseState({
 
 HomeViewCallbacks homeShowcaseCallbacks({
   VoidCallback? onOpenServerSettings,
+  VoidCallback? onOpenLogin,
   ValueChanged<SyncTvRoom>? onOpenRoom,
   ValueChanged<SyncTvRoom>? onToggleFavorite,
   ValueChanged<String>? onSearch,
@@ -180,7 +181,7 @@ HomeViewCallbacks homeShowcaseCallbacks({
   openThemeModeSelector: () {},
   openLanguageSelector: () {},
   openAbout: () {},
-  openLogin: () {},
+  openLogin: onOpenLogin ?? () {},
   openJoinRoom: () {},
   openCreateRoom: () {},
   openAccountCenter: () {},

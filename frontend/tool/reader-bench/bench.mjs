@@ -15,6 +15,8 @@ const options = {
   rate: +(args.rate ?? 512), shared: +(args.shared ?? 0), latency: +(args.latency ?? 135),
   start: +(args.start ?? 80.3), jump: +(args.jump ?? 275.5), back: +(args.back ?? 80.6),
   seconds: +(args.seconds ?? 0.8), timeout: +(args.timeout ?? 18000), repeat: +(args.repeat ?? 1),
+  speed: +(args.speed ?? 1), sustain: +(args.sustain ?? 0),
+  hd: args.hd === 'on',
   requireReader: args.strict === 'on', jitter: +(args.jitter ?? 0), sameOrigin: args.origin === 'same',
 };
 if (options.modes.some(m => !['native', 'reader'].includes(m)) ||
@@ -24,6 +26,7 @@ for (const [name, value] of Object.entries(options)) {
   if (typeof value === 'number' && (!Number.isFinite(value) || value < 0)) throw Error('Invalid ' + name);
 }
 if (!Number.isInteger(options.repeat) || options.repeat < 1) throw Error('Invalid repeat count');
+if (!options.speed || options.sustain * 1000 >= options.timeout) throw Error('Check speed and sustain vs timeout');
 
 async function page(browser, server, id) {
   await browser.navigate(server.origin + '/?case=' + id);
@@ -56,13 +59,14 @@ function stallsDuringPlayback(result) {
   for (const stage of result.stages) {
     let started;
     for (const event of result.events) {
-      if (event.ms <= stage.atMs + stage.frameMs || event.ms > stage.untilMs) continue;
+      if (event.ms <= stage.playMs || event.ms > stage.untilMs) continue;
       if (event.kind === 'waiting') started ??= event.ms;
       if (event.kind === 'playing' && started !== undefined) {
         stalls.push({ stage: stage.kind, at: started, ms: event.ms - started });
         started = undefined;
       }
     }
+    if (started !== undefined) stalls.push({ stage: stage.kind, at: started, ms: stage.untilMs - started });
   }
   return stalls;
 }
@@ -84,12 +88,13 @@ async function trial(browser, server, id, bytes, file, mode, cors) {
   const stalls = stallsDuringPlayback(result);
   const stallMs = stalls.reduce((n, s) => n + s.ms, 0);
   const permitted = options.sameOrigin || cors === 'on';
-  const failed = !!result.error || frames.length !== 3 || !result.audioBytes || !count ||
+  const failed = !!result.error || frames.length !== (options.sustain ? 1 : 3) || !result.audioBytes || !count ||
     network.some(r => r.method === 'GET' && r.status !== 206) ||
     (mode === 'reader' && permitted && options.requireReader && !result.reader) ||
     (mode === 'reader' && !permitted && result.reader);
   console.log(file, cors, mode, result.reader ? 'via-reader' : 'native', 'frames-ms', frames.join('/'),
     'GET', count, 'KiB', kib, 'stalls-ms', stallMs, 'audio', result.audioBytes,
+    'speed', result.stages.map(s => s.actualSpeed).join('/'),
     failed ? result.error || 'FAILED' : 'ok');
   if (failed) process.exitCode = 1;
   return { file, mode, cors, requests: count, kib, stalls, stallMs, failed, ...result, network };
@@ -100,7 +105,7 @@ const output = args.output ? resolve(args.output) : dir + '.json';
 const report = { options, results: [] };
 let browser, server;
 try {
-  generate(dir, options.files);
+  generate(dir, options.files, options.hd);
   server = await serve(options);
   browser = await launch(dir);
   report.chrome = browser.version;

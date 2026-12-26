@@ -16,6 +16,7 @@ import 'package:synctv_app/features/auth/presentation/auth_panel.dart';
 import 'package:synctv_app/features/auth/presentation/user_agreement_dialog.dart';
 import 'package:synctv_app/l10n/l10n.dart';
 import 'package:synctv_app/theme/app_theme.dart';
+import 'package:synctv_app/theme/violet_mark.dart';
 import 'package:synctv_app/src/generated/proto/client.pbenum.dart'
     as client_enum;
 import 'package:synctv_app/src/generated/proto/common.pbenum.dart'
@@ -766,6 +767,7 @@ void main() {
         await tester.pumpWidget(
           MaterialApp(
             locale: Locale(locale),
+            theme: AppTheme.dark,
             supportedLocales: AppLocalizations.supportedLocales,
             localizationsDelegates: AppLocalizations.localizationsDelegates,
             home: Scaffold(
@@ -783,6 +785,7 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
+        expect(find.byType(VioletMark), findsOneWidget);
         final l10n = tester.element(find.byType(AuthPanel)).l10n;
         final oauthButton = find.text(l10n.continueWithProvider('GitHub'));
         await tester.ensureVisible(oauthButton);

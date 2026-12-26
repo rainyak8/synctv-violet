@@ -32,29 +32,37 @@ PlaybackNotice _event(
   bool resolved = false,
   bool art = false,
   String room = _room,
+  SourceProvider provider = _provider,
+  String video = _video,
 }) => RoomResourceChanged(
   version: '1',
   snapshot: SyncTvPlaybackStatus(
     isPlaying: playing,
+    targetHash:
+        'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
     playingMediaId: id,
     entry: RoomPlaybackEntry(
       id: id,
       roomId: room,
       name: '',
       type: 'mp4',
-      url: resolved ? _video : '',
-      sourceProvider: _provider,
+      url: resolved ? video : '',
+      sourceProvider: provider,
       metadata: art ? {'playbackMetadata': _art} : const {},
     ),
   ),
 );
 
-RoomMediaItem _item(String id, {bool poster = true}) => RoomMediaItem(
+RoomMediaItem _item(
+  String id, {
+  bool poster = true,
+  SourceProvider provider = _provider,
+}) => RoomMediaItem(
   id: id,
   name: '',
   url: '',
   roomId: _room,
-  sourceProvider: _provider,
+  sourceProvider: provider,
   availability: _available,
   metadata: poster ? {'provider': _art} : const {},
 );
@@ -74,6 +82,11 @@ class _Preview {
   final events = StreamController<PlaybackNotice>.broadcast(sync: true);
   bool current = true;
   bool allowed = true;
+  bool visible = true;
+  int visibilityChecks = 0;
+  int accessChecks = 0;
+  Future<bool>? gate;
+  final stillChecks = <(String, String, String)>[];
   int mediaReads = 0;
   int playbackReads = 0;
   int posterReads = 0;
@@ -86,9 +99,17 @@ class _Preview {
 
   late final session = SpotlightSession(
     generation: generation,
+    userId: 'showcase-user',
     server: Uri.parse('https://example.test'),
     isCurrent: () => current,
-    checkAccess: (_) async => allowed,
+    checkAccess: (_) {
+      accessChecks++;
+      return gate ?? Future.value(allowed);
+    },
+    checkPublicVisibility: (id) async {
+      visibilityChecks++;
+      return visible;
+    },
     watchState: (_) => events.stream,
     getMedia: (_, id) {
       mediaReads++;
@@ -101,6 +122,11 @@ class _Preview {
     poster: (uri) {
       posterReads++;
       return poster();
+    },
+    alistStill: (_, _) => Stream.value((image: _image(), frameId: 'a' * 32)),
+    checkAlistStill: (room, id, hash, frameId) async {
+      stillChecks.add((room, id, hash));
+      return StillAccess.denied;
     },
     still: (uri, seconds) {
       videoReads++;
@@ -151,11 +177,154 @@ void main() {
   setUp(() => preview = _Preview());
   tearDown(() => preview.events.close());
 
+  testWidgets('public watch waits for access and rechecks on return', (
+    tester,
+  ) async {
+    final gate = Completer<bool>();
+    preview.gate = gate.future;
+    await tester.pumpWidget(preview.home());
+    expect(preview.events.hasListener, isFalse);
+    gate.complete(true);
+    await tester.pump();
+    expect(preview.events.hasListener, isTrue);
+    preview.events.add(_event('med_A'));
+    await tester.pump(_settle);
+    await tester.pump();
+    final previous = tester.widget<RawImage>(find.byType(RawImage)).image!;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    expect(preview.events.hasListener, isFalse);
+    expect(previous.debugDisposed, isTrue);
+    final recheck = Completer<bool>();
+    preview.gate = recheck.future;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(find.byType(RawImage), findsNothing);
+    expect(preview.events.hasListener, isFalse);
+    recheck.complete(false);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 44));
+    expect(find.byType(RawImage), findsNothing);
+    expect(preview.posterReads, 1);
+    await tester.pump(const Duration(minutes: 6));
+    expect(preview.events.hasListener, isFalse);
+    expect(preview.accessChecks, 2);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('access timeout backs off before a fresh authorization', (
+    tester,
+  ) async {
+    preview.gate = Completer<bool>().future;
+    await tester.pumpWidget(preview.home());
+    await tester.pump(const Duration(seconds: 8));
+    preview.gate = null;
+    await tester.pump(const Duration(seconds: 9));
+    expect(preview.events.hasListener, isFalse);
+    await tester.pump(const Duration(seconds: 1));
+    expect(preview.accessChecks, 2);
+    expect(preview.events.hasListener, isTrue);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+    'a public card turning private during the poster read never paints',
+    (tester) async {
+      final pending = Completer<ui.Image>();
+      preview.poster = () => Stream.fromFuture(pending.future);
+      await tester.pumpWidget(preview.home());
+      preview.events.add(_event('med_A'));
+      await tester.pump(_settle);
+      expect(preview.posterReads, 1);
+      preview.visible = false;
+      final pixels = _image();
+      pending.complete(pixels);
+      await tester.pumpAndSettle();
+      expect(preview.events.hasListener, isFalse);
+      expect(pixels.debugDisposed, isTrue);
+      expect(find.byType(RawImage), findsNothing);
+      expect(preview.videoReads, 0);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'foreground privacy change drops a public poster on the light recheck',
+    (tester) async {
+      await tester.pumpWidget(preview.home());
+      await tester.pump(const Duration(seconds: 15));
+      expect(preview.visibilityChecks, 0, reason: 'no image yet');
+      preview.events.add(_event('med_A'));
+      await tester.pump(_settle);
+      await tester.pump();
+      final previous = tester.widget<RawImage>(find.byType(RawImage)).image!;
+      expect(preview.visibilityChecks, 1);
+      preview.visible = false;
+      await tester.pump(const Duration(seconds: 15));
+      await tester.pump();
+      expect(previous.debugDisposed, isTrue);
+      expect(preview.events.hasListener, isFalse);
+      expect(preview.accessChecks, 1);
+      expect(preview.visibilityChecks, 2);
+      expect(preview.mediaReads, 1);
+      expect(find.byType(RawImage), findsNothing);
+    },
+  );
+
+  testWidgets('two empty frames back off and recover without a new event', (
+    tester,
+  ) async {
+    preview.media = (id) async => _item(id, poster: false);
+    preview.video = () => const Stream.empty();
+    await tester.pumpWidget(preview.home());
+    preview.events.add(_event('med_A'));
+    await tester.pump(_settle);
+    await tester.pump(const Duration(seconds: 65));
+    expect(preview.videoReads, 2);
+    preview.video = () => Stream.value(_image());
+    await tester.pump(const Duration(seconds: 129));
+    expect(preview.videoReads, 2);
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump();
+    expect(preview.videoReads, 3);
+    expect(find.text('Video still'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a revoked AList credential clears an unchanged library item', (
+    tester,
+  ) async {
+    const provider = SourceProvider.SOURCE_PROVIDER_ALIST;
+    preview.media = (id) async => _item(id, poster: false, provider: provider);
+    preview.playback = () => Stream.value(
+      _event(
+        'med_A',
+        provider: provider,
+        resolved: true,
+        video: '/api/playback-providers/room_A/alist/v1/files/direct/0?sig=s&uid=showcase-user&exp=4102444800',
+      ),
+    );
+    await tester.pumpWidget(preview.home());
+    preview.events.add(_event('med_A', provider: provider));
+    await tester.pump(_settle);
+    await tester.pump();
+    final image = tester.widget<RawImage>(find.byType(RawImage)).image!;
+    await tester.pump(const Duration(seconds: 45));
+    await tester.pump();
+    expect(preview.stillChecks, [(_room, 'med_A', '')]);
+    expect(image.debugDisposed, isTrue);
+    expect(find.byType(RawImage), findsNothing);
+    preview.events.add(_event('med_A', provider: provider));
+    await tester.pump(_settle);
+    expect(preview.playbackReads, 1);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('poster access denial never requests the video', (tester) async {
     preview.poster = () => Stream.error(const PosterAccessDenied());
     await tester.pumpWidget(preview.home());
     preview.events.add(_event('med_A'));
     await tester.pump(_settle);
+    await tester.pump(const Duration(minutes: 6));
     await tester.pump();
     expect(preview.posterReads, 1);
     expect(preview.playbackReads, 0);

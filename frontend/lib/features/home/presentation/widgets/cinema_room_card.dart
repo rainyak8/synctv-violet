@@ -6,7 +6,7 @@ import 'package:synctv_app/src/generated/proto/client.pbenum.dart'
     as client_enum;
 import 'package:synctv_app/core/presentation/widgets/app_form_controls.dart';
 import 'package:synctv_app/core/presentation/widgets/cinema_backdrop.dart';
-import 'package:synctv_app/theme/app_colors.dart';
+import 'package:synctv_app/features/home/presentation/widgets/cinema_billboard.dart';
 
 /// An already decoded, authorized image. Its owner controls its lifetime.
 typedef SpotlightArtwork = ({ui.Image image, String sourceLabel});
@@ -14,6 +14,7 @@ typedef SpotlightArtwork = ({ui.Image image, String sourceLabel});
 class CinemaRoomCard extends StatelessWidget {
   final bool spotlight;
   final SpotlightArtwork? artwork;
+  final Widget? placeholder;
   final String details;
   final String roomName;
   final String description;
@@ -40,6 +41,7 @@ class CinemaRoomCard extends StatelessWidget {
     super.key,
     this.spotlight = false,
     this.artwork,
+    this.placeholder,
     this.details = '',
     required this.roomName,
     this.description = '',
@@ -85,7 +87,7 @@ class CinemaRoomCard extends StatelessWidget {
         ? theme.colorScheme.error
         : isGuestAccess
         ? theme.colorScheme.tertiary
-        : theme.colorScheme.primary;
+        : theme.colorScheme.onSurface;
     final audienceText = l10n.roomOnlineTotal(
       onlineMemberCount + onlineGuestCount,
     );
@@ -99,20 +101,30 @@ class CinemaRoomCard extends StatelessWidget {
       roomName: roomName,
       coverUrl: coverUrl.trim(),
       spotlight: spotlight,
-      artwork: spotlight && !isUnavailable && !creatorBlocked ? artwork : null,
+      artwork: !isUnavailable && !creatorBlocked ? artwork : null,
+      placeholder: placeholder,
     );
     final favorite = onFavoritePressed == null
         ? null
-        : AppIconButton(
-            tooltip: isFavorite ? l10n.removeFavorite : l10n.favoriteRoom,
-            icon: Icons.bookmark_border_rounded,
-            selectedIcon: Icons.bookmark_rounded,
-            selected: isFavorite,
-            loading: favoriteLoading,
-            onPressed: onFavoritePressed,
-            style: AppIconButtonStyle.filled,
+        : IconButtonTheme(
+            data: IconButtonThemeData(
+              style: IconButton.styleFrom(
+                backgroundColor: spotlight ? Colors.white24 : Colors.black54,
+                foregroundColor: Colors.white,
+                hoverColor: Colors.white24,
+                shape: const CircleBorder(),
+              ),
+            ),
+            child: AppIconButton(
+              tooltip: isFavorite ? l10n.removeFavorite : l10n.favoriteRoom,
+              icon: Icons.bookmark_border_rounded,
+              selectedIcon: Icons.bookmark_rounded,
+              selected: isFavorite,
+              loading: favoriteLoading,
+              onPressed: onFavoritePressed,
+            ),
           );
-    final badgeBackground = theme.colorScheme.surface.withValues(alpha: 0.96);
+    final badgeBackground = theme.colorScheme.surface.withValues(alpha: 0.93);
     final header = Positioned(
       left: 10,
       right: 10,
@@ -125,6 +137,7 @@ class CinemaRoomCard extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 AppBadge(
+                  borderRadius: BorderRadius.circular(4),
                   label: Text(
                     statusLabel,
                     maxLines: 1,
@@ -136,6 +149,7 @@ class CinemaRoomCard extends StatelessWidget {
                 if (creatorBlocked) ...[
                   const SizedBox(height: 4),
                   AppBadge(
+                    borderRadius: BorderRadius.circular(4),
                     icon: Icons.block_rounded,
                     label: Text(
                       l10n.blockedCreator,
@@ -154,16 +168,15 @@ class CinemaRoomCard extends StatelessWidget {
       ),
     );
 
-    final radius = BorderRadius.circular(spotlight ? 18 : 12);
+    final radius = BorderRadius.circular(spotlight ? 0 : 5);
     Widget card(bool active) => AppInkSurface(
-      color: theme.colorScheme.surface,
+      color: theme.scaffoldBackgroundColor,
       borderRadius: radius,
-      borderSide: BorderSide(color: theme.dividerColor),
       onTap: onTap,
       onLongPress: onLongPress,
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final cover = MediaQuery.disableAnimationsOf(context)
+          final cover = spotlight || MediaQuery.disableAnimationsOf(context)
               ? backdrop
               : ClipRect(
                   child: AnimatedScale(
@@ -194,18 +207,22 @@ class CinemaRoomCard extends StatelessWidget {
               audience: audienceText,
               audienceTooltip: audienceTooltip,
               width: constraints.maxWidth,
-              minHeight: constraints.minHeight,
             );
           }
           final extra = (scale - 1).clamp(0.0, double.infinity);
           if (constraints.maxHeight < 260 + extra * 64) {
+            // At large text sizes keep the access warning, title and presence
+            // separate. The description is supplementary on a short rail.
+            final roomForDescription =
+                constraints.maxHeight >=
+                (creatorBlocked ? 105 : 66) + 66 * scale;
             return Stack(
               fit: StackFit.expand,
               children: [
                 cover,
                 _CompactRoomCard(
                   roomName: roomName,
-                  description: description,
+                  description: roomForDescription ? description : '',
                   creatorName: creatorName,
                   audienceText: audienceText,
                   audienceTooltip: audienceTooltip,
@@ -221,12 +238,16 @@ class CinemaRoomCard extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Expanded(
-                child: Stack(fit: StackFit.expand, children: [cover, header]),
+                child: AppPanelSurface(
+                  color: Colors.transparent,
+                  borderRadius: radius,
+                  child: Stack(fit: StackFit.expand, children: [cover, header]),
+                ),
               ),
               Padding(
                 padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 12,
+                  horizontal: 2,
+                  vertical: 10,
                 ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -240,18 +261,18 @@ class CinemaRoomCard extends StatelessWidget {
                         fontWeight: FontWeight.w700,
                       ),
                     ),
-                    const SizedBox(height: 4),
-                    Text(
-                      description.trim().isEmpty
-                          ? l10n.noDescription
-                          : description.trim(),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
+                    if (description.trim().isNotEmpty) ...[
+                      const SizedBox(height: 3),
+                      Text(
+                        description.trim(),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 14),
+                    ],
+                    const SizedBox(height: 9),
                     _RoomMetadata(
                       stacked: scale > 1.5,
                       creator: _RoomCreator(
@@ -351,28 +372,29 @@ class _CompactRoomCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: const [
-                Colors.transparent,
-                Color(0xB30A090F),
-                Color(0xF20A090F),
-              ],
-              stops: stackMetadata ? const [0, 0.30, 1] : const [0.08, 0.50, 1],
-            ),
+    // Anchor contrast to the text block. The unobstructed part of a short
+    // poster should retain the original frame's colour and brightness.
+    return Positioned(
+      left: 0,
+      right: 0,
+      bottom: 0,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: const [
+              Colors.transparent,
+              Color(0xB8000000),
+              Color(0xF20A0A0A),
+            ],
+            stops: stackMetadata ? const [0, 0.22, 1] : const [0, 0.29, 1],
           ),
         ),
-        Positioned(
-          left: 12,
-          right: 12,
-          bottom: 11,
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(12, stackMetadata ? 56 : 36, 12, 11),
           child: Column(
+            mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
@@ -381,7 +403,9 @@ class _CompactRoomCard extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
                 style: theme.textTheme.titleMedium?.copyWith(
                   color: Colors.white,
+                  fontSize: 17,
                   fontWeight: FontWeight.w700,
+                  height: 1.18,
                 ),
               ),
               if (description.trim().isNotEmpty) ...[
@@ -428,7 +452,7 @@ class _CompactRoomCard extends StatelessWidget {
             ],
           ),
         ),
-      ],
+      ),
     );
   }
 }
@@ -481,65 +505,94 @@ class _RoomCover extends StatelessWidget {
     required this.coverUrl,
     required this.spotlight,
     required this.artwork,
+    required this.placeholder,
   });
 
   final String roomName;
   final String coverUrl;
   final bool spotlight;
   final SpotlightArtwork? artwork;
+  final Widget? placeholder;
 
   @override
   Widget build(BuildContext context) {
     final fallback = spotlight
-        ? const DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.bottomLeft,
-                end: Alignment.topRight,
-                colors: [
-                  Color(0xFF13121B),
-                  Color(0xFF262337),
-                  Color(0xFF403653),
-                ],
-              ),
-            ),
-            child: SizedBox.expand(),
-          )
+        ? placeholder ?? const CinemaStill()
         : SizedBox.expand(child: CinemaBackdrop(seed: roomName));
 
     Widget labeled(Widget image, String source) => Stack(
       fit: StackFit.expand,
       children: [
         image,
-        Positioned(
-          top: 16,
-          left: 16,
-          right: 16,
-          child: Align(
-            alignment: Alignment.topRight,
-            child: AppBadge(
-              label: Text(source, maxLines: 1, overflow: TextOverflow.ellipsis),
-              color: Colors.white,
-              backgroundColor: const Color(0xCF090911),
+        if (spotlight)
+          Positioned(
+            top: 16,
+            left: 16,
+            right: 16,
+            child: Align(
+              alignment: Alignment.topRight,
+              child: AppBadge(
+                label: Text(
+                  source,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                color: Colors.white,
+                backgroundColor: const Color(0xCF090911),
+              ),
             ),
-          ),
-        ),
+          )
+        else
+          Positioned.fill(child: Semantics(image: true, label: source)),
       ],
     );
 
     if (artwork case final art?) {
       final portrait = art.image.height > art.image.width;
+      final frame = RawImage(
+        image: art.image,
+        fit: portrait ? BoxFit.contain : BoxFit.cover,
+        alignment: portrait ? Alignment.centerRight : Alignment.center,
+      );
+      if (portrait) {
+        return labeled(
+          ColoredBox(color: Colors.black, child: frame),
+          art.sourceLabel,
+        );
+      }
+      if (!spotlight) return labeled(frame, art.sourceLabel);
+      // On a tall billboard, give a widescreen still its own stage above the
+      // action row. Stretching it to the full height crops both sides away.
       return labeled(
-        Stack(
-          fit: StackFit.expand,
-          children: [
-            fallback,
-            RawImage(
-              image: art.image,
-              fit: portrait ? BoxFit.contain : BoxFit.cover,
-              alignment: portrait ? Alignment.centerRight : Alignment.center,
-            ),
-          ],
+        LayoutBuilder(
+          builder: (context, bounds) {
+            if (bounds.maxHeight <= bounds.maxWidth) return frame;
+            return ColoredBox(
+              color: Colors.black,
+              child: Align(
+                alignment: Alignment.topCenter,
+                child: AspectRatio(
+                  aspectRatio: 1,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      frame,
+                      const DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: [Colors.transparent, Colors.black],
+                            stops: [0.62, 1],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
         ),
         art.sourceLabel,
       );
@@ -655,8 +708,6 @@ class _RoomFrameState extends State<_RoomFrame> {
               width: _focused ? 3 : 1,
               color: _focused
                   ? Theme.of(context).colorScheme.primary
-                  : hover
-                  ? AppColors.primaryDark
                   : Colors.transparent,
             ),
           ),
@@ -684,7 +735,6 @@ class _Spotlight extends StatelessWidget {
     required this.audience,
     required this.audienceTooltip,
     required this.width,
-    required this.minHeight,
   });
 
   final CinemaRoomCard room;
@@ -696,224 +746,162 @@ class _Spotlight extends StatelessWidget {
   final String audience;
   final String audienceTooltip;
   final double width;
-  final double minHeight;
 
   @override
   Widget build(BuildContext context) {
     final text = Theme.of(context).textTheme;
-    final wide = width >= 800;
     final small = width < 520;
-    final inset = (width * 0.05).clamp(20.0, 72.0);
     final creator = room.creatorName.trim().isEmpty
         ? context.l10n.unknownCreator
         : room.creatorName.trim();
     final description = room.description.trim();
-    return Stack(
-      fit: StackFit.passthrough,
-      children: [
-        Positioned.fill(child: cover),
-        Positioned.fill(
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: wide
-                  ? const LinearGradient(
-                      colors: [
-                        Color(0xF0090911),
-                        Color(0xD0090911),
-                        Color(0x00090911),
-                      ],
-                      stops: [0, 0.46, 0.81],
-                    )
-                  : LinearGradient(
-                      begin: Alignment.bottomCenter,
-                      end: Alignment.topCenter,
-                      colors: const [
-                        Color(0xFF090911),
-                        Color(0xD6090911),
-                        Color(0x00090911),
-                      ],
-                      stops:
-                          room.artwork != null ||
-                              room.coverUrl.isNotEmpty ||
-                              MediaQuery.textScalerOf(context).scale(14) > 20
-                          ? const [0, 0.75, 1]
-                          : small && minHeight < 420
-                          ? const [0, 0.61, 0.96]
-                          : const [0, 0.40, 0.83],
+    final access = [
+      if (room.onTap == null || status != action) status,
+      if (room.creatorBlocked) context.l10n.blockedCreator,
+      if (room.details.isNotEmpty) room.details,
+    ].join('   ·   ');
+    return CinemaBillboard(
+      backdrop: cover,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (access.isNotEmpty) ...[
+            Row(
+              children: [
+                if (unavailable || room.creatorBlocked)
+                  const Icon(Icons.block_rounded, color: Colors.white, size: 18)
+                else
+                  SizedBox(
+                    width: 3,
+                    height: 15,
+                    child: ColoredBox(
+                      color: Theme.of(context).colorScheme.primary,
                     ),
+                  ),
+                const SizedBox(width: 9),
+                Flexible(
+                  child: Text(
+                    access,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: text.labelLarge?.copyWith(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: 0.8,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            SizedBox(height: small ? 9 : 14),
+          ],
+          Semantics(
+            header: true,
+            child: Text(
+              room.roomName,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: text.headlineLarge?.copyWith(
+                color: Colors.white,
+                height: 1.12,
+                fontSize: (width * 0.058).clamp(32.0, 64.0),
+                letterSpacing: small ? -0.5 : -1.0,
+                fontWeight: FontWeight.w800,
+                shadows: const [Shadow(blurRadius: 8, color: Colors.black54)],
+              ),
             ),
           ),
-        ),
-        Align(
-          alignment: wide ? Alignment.centerLeft : Alignment.bottomLeft,
-          child: Padding(
-            padding: EdgeInsets.fromLTRB(
-              inset,
-              wide ? inset : minHeight * 0.30,
-              inset,
-              inset,
-            ),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                maxWidth: wide ? width * 0.48 : width,
-              ),
-              child: Column(
+          SizedBox(height: small ? 12 : 18),
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 18,
+            runSpacing: 6,
+            children: [
+              Row(
                 mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Row(
-                    children: [
-                      Icon(
-                        unavailable
-                            ? Icons.block_rounded
-                            : room.joined
-                            ? Icons.check_circle_outline_rounded
-                            : room.discoveryAccess ==
-                                  client_enum
-                                      .RoomDiscoveryAccess
-                                      .ROOM_DISCOVERY_ACCESS_PASSWORD
-                            ? Icons.lock_outline_rounded
-                            : Icons.meeting_room_outlined,
-                        size: 17,
-                        color: unavailable
-                            ? const Color(0xFFFFB4AB)
-                            : AppColors.primaryDark,
-                      ),
-                      const SizedBox(width: 6),
-                      Flexible(
-                        child: Text(
-                          [
-                            status,
-                            if (room.creatorBlocked)
-                              context.l10n.blockedCreator,
-                            if (room.details.isNotEmpty) room.details,
-                          ].join('   ·   '),
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: text.labelLarge?.copyWith(
-                            color: unavailable
-                                ? const Color(0xFFFFB4AB)
-                                : const Color(0xFFE0CFF8),
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ],
+                  AppAvatar(
+                    name: creator,
+                    imageUrl: room.creatorAvatarUrl,
+                    radius: 11,
+                    backgroundColor: Colors.white24,
+                    foregroundColor: Colors.white,
+                    textStyle: text.labelMedium,
                   ),
-                  SizedBox(height: small ? 8 : 14),
-                  Semantics(
-                    header: true,
+                  const SizedBox(width: 8),
+                  Flexible(
                     child: Text(
-                      room.roomName,
-                      maxLines: 2,
+                      creator,
+                      maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: text.headlineLarge?.copyWith(
-                        color: Colors.white,
-                        height: 1.13,
-                        fontSize: (width * 0.062).clamp(29.0, 60.0),
-                        letterSpacing: small ? -0.5 : -1,
-                        fontWeight: FontWeight.w700,
-                      ),
+                      style: text.labelLarge?.copyWith(color: Colors.white),
                     ),
                   ),
-                  if (description.isNotEmpty) ...[
-                    SizedBox(height: small ? 8 : 14),
-                    Text(
-                      description,
-                      maxLines: small ? 2 : 3,
-                      overflow: TextOverflow.ellipsis,
-                      style: text.bodyLarge?.copyWith(
-                        fontSize: small ? 14 : 16,
-                        height: 1.5,
-                        color: const Color(0xFFE1DEE8),
-                      ),
-                    ),
-                  ],
-                  SizedBox(height: small ? 12 : 20),
-                  Wrap(
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    spacing: 20,
-                    runSpacing: 8,
-                    children: [
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          AppAvatar(
-                            name: creator,
-                            imageUrl: room.creatorAvatarUrl,
-                            radius: 13,
-                            backgroundColor: const Color(0xFF49385F),
-                            foregroundColor: Colors.white,
-                            textStyle: text.labelMedium,
-                          ),
-                          const SizedBox(width: 8),
-                          Flexible(
-                            child: Text(
-                              creator,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: text.labelLarge?.copyWith(
-                                color: Colors.white,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      AppTooltip(
-                        message: audienceTooltip,
-                        child: AppBadge(
-                          label: Text(
-                            audience,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          icon: Icons.people_alt_outlined,
-                          iconSize: 18,
-                          textStyle: text.labelLarge,
-                          backgroundColor: Colors.transparent,
-                          color: const Color(0xFFE1DEE8),
-                          padding: EdgeInsets.zero,
-                        ),
-                      ),
-                    ],
-                  ),
-                  if (room.onTap != null || favorite != null) ...[
-                    SizedBox(height: small ? 18 : 30),
-                    Wrap(
-                      spacing: 12,
-                      runSpacing: 8,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        if (room.onTap != null)
-                          AppOverlayActionButton(
-                            icon: room.joined
-                                ? Icons.play_arrow_rounded
-                                : Icons.login_rounded,
-                            label: action,
-                            onPressed: room.onTap,
-                            minimumSize: const Size(144, 48),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 22,
-                              vertical: 12,
-                            ),
-                            foregroundColor: const Color(0xFF100F14),
-                            backgroundColor: Colors.white,
-                            borderRadius: 10,
-                            textStyle: text.titleMedium?.copyWith(
-                              color: const Color(0xFF100F14),
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ?favorite,
-                      ],
-                    ),
-                  ],
                 ],
               ),
-            ),
+              AppTooltip(
+                message: audienceTooltip,
+                child: AppBadge(
+                  label: Text(
+                    audience,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  icon: Icons.people_alt_outlined,
+                  iconSize: 16,
+                  textStyle: text.labelLarge,
+                  backgroundColor: Colors.transparent,
+                  color: Colors.white,
+                  padding: EdgeInsets.zero,
+                ),
+              ),
+            ],
           ),
-        ),
-      ],
+          if (description.isNotEmpty) ...[
+            SizedBox(height: small ? 8 : 16),
+            Text(
+              description,
+              maxLines: small ? 2 : 3,
+              overflow: TextOverflow.ellipsis,
+              style: text.bodyLarge?.copyWith(
+                fontSize: small ? 15 : 18,
+                height: 1.45,
+                color: Colors.white,
+              ),
+            ),
+          ],
+          if (room.onTap != null || favorite != null) ...[
+            SizedBox(height: small ? 18 : 26),
+            Wrap(
+              spacing: 12,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                if (room.onTap != null)
+                  AppOverlayActionButton(
+                    icon: Icons.play_arrow_rounded,
+                    label: action,
+                    onPressed: room.onTap,
+                    minimumSize: const Size(148, 48),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 22,
+                      vertical: 12,
+                    ),
+                    foregroundColor: Colors.black,
+                    backgroundColor: Colors.white,
+                    borderRadius: 5,
+                    textStyle: text.titleMedium?.copyWith(
+                      color: Colors.black,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ?favorite,
+              ],
+            ),
+          ],
+        ],
+      ),
     );
   }
 }

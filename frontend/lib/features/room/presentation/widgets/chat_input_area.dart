@@ -74,7 +74,7 @@ class _ChatInputAreaState extends State<ChatInputArea>
   void initState() {
     super.initState();
     _switchAnimationController = AnimationController(
-      duration: const Duration(milliseconds: 350),
+      duration: const Duration(milliseconds: 180),
       vsync: this,
     );
 
@@ -91,10 +91,10 @@ class _ChatInputAreaState extends State<ChatInputArea>
     );
 
     _slideAnimation =
-        Tween<Offset>(begin: const Offset(0, 0.5), end: Offset.zero).animate(
+        Tween<Offset>(begin: const Offset(0, 0.12), end: Offset.zero).animate(
           CurvedAnimation(
             parent: _switchAnimationController,
-            curve: Curves.elasticOut,
+            curve: Curves.easeOut,
           ),
         );
 
@@ -479,12 +479,7 @@ class _TextInputAreaState extends State<TextInputArea> {
     final isDark = theme.brightness == Brightness.dark;
     final bool hasSelectedImage = widget.selectedImageBytes != null;
     final canSend = (_hasText || hasSelectedImage) && !widget.isLoading;
-    final fieldFill = isDark
-        ? Colors.white.withValues(alpha: 0.08)
-        : Colors.black.withValues(alpha: 0.04);
-    final fieldBorder = isDark
-        ? Colors.white.withValues(alpha: 0.10)
-        : Colors.black.withValues(alpha: 0.10);
+    final colors = theme.colorScheme;
 
     return Opacity(
       opacity: widget.animationValue,
@@ -509,11 +504,9 @@ class _TextInputAreaState extends State<TextInputArea> {
               if (hasSelectedImage)
                 Padding(
                   padding: const EdgeInsets.only(bottom: 8),
-                  child: AppBlurSurface(
-                    borderRadius: BorderRadius.circular(8),
-                    color: isDark
-                        ? Colors.grey.shade800.withValues(alpha: 0.5)
-                        : Colors.grey.shade100.withValues(alpha: 0.8),
+                  child: AppPanelSurface(
+                    borderRadius: BorderRadius.circular(5),
+                    color: colors.surfaceContainerHigh,
                     padding: const EdgeInsets.all(12),
                     child: Row(
                       children: [
@@ -541,6 +534,7 @@ class _TextInputAreaState extends State<TextInputArea> {
                           ),
                           tooltip: context.l10n.cancelImage,
                           onPressed: widget.onCancelSelectedImage,
+                          color: colors.surfaceContainerHigh,
                           isDark: isDark,
                           size: 36,
                           pressedScale: 0.9,
@@ -561,20 +555,16 @@ class _TextInputAreaState extends State<TextInputArea> {
                       hintText: hasSelectedImage
                           ? context.l10n.describeImage
                           : context.l10n.enterMessage,
-                      prefixIcon: Icons.chat_bubble_outline,
                       filled: true,
-                      fillColor: fieldFill,
+                      fillColor: colors.surfaceContainerHighest,
                       contentPadding: const EdgeInsets.symmetric(
                         horizontal: 14,
                         vertical: 12,
                       ),
-                      borderRadius: BorderRadius.circular(8),
-                      enabledBorderSide: BorderSide(color: fieldBorder),
-                      focusedBorderSide: BorderSide(
-                        color: theme.colorScheme.primary,
-                        width: 1.4,
-                      ),
-                      disabledBorderSide: BorderSide(color: fieldBorder),
+                      borderRadius: BorderRadius.circular(5),
+                      enabledBorderSide: BorderSide.none,
+                      focusedBorderSide: BorderSide(color: colors.onSurface),
+                      disabledBorderSide: BorderSide.none,
                       style: theme.textTheme.bodyMedium?.copyWith(
                         fontWeight: FontWeight.w500,
                       ),
@@ -593,13 +583,12 @@ class _TextInputAreaState extends State<TextInputArea> {
                           widget.conversationType == 'openai' ||
                           widget.conversationType == 'synctv') &&
                       !hasSelectedImage) ...[
-                    const SizedBox(width: 10),
+                    const SizedBox(width: 4),
                     AppGlassIconButton(
+                      color: colors.surface,
                       icon: Icon(
                         Icons.add_photo_alternate_outlined,
-                        color: isDark
-                            ? Colors.white.withValues(alpha: 0.8)
-                            : Colors.black.withValues(alpha: 0.7),
+                        color: colors.onSurfaceVariant,
                         size: 22,
                       ),
                       tooltip: context.l10n.chooseImage,
@@ -609,7 +598,7 @@ class _TextInputAreaState extends State<TextInputArea> {
                       pressedScale: 0.9,
                     ),
                   ],
-                  const SizedBox(width: 10),
+                  const SizedBox(width: 4),
                   SizedBox.square(
                     dimension: 44,
                     child: AppIconButton(
@@ -667,14 +656,11 @@ class _MentionSuggestions extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
-      child: AppBlurSurface(
-        borderRadius: BorderRadius.circular(8),
-        color: isDark
-            ? Colors.grey.shade900.withValues(alpha: 0.82)
-            : Colors.white.withValues(alpha: 0.92),
+      child: AppPanelSurface(
+        borderRadius: BorderRadius.circular(5),
+        color: theme.colorScheme.surfaceContainerHigh,
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
         child: SizedBox(
           height: 38,

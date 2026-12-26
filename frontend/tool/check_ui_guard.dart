@@ -1,6 +1,8 @@
 import 'dart:io';
 
-final _projectRoot = Directory.current;
+// Directory URIs keep a trailing separator, so a sibling with the same
+// prefix cannot be mistaken for a child of this project.
+final _projectRoot = Directory.current.uri.normalizePath().toFilePath();
 
 final _excludedPathSegments = <String>{
   '${Platform.pathSeparator}.dart_tool${Platform.pathSeparator}',
@@ -231,10 +233,11 @@ bool _shouldScan(File file) {
 }
 
 String _normalize(String path) {
-  final absolute = File(path).absolute.path;
-  final root = _projectRoot.absolute.path;
-  if (absolute.startsWith(root)) {
-    return absolute.substring(root.length + 1);
+  // Windows directory listings use backslashes, while the explicit wrapper
+  // paths above use slashes. Compare both in the platform's native form.
+  final absolute = File(path).absolute.uri.normalizePath().toFilePath();
+  if (absolute.startsWith(_projectRoot)) {
+    return absolute.substring(_projectRoot.length);
   }
   return path;
 }

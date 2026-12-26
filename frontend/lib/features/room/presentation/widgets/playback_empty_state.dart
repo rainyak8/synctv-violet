@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:synctv_app/core/presentation/widgets/cinema_backdrop.dart';
 import 'package:synctv_app/theme/app_colors.dart';
+import 'package:synctv_app/theme/violet_mark.dart';
 import 'package:synctv_app/l10n/l10n.dart';
 import 'package:synctv_app/core/presentation/widgets/app_form_controls.dart';
 
@@ -26,11 +26,6 @@ class PlaybackEmptyState extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final icon = error != null
-        ? Icons.error_outline_rounded
-        : hasPlayback
-        ? Icons.hourglass_top_rounded
-        : Icons.ondemand_video_rounded;
     final message =
         error ??
         (loading || hasPlayback
@@ -38,55 +33,179 @@ class PlaybackEmptyState extends StatelessWidget {
             : context.l10n.waitingForPlayback);
 
     final waiting = !loading && !hasPlayback && error == null;
-    return Stack(
-      children: [
-        if (waiting && roomName != null) ...[
-          Positioned.fill(child: CinemaBackdrop(seed: roomName!)),
-          const Positioned.fill(child: ColoredBox(color: Color(0xB809080F))),
-        ] else
-          const Positioned.fill(child: ColoredBox(color: Color(0xFF0B0B10))),
-        Center(
-          child: AppSingleChildScrollView(
-            child: AppPanelSurface(
-              color: Colors.transparent,
-              padding: const EdgeInsets.all(24),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    icon,
-                    color: error == null
-                        ? AppColors.playerAccentSoft
-                        : Colors.white,
-                    size: iconSize,
-                  ),
-                  const SizedBox(height: 12),
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 420),
-                    child: Text(
-                      message,
-                      textAlign: TextAlign.center,
-                      style: Theme.of(context).textTheme.bodyLarge?.copyWith(
-                        color: Colors.white,
-                        fontSize: textSize,
-                        fontWeight: FontWeight.w600,
-                      ),
+    final type = Theme.of(context).textTheme;
+    if (waiting && roomName?.trim().isNotEmpty == true) {
+      return _WaitingRoom(title: roomName!, message: message);
+    }
+    final retry = error != null && !loading && onReload != null;
+    return ColoredBox(
+      color: Colors.black,
+      child: LayoutBuilder(
+        builder: (context, bounds) {
+          final compact = retry && bounds.maxHeight < 260;
+          // A room can overlay its queue and source controls along the bottom.
+          final reserve = retry && roomName != null && bounds.maxHeight >= 150;
+          final status = AppSingleChildScrollView(
+            padding: EdgeInsets.all(compact ? 8 : 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (!compact) ...[
+                  if (error != null)
+                    Icon(
+                      Icons.error_outline_rounded,
+                      color: Colors.white70,
+                      size: iconSize,
+                    )
+                  else if (waiting)
+                    VioletMark(width: iconSize, color: AppColors.primaryDark)
+                  else
+                    const AppLoadingIndicator(
+                      centered: false,
+                      color: AppColors.playerAccent,
                     ),
-                  ),
-                  if (error != null && !loading && onReload != null) ...[
-                    const SizedBox(height: 8),
-                    FilledButton.icon(
-                      onPressed: onReload,
-                      icon: const Icon(Icons.refresh_rounded),
-                      label: Text(context.l10n.reloadPlaybackSource),
-                    ),
-                  ],
+                  const SizedBox(height: 16),
                 ],
+                Semantics(
+                  liveRegion: error != null,
+                  child: Text(
+                    message,
+                    textAlign: TextAlign.center,
+                    style: type.bodyLarge?.copyWith(
+                      color: error == null ? Colors.white70 : Colors.white,
+                      fontSize: textSize,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          );
+          return Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 460),
+              child: retry
+                  ? Padding(
+                      padding: EdgeInsets.fromLTRB(12, 0, 12, reserve ? 56 : 8),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Flexible(child: status),
+                          FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: AppOverlayActionButton(
+                              onPressed: onReload,
+                              label: context.l10n.reloadPlaybackSource,
+                              icon: Icons.refresh_rounded,
+                              foregroundColor: Colors.black,
+                              backgroundColor: Colors.white,
+                              borderRadius: 5,
+                              minimumSize: const Size(120, 44),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 18,
+                                vertical: 10,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    )
+                  : status,
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// Only the idle room gets a cover. Keep the surface black while a source
+/// loads, on errors and in the compact picture-in-picture window.
+class _WaitingRoom extends StatelessWidget {
+  const _WaitingRoom({required this.title, required this.message});
+
+  final String title;
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    return ColoredBox(
+      color: Colors.black,
+      child: Center(
+        child: SizedBox(
+          width: double.infinity,
+          child: AspectRatio(
+            aspectRatio: 2.1,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                image: DecorationImage(
+                  image: const AssetImage('assets/artwork/violet-hero.jpg'),
+                  fit: BoxFit.cover,
+                  alignment: const Alignment(0.44, -0.12),
+                  // Keep the title on black if the local cover is unavailable.
+                  onError: (_, _) {},
+                ),
+              ),
+              child: DecoratedBox(
+                decoration: const BoxDecoration(
+                  gradient: LinearGradient(
+                    colors: [
+                      Color(0xCF000000),
+                      Color(0x99000000),
+                      Color(0x19000000),
+                    ],
+                    stops: [0, 0.38, 0.75],
+                  ),
+                ),
+                child: LayoutBuilder(builder: _buildTitle),
               ),
             ),
           ),
         ),
-      ],
+      ),
+    );
+  }
+
+  Widget _buildTitle(BuildContext context, BoxConstraints bounds) {
+    final type = Theme.of(context).textTheme;
+    final width = bounds.maxWidth;
+    final wide = width >= 560 && bounds.maxHeight >= 240;
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: AppSingleChildScrollView(
+        padding: EdgeInsets.symmetric(horizontal: width * 0.06, vertical: 12),
+        child: SizedBox(
+          width: width * 0.54,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              VioletMark(width: wide ? 34 : 26, color: AppColors.primaryDark),
+              SizedBox(height: wide ? 18 : 10),
+              if (wide) ...[
+                Text(
+                  title,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: type.headlineMedium?.copyWith(
+                    fontSize: (width * 0.05).clamp(28, 52),
+                    color: Colors.white,
+                    height: 1.14,
+                  ),
+                ),
+                const SizedBox(height: 10),
+              ],
+              Text(
+                message,
+                style: type.titleLarge?.copyWith(
+                  fontSize: wide ? 18 : 20,
+                  fontWeight: wide ? FontWeight.w500 : FontWeight.w700,
+                  color: wide ? Colors.white70 : Colors.white,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

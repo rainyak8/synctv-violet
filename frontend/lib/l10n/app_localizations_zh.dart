@@ -16,6 +16,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get appTagline => '让距离不再是距离';
 
   @override
+  String get homeWelcomeTitle => '今晚一起看';
+
+  @override
+  String get homeWelcomeDetail => '创建房间分享影片，或打开邀请链接加入。';
+
+  @override
   String get language => '语言';
 
   @override

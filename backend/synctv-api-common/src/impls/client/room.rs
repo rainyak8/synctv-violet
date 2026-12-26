@@ -849,7 +849,7 @@ impl ClientApiImpl {
             })
             .collect::<Vec<_>>();
         let room_list = stream::iter(rooms_with_creators)
-            .map(|((room, role, member_count), creator)| {
+            .map(|((room, member, member_count), creator)| {
                 let room_settings_map = &room_settings_map;
                 let presence_by_room = &presence_by_room;
                 let availability_map = &availability_map;
@@ -862,7 +862,7 @@ impl ClientApiImpl {
                     let permissions = self
                         .room_service
                         .permission_service()
-                        .calculate_role_default_permissions(&role, settings)
+                        .effective_member_permissions(&member, settings)
                         .0;
                     let relation = if room.created_by == uid {
                         synctv_proto::client::MyRoomRelation::Created as i32
@@ -884,7 +884,7 @@ impl ClientApiImpl {
                     Ok::<_, ApiError>(synctv_proto::client::MyRoom {
                         room: Some(proto_room),
                         permissions,
-                        role: room_role_to_proto(role),
+                        role: room_role_to_proto(member.role),
                         relation,
                         favorited: favorite_room_ids.contains(&room.id),
                     })

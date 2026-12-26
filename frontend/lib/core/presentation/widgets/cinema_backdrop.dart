@@ -22,10 +22,10 @@ class _HorizonPainter extends CustomPainter {
 
   // Sky, distant land, last light. Each palette darkens towards the edges.
   static const _palettes = [
-    (Color(0xFF14122F), Color(0xFF7967AA), Color(0xFFFFC1A8)),
-    (Color(0xFF10182C), Color(0xFF457187), Color(0xFFA5E3D7)),
-    (Color(0xFF24132C), Color(0xFFA25F73), Color(0xFFFFCF88)),
-    (Color(0xFF111933), Color(0xFF586CAB), Color(0xFFEEBBD7)),
+    (Color(0xFF161312), Color(0xFF805038), Color(0xFFFFC793)),
+    (Color(0xFF091317), Color(0xFF34535D), Color(0xFFBFE1D7)),
+    (Color(0xFF1D0C0C), Color(0xFF8B3432), Color(0xFFEFA478)),
+    (Color(0xFF101522), Color(0xFF3C547A), Color(0xFFFFDBC2)),
   ];
 
   @override

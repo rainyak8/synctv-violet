@@ -3,73 +3,54 @@ import 'package:flutter/material.dart';
 import 'package:synctv_app/theme/app_colors.dart';
 
 class AppTheme {
-  static const Color _lightScaffold = Color(0xFFF7F6F9);
-  static const Color _lightSurface = Color(0xFFFFFFFF);
-  static const Color _darkScaffold = Color(0xFF0D0D10);
-  static const Color _darkSurface = Color(0xFF19191F);
+  static const Color _lightScaffold = Color(0xFFF6F6F6);
+  static const Color _lightSurface = Colors.white;
+  static const Color _darkScaffold = Color(0xFF0A0A0A);
+  static const Color _darkSurface = Color(0xFF181818);
   static const BorderRadius _controlRadius = BorderRadius.all(
-    Radius.circular(8),
+    Radius.circular(5),
   );
   static const Size _controlMinSize = Size(44, 44);
 
   static const FlexSchemeData _scheme = FlexSchemeData(
-    name: 'SyncTV',
-    description: 'SyncTV production color system',
+    name: 'Violet',
+    description: 'Violet cinema',
     light: FlexSchemeColor(
       primary: AppColors.primary,
-      primaryContainer: Color(0xFFEBDFFF),
+      primaryContainer: Color(0xFFE2E2E2),
       secondary: AppColors.secondary,
-      secondaryContainer: Color(0xFFEAE6F0),
-      tertiary: Color(0xFF365E7F),
-      tertiaryContainer: Color(0xFFDDECF9),
+      secondaryContainer: Color(0xFFEAEAEA),
+      tertiary: Color(0xFF805000),
+      tertiaryContainer: Color(0xFFFFE5BD),
       appBarColor: _lightScaffold,
-      error: Color(0xFFDC2626),
+      error: Color(0xFFBA1A1A),
     ),
     dark: FlexSchemeColor(
       primary: AppColors.primaryDark,
-      primaryContainer: Color(0xFF49385F),
-      secondary: Color(0xFFCBC5D5),
-      secondaryContainer: Color(0xFF302E39),
-      tertiary: Color(0xFFABCDEC),
-      tertiaryContainer: Color(0xFF263E54),
+      primaryContainer: Color(0xFF393939),
+      secondary: Color(0xFFC8C8C8),
+      secondaryContainer: Color(0xFF303030),
+      tertiary: Color(0xFFFFC16B),
+      tertiaryContainer: Color(0xFF533100),
       appBarColor: _darkScaffold,
-      error: Color(0xFFF87171),
+      error: Color(0xFFFF9188),
     ),
   );
 
   static const FlexSubThemesData _subThemes = FlexSubThemesData(
     interactionEffects: true,
     useMaterial3Typography: true,
-    defaultRadius: 8,
+    defaultRadius: 5,
     buttonMinSize: _controlMinSize,
-    textButtonRadius: 8,
-    filledButtonRadius: 8,
-    elevatedButtonRadius: 8,
-    outlinedButtonRadius: 8,
-    segmentedButtonRadius: 8,
-    inputDecoratorRadius: 8,
     inputDecoratorBorderType: FlexInputBorderType.outline,
     inputDecoratorIsDense: true,
     inputDecoratorIsFilled: true,
-    inputDecoratorUnfocusedHasBorder: true,
     inputDecoratorFocusedBorderWidth: 1.4,
-    cardRadius: 8,
-    dialogRadius: 12,
-    bottomSheetRadius: 12,
-    popupMenuRadius: 8,
-    menuRadius: 8,
-    tooltipRadius: 6,
-    snackBarRadius: 8,
+    dialogRadius: 10,
+    bottomSheetRadius: 10,
   );
 
-  static InputDecorationTheme _inputDecorationTheme({
-    required Color fillColor,
-    required Color borderColor,
-    required Color focusedColor,
-    required Color disabledColor,
-    required Color errorColor,
-    required Color iconColor,
-  }) {
+  static InputDecorationTheme _inputDecorationTheme(ColorScheme colors) {
     OutlineInputBorder border(Color color, {double width = 1}) {
       return OutlineInputBorder(
         borderRadius: _controlRadius,
@@ -79,216 +60,182 @@ class AppTheme {
 
     return InputDecorationTheme(
       filled: true,
-      fillColor: fillColor,
+      fillColor: colors.surfaceContainerHigh,
       isDense: true,
       contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       constraints: const BoxConstraints(minHeight: 44),
-      prefixIconColor: iconColor,
-      suffixIconColor: iconColor,
+      prefixIconColor: colors.onSurfaceVariant,
+      suffixIconColor: colors.onSurfaceVariant,
       prefixIconConstraints: const BoxConstraints.tightFor(
         width: 44,
         height: 44,
       ),
       suffixIconConstraints: const BoxConstraints(minWidth: 40, minHeight: 40),
-      border: border(borderColor),
-      enabledBorder: border(borderColor),
-      focusedBorder: border(focusedColor, width: 1.4),
-      disabledBorder: border(disabledColor),
-      errorBorder: border(errorColor),
-      focusedErrorBorder: border(errorColor, width: 1.4),
-      floatingLabelBehavior: FloatingLabelBehavior.auto,
+      border: border(colors.outlineVariant),
+      enabledBorder: border(colors.outlineVariant),
+      focusedBorder: border(colors.primary, width: 1.4),
+      disabledBorder: border(colors.surfaceContainerHighest),
+      errorBorder: border(colors.error),
+      focusedErrorBorder: border(colors.error, width: 1.4),
     );
   }
 
-  static ButtonStyle _buttonStyle(ThemeData theme) {
-    return ButtonStyle(
-      minimumSize: const WidgetStatePropertyAll(_controlMinSize),
-      tapTargetSize: MaterialTapTargetSize.padded,
-      visualDensity: VisualDensity.standard,
-      shape: const WidgetStatePropertyAll(
-        RoundedRectangleBorder(borderRadius: _controlRadius),
-      ),
-      textStyle: WidgetStatePropertyAll(
-        theme.textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w700),
-      ),
-    );
-  }
-
-  static IconButtonThemeData _iconButtonTheme() {
-    return const IconButtonThemeData(
-      style: ButtonStyle(
-        minimumSize: WidgetStatePropertyAll(_controlMinSize),
-        tapTargetSize: MaterialTapTargetSize.padded,
-        visualDensity: VisualDensity.standard,
-        shape: WidgetStatePropertyAll(
-          RoundedRectangleBorder(borderRadius: _controlRadius),
-        ),
-      ),
-    );
-  }
-
-  static final ThemeData light = _buildLight();
-  static final ThemeData dark = _buildDark();
-
-  static ThemeData _buildLight() {
-    final theme = FlexThemeData.light(
+  static final ThemeData light = _finish(
+    FlexThemeData.light(
       fontFamilyFallback: const ['SyncTV UI CJK'],
       colors: _scheme.light,
-      surfaceMode: FlexSurfaceMode.levelSurfacesLowScaffold,
-      blendLevel: 3,
       scaffoldBackground: _lightScaffold,
       surface: _lightSurface,
       subThemesData: _subThemes,
       visualDensity: VisualDensity.standard,
       useMaterial3: true,
       swapLegacyOnMaterial3: true,
-    );
-    return _finishLight(theme);
-  }
+    ),
+  );
 
-  static ThemeData _buildDark() {
-    final theme = FlexThemeData.dark(
+  static final ThemeData dark = _finish(
+    FlexThemeData.dark(
       fontFamilyFallback: const ['SyncTV UI CJK'],
       colors: _scheme.dark,
-      surfaceMode: FlexSurfaceMode.levelSurfacesLowScaffold,
-      blendLevel: 2,
       scaffoldBackground: _darkScaffold,
       surface: _darkSurface,
-      darkIsTrueBlack: false,
       subThemesData: _subThemes,
       visualDensity: VisualDensity.standard,
       useMaterial3: true,
       swapLegacyOnMaterial3: true,
-    );
-    return _finishDark(theme);
-  }
+    ),
+  );
 
-  static ThemeData _finishLight(ThemeData theme) {
-    return theme.copyWith(
-      scaffoldBackgroundColor: _lightScaffold,
-      cardTheme: const CardThemeData(
-        color: _lightSurface,
-        surfaceTintColor: Colors.transparent,
-        elevation: 0,
-        shape: RoundedRectangleBorder(
-          side: BorderSide(color: Color(0xFFE4E1EB)),
-          borderRadius: BorderRadius.all(Radius.circular(8)),
-        ),
+  static ThemeData _finish(ThemeData theme) {
+    final isDark = theme.brightness == Brightness.dark;
+    final scaffold = isDark ? _darkScaffold : _lightScaffold;
+    final surface = isDark ? _darkSurface : _lightSurface;
+    final divider = isDark ? const Color(0xFF292929) : const Color(0xFFE5E5E5);
+    final colors = theme.colorScheme.copyWith(
+      surface: surface,
+      surfaceDim: isDark ? _darkScaffold : const Color(0xFFE0E0E0),
+      surfaceBright: isDark ? const Color(0xFF363636) : _lightSurface,
+      surfaceContainerLowest: isDark ? Colors.black : _lightSurface,
+      surfaceContainerLow: isDark
+          ? const Color(0xFF121212)
+          : const Color(0xFFFAFAFA),
+      surfaceContainer: isDark
+          ? const Color(0xFF1E1E1E)
+          : const Color(0xFFF4F4F4),
+      surfaceContainerHigh: isDark
+          ? const Color(0xFF242424)
+          : const Color(0xFFF0F0F0),
+      surfaceContainerHighest: isDark
+          ? const Color(0xFF2C2C2C)
+          : const Color(0xFFEAEAEA),
+      onSurface: isDark ? const Color(0xFFF7F7F7) : const Color(0xFF161616),
+      onSurfaceVariant: isDark
+          ? const Color(0xFFB6B6B6)
+          : const Color(0xFF555555),
+      outline: isDark ? const Color(0xFF808080) : const Color(0xFF737373),
+      outlineVariant: isDark
+          ? const Color(0xFF414141)
+          : const Color(0xFFD0D0D0),
+      onPrimary: isDark ? const Color(0xFF101010) : Colors.white,
+      onError: isDark ? const Color(0xFF440D08) : Colors.white,
+      errorContainer: isDark
+          ? const Color(0xFF5D1915)
+          : const Color(0xFFFFDAD6),
+      onErrorContainer: isDark
+          ? const Color(0xFFFFDAD6)
+          : const Color(0xFF410002),
+    );
+    final type = theme.textTheme.apply(
+      bodyColor: colors.onSurface,
+      displayColor: colors.onSurface,
+    );
+    final text = type.copyWith(
+      headlineMedium: type.headlineMedium?.copyWith(
+        fontWeight: FontWeight.w800,
+        letterSpacing: -0.6,
       ),
-      dialogTheme: const DialogThemeData(
-        backgroundColor: _lightSurface,
-        surfaceTintColor: Colors.transparent,
-        // M3's default dialog icon color is `colorScheme.secondary`, which
-        // gave raw dialogs a different accent from AppDialogs.showStyledDialog.
-        iconColor: AppColors.primary,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.all(Radius.circular(12)),
-        ),
+      headlineSmall: type.headlineSmall?.copyWith(
+        fontWeight: FontWeight.w800,
+        letterSpacing: -0.4,
       ),
-      bottomSheetTheme: const BottomSheetThemeData(
-        backgroundColor: _lightSurface,
-        surfaceTintColor: Colors.transparent,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(12)),
-        ),
+      titleLarge: type.titleLarge?.copyWith(
+        fontWeight: FontWeight.w700,
+        letterSpacing: -0.2,
       ),
-      appBarTheme: const AppBarTheme(
-        backgroundColor: _lightScaffold,
-        surfaceTintColor: Colors.transparent,
-        elevation: 0,
-        iconTheme: IconThemeData(color: Color(0xFF111827)),
-        titleTextStyle: TextStyle(
-          color: Color(0xFF111827),
-          fontSize: 20,
-          fontWeight: FontWeight.w700,
-        ),
-      ),
-      inputDecorationTheme: _inputDecorationTheme(
-        fillColor: _lightSurface,
-        borderColor: const Color(0xFFD6D2DF),
-        focusedColor: AppColors.primary,
-        disabledColor: const Color(0xFFE2E8F0),
-        errorColor: const Color(0xFFDC2626),
-        iconColor: const Color(0xFF64748B),
-      ),
-      filledButtonTheme: FilledButtonThemeData(style: _buttonStyle(theme)),
-      elevatedButtonTheme: ElevatedButtonThemeData(style: _buttonStyle(theme)),
-      outlinedButtonTheme: OutlinedButtonThemeData(style: _buttonStyle(theme)),
-      textButtonTheme: TextButtonThemeData(style: _buttonStyle(theme)),
-      iconButtonTheme: _iconButtonTheme(),
-      dividerTheme: const DividerThemeData(color: Color(0xFFE4E1EB)),
-      textTheme: theme.textTheme.apply(
-        bodyColor: const Color(0xFF111827),
-        displayColor: const Color(0xFF111827),
+      titleMedium: type.titleMedium?.copyWith(
+        fontWeight: FontWeight.w600,
+        letterSpacing: 0,
       ),
     );
-  }
 
-  static ThemeData _finishDark(ThemeData theme) {
+    const controlStyle = ButtonStyle(
+      minimumSize: WidgetStatePropertyAll(_controlMinSize),
+      tapTargetSize: MaterialTapTargetSize.padded,
+      visualDensity: VisualDensity.standard,
+      shape: WidgetStatePropertyAll(
+        RoundedRectangleBorder(borderRadius: _controlRadius),
+      ),
+    );
+    final buttonStyle = controlStyle.copyWith(
+      textStyle: WidgetStatePropertyAll(
+        text.labelLarge?.copyWith(fontWeight: FontWeight.w700),
+      ),
+      elevation: const WidgetStatePropertyAll(0),
+    );
+    // Leave disabled and destructive actions to their own state colors.
+    final filled = buttonStyle.merge(
+      FilledButton.styleFrom(
+        backgroundColor: isDark ? Colors.white : colors.onSurface,
+        foregroundColor: isDark ? Colors.black : Colors.white,
+      ),
+    );
+    final secondary = buttonStyle.merge(
+      TextButton.styleFrom(foregroundColor: colors.onSurface),
+    );
+
     return theme.copyWith(
-      colorScheme: theme.colorScheme.copyWith(
-        onError: const Color(0xFF450A0A),
-        errorContainer: const Color(0xFF7F1D1D),
-        onErrorContainer: const Color(0xFFFEE2E2),
-      ),
-      scaffoldBackgroundColor: _darkScaffold,
-      cardTheme: const CardThemeData(
-        color: _darkSurface,
+      colorScheme: colors,
+      scaffoldBackgroundColor: scaffold,
+      cardTheme: CardThemeData(
+        color: surface,
         surfaceTintColor: Colors.transparent,
         elevation: 0,
-        shape: RoundedRectangleBorder(
-          side: BorderSide(color: Color(0xFF313039), width: 1),
-          borderRadius: BorderRadius.all(Radius.circular(8)),
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.all(Radius.circular(6)),
         ),
       ),
-      dialogTheme: const DialogThemeData(
-        backgroundColor: _darkSurface,
+      dialogTheme: DialogThemeData(
+        backgroundColor: surface,
         surfaceTintColor: Colors.transparent,
-        // See the light dialogTheme: one accent for every dialog icon.
-        iconColor: AppColors.primaryDark,
-        shape: RoundedRectangleBorder(
-          side: BorderSide(color: Color(0xFF313039), width: 1),
-          borderRadius: BorderRadius.all(Radius.circular(12)),
+        iconColor: colors.onSurface,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.all(Radius.circular(10)),
         ),
       ),
-      bottomSheetTheme: const BottomSheetThemeData(
-        backgroundColor: _darkSurface,
+      bottomSheetTheme: BottomSheetThemeData(
+        backgroundColor: surface,
         surfaceTintColor: Colors.transparent,
-        shape: RoundedRectangleBorder(
-          side: BorderSide(color: Color(0xFF313039), width: 1),
-          borderRadius: BorderRadius.vertical(top: Radius.circular(12)),
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(10)),
         ),
       ),
-      appBarTheme: const AppBarTheme(
-        backgroundColor: _darkScaffold,
+      appBarTheme: AppBarTheme(
+        backgroundColor: scaffold,
         surfaceTintColor: Colors.transparent,
         elevation: 0,
-        iconTheme: IconThemeData(color: Color(0xFFF6F5F9)),
-        titleTextStyle: TextStyle(
-          color: Color(0xFFF6F5F9),
-          fontSize: 20,
-          fontWeight: FontWeight.w700,
-        ),
+        scrolledUnderElevation: 0,
+        iconTheme: IconThemeData(color: colors.onSurface),
+        titleTextStyle: text.titleLarge,
       ),
-      inputDecorationTheme: _inputDecorationTheme(
-        fillColor: _darkSurface,
-        borderColor: const Color(0xFF484650),
-        focusedColor: AppColors.primaryDark,
-        disabledColor: const Color(0xFF2B2A32),
-        errorColor: const Color(0xFFF87171),
-        iconColor: const Color(0xFFBAB6C6),
-      ),
-      filledButtonTheme: FilledButtonThemeData(style: _buttonStyle(theme)),
-      elevatedButtonTheme: ElevatedButtonThemeData(style: _buttonStyle(theme)),
-      outlinedButtonTheme: OutlinedButtonThemeData(style: _buttonStyle(theme)),
-      textButtonTheme: TextButtonThemeData(style: _buttonStyle(theme)),
-      iconButtonTheme: _iconButtonTheme(),
-      dividerColor: const Color(0xFF313039),
-      dividerTheme: const DividerThemeData(color: Color(0xFF313039)),
-      textTheme: theme.textTheme.apply(
-        bodyColor: const Color(0xFFF6F5F9),
-        displayColor: const Color(0xFFF6F5F9),
-      ),
+      inputDecorationTheme: _inputDecorationTheme(colors),
+      filledButtonTheme: FilledButtonThemeData(style: filled),
+      elevatedButtonTheme: ElevatedButtonThemeData(style: filled),
+      outlinedButtonTheme: OutlinedButtonThemeData(style: secondary),
+      textButtonTheme: TextButtonThemeData(style: secondary),
+      iconButtonTheme: const IconButtonThemeData(style: controlStyle),
+      dividerColor: divider,
+      dividerTheme: DividerThemeData(color: divider),
+      textTheme: text,
     );
   }
 }
