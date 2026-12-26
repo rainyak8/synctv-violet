@@ -5,6 +5,7 @@ import 'package:synctv_app/features/home/showcase/home_showcase.dart';
 import 'package:synctv_app/features/home/presentation/home_view.dart';
 import 'package:synctv_app/contracts/synctv_models.dart';
 import 'package:synctv_app/contracts/account_models.dart';
+import 'package:synctv_app/src/generated/proto/client.pbenum.dart' as client;
 import 'package:synctv_app/features/home/presentation/widgets/cinema_billboard.dart';
 import 'package:synctv_app/features/home/presentation/widgets/cinema_room_card.dart';
 
@@ -84,46 +85,140 @@ void main() {
     addTearDown(tester.view.reset);
   }
 
-  testWidgets('signed-out home has an actionable local image at both widths', (
-    tester,
-  ) async {
-    var logins = 0;
-    const empty = HomeViewState(
-      identity: AnonymousSessionIdentity(),
-      hasServer: true,
-      isLoading: false,
-      isLoadingTaxonomy: false,
-      rooms: [],
-      featuredRooms: [],
-      joinedRooms: [],
-      categories: [],
-      totalRooms: 0,
-      page: 1,
-      pageCount: 1,
-      selectedCategoryId: '',
-      selectedLabelCount: 0,
-      favoriteRoomIdsInFlight: {},
+  HomeViewState signedOut({SyncTvRoom? room}) => HomeViewState(
+    identity: const AnonymousSessionIdentity(),
+    hasServer: true,
+    isLoading: false,
+    isLoadingTaxonomy: false,
+    rooms: [?room],
+    featuredRooms: const [],
+    joinedRooms: const [],
+    categories: const [],
+    totalRooms: room == null ? 0 : 1,
+    page: 1,
+    pageCount: 1,
+    selectedCategoryId: '',
+    selectedLabelCount: 0,
+    favoriteRoomIdsInFlight: const {},
+  );
+
+  testWidgets(
+    'signed-out home has an actionable local image across viewports',
+    (tester) async {
+      var logins = 0;
+      for (final size in const [
+        Size(1280, 800),
+        Size(390, 844),
+        Size(844, 390),
+        Size(568, 320),
+      ]) {
+        await setViewport(tester, size);
+        await tester.pumpWidget(
+          HomeShowcaseApp(
+            state: signedOut(),
+            callbacks: homeShowcaseCallbacks(onOpenLogin: () => logins++),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(CinemaStill), findsOneWidget);
+        expect(tester.getSize(find.byType(CinemaStill)).width, size.width);
+        expect(find.text('Watch together'), findsOneWidget);
+        expect(find.text('No rooms match the current filters'), findsNothing);
+        expect(find.byType(TextField), findsOneWidget);
+        expect(
+          tester.getBottomLeft(find.byType(AppOverlayActionButton)).dy,
+          lessThanOrEqualTo(size.height),
+        );
+        await tester.tap(find.text('Sign in to join'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      }
+      expect(logins, 4);
+    },
+  );
+
+  final guestRoom = homeShowcaseRooms.first.copyWith(
+    roomName: '周末电影',
+    creator: 'Iris',
+    description: '',
+    joined: false,
+    isFavorite: false,
+    onlineMemberCount: 0,
+    onlineGuestCount: 0,
+    discoveryAccess: client.RoomDiscoveryAccess.ROOM_DISCOVERY_ACCESS_SIGN_IN,
+  );
+  for (final size in const [
+    Size(844, 390),
+    Size(740, 360),
+    Size(667, 375),
+    Size(568, 320),
+    Size(1280, 360),
+  ]) {
+    testWidgets(
+      'the complete guest room action fits before scrolling at $size',
+      (tester) async {
+        await setViewport(tester, size);
+        final opened = <SyncTvRoom>[];
+        await tester.pumpWidget(
+          HomeShowcaseApp(
+            state: signedOut(room: guestRoom),
+            callbacks: homeShowcaseCallbacks(onOpenRoom: opened.add),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final action = find.byType(AppOverlayActionButton);
+        final title = tester.getRect(find.text(guestRoom.roomName));
+        final creator = tester.getRect(find.text(guestRoom.creator));
+        final button = tester.getRect(action);
+        expect(title.height, lessThanOrEqualTo(50));
+        expect(title.bottom, lessThanOrEqualTo(creator.top));
+        expect(creator.bottom, lessThanOrEqualTo(button.top));
+        expect(button.bottom, lessThanOrEqualTo(size.height - 12));
+        expect(button.height, greaterThanOrEqualTo(44));
+        expect(action.hitTestable(), findsOneWidget);
+        await tester.tap(find.text('Sign in to join'));
+        expect(opened, [guestRoom]);
+        expect(tester.takeException(), isNull);
+      },
     );
-    for (final size in const [Size(1280, 800), Size(390, 844)]) {
-      await setViewport(tester, size);
-      await tester.pumpWidget(
-        HomeShowcaseApp(
-          state: empty,
-          callbacks: homeShowcaseCallbacks(onOpenLogin: () => logins++),
-        ),
+  }
+
+  testWidgets(
+    'landscape controls clear gesture insets and large text can scroll',
+    (tester) async {
+      await setViewport(tester, const Size(844, 390));
+      tester.view.padding = const FakeViewPadding(
+        left: 47,
+        right: 47,
+        bottom: 21,
       );
+      final room = guestRoom.copyWith(
+        roomName: '周末电影放映室 · 一起看电影',
+        description:
+            'This description is longer than a single line on a phone.',
+      );
+      final opened = <SyncTvRoom>[];
+      Widget home(double scale) => HomeShowcaseApp(
+        state: signedOut(room: room),
+        callbacks: homeShowcaseCallbacks(onOpenRoom: opened.add),
+        textScaler: TextScaler.linear(scale),
+      );
+      await tester.pumpWidget(home(1));
       await tester.pumpAndSettle();
-      expect(find.byType(CinemaStill), findsOneWidget);
-      expect(tester.getSize(find.byType(CinemaStill)).width, size.width);
-      expect(find.text('Watch together'), findsOneWidget);
-      expect(find.text('No rooms match the current filters'), findsNothing);
-      expect(find.byType(TextField), findsOneWidget);
-      await tester.tap(find.text('Sign in to join'));
+      final action = find.byType(AppOverlayActionButton);
+      final bounds = tester.getRect(action);
+      expect(bounds.left, greaterThanOrEqualTo(47));
+      expect(bounds.bottom, lessThanOrEqualTo(390 - 21));
+      await tester.pumpWidget(home(2));
       await tester.pumpAndSettle();
+      await tester.ensureVisible(action);
+      await tester.pumpAndSettle();
+      expect(action.hitTestable(), findsOneWidget);
+      await tester.tap(action);
+      expect(opened, [room]);
       expect(tester.takeException(), isNull);
-    }
-    expect(logins, 2);
-  });
+    },
+  );
 
   testWidgets('filtering removes the billboard and keeps one search field', (
     tester,

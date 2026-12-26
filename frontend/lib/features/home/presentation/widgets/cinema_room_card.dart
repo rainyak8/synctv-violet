@@ -751,6 +751,8 @@ class _Spotlight extends StatelessWidget {
   Widget build(BuildContext context) {
     final text = Theme.of(context).textTheme;
     final small = width < 520;
+    final viewport = MediaQuery.sizeOf(context);
+    final short = isShortCinemaViewport(viewport);
     final creator = room.creatorName.trim().isEmpty
         ? context.l10n.unknownCreator
         : room.creatorName.trim();
@@ -794,7 +796,13 @@ class _Spotlight extends StatelessWidget {
                 ),
               ],
             ),
-            SizedBox(height: small ? 9 : 14),
+            SizedBox(
+              height: short
+                  ? 6
+                  : small
+                  ? 9
+                  : 14,
+            ),
           ],
           Semantics(
             header: true,
@@ -805,14 +813,22 @@ class _Spotlight extends StatelessWidget {
               style: text.headlineLarge?.copyWith(
                 color: Colors.white,
                 height: 1.12,
-                fontSize: (width * 0.058).clamp(32.0, 64.0),
+                fontSize: short
+                    ? shortCinemaTitleSize(viewport)
+                    : (width * 0.058).clamp(32.0, 64.0),
                 letterSpacing: small ? -0.5 : -1.0,
                 fontWeight: FontWeight.w800,
                 shadows: const [Shadow(blurRadius: 8, color: Colors.black54)],
               ),
             ),
           ),
-          SizedBox(height: small ? 12 : 18),
+          SizedBox(
+            height: short
+                ? 10
+                : small
+                ? 12
+                : 18,
+          ),
           Wrap(
             crossAxisAlignment: WrapCrossAlignment.center,
             spacing: 18,
@@ -859,20 +875,36 @@ class _Spotlight extends StatelessWidget {
             ],
           ),
           if (description.isNotEmpty) ...[
-            SizedBox(height: small ? 8 : 16),
+            SizedBox(
+              height: short
+                  ? 6
+                  : small
+                  ? 8
+                  : 16,
+            ),
             Text(
               description,
-              maxLines: small ? 2 : 3,
+              maxLines: short
+                  ? 1
+                  : small
+                  ? 2
+                  : 3,
               overflow: TextOverflow.ellipsis,
               style: text.bodyLarge?.copyWith(
-                fontSize: small ? 15 : 18,
+                fontSize: short || small ? 15 : 18,
                 height: 1.45,
                 color: Colors.white,
               ),
             ),
           ],
           if (room.onTap != null || favorite != null) ...[
-            SizedBox(height: small ? 18 : 26),
+            SizedBox(
+              height: short
+                  ? 14
+                  : small
+                  ? 18
+                  : 26,
+            ),
             Wrap(
               spacing: 12,
               runSpacing: 8,

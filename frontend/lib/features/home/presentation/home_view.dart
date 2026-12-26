@@ -115,6 +115,8 @@ bool _searchInHeader(BuildContext context) =>
     MediaQuery.sizeOf(context).width >= 1180 &&
     MediaQuery.textScalerOf(context).scale(16) <= 18;
 
+const _discoveryProgressHeight = 2.0;
+
 class HomeView extends StatelessWidget {
   const HomeView({
     super.key,
@@ -146,9 +148,9 @@ class HomeView extends StatelessWidget {
       body: Column(
         children: [
           SizedBox(
-            height: 2,
+            height: _discoveryProgressHeight,
             child: state.isLoading
-                ? const AppLinearProgress(minHeight: 2)
+                ? const AppLinearProgress(minHeight: _discoveryProgressHeight)
                 : null,
           ),
           Expanded(
@@ -916,6 +918,15 @@ double _scaledRoomHeight(BuildContext context, double baseHeight) {
 
 double _billboardHeight(BuildContext context, {bool hasRails = false}) {
   final viewport = MediaQuery.sizeOf(context);
+  if (isShortCinemaViewport(viewport)) {
+    // The stage is bottom aligned. A fixed portrait minimum would put the
+    // action below the fold, especially with a status bar or title bar.
+    final header = Scaffold.of(context).appBarMaxHeight ?? 0;
+    return (viewport.height - header - _discoveryProgressHeight).clamp(
+      0,
+      double.infinity,
+    );
+  }
   if (viewport.width < 800) {
     return (viewport.height * (hasRails ? 0.50 : 0.66)).clamp(330.0, 620.0);
   }
@@ -934,7 +945,9 @@ class _WelcomeBillboard extends StatelessWidget {
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     final text = Theme.of(context).textTheme;
-    final width = MediaQuery.sizeOf(context).width;
+    final viewport = MediaQuery.sizeOf(context);
+    final width = viewport.width;
+    final short = isShortCinemaViewport(viewport);
     final configured = state.hasServer;
     return ConstrainedBox(
       constraints: BoxConstraints(minHeight: _billboardHeight(context)),
@@ -949,7 +962,9 @@ class _WelcomeBillboard extends StatelessWidget {
               child: Text(
                 configured ? l10n.homeWelcomeTitle : l10n.addServerToStart,
                 style: text.displaySmall?.copyWith(
-                  fontSize: (width * 0.064).clamp(36.0, 76.0),
+                  fontSize: short
+                      ? shortCinemaTitleSize(viewport)
+                      : (width * 0.064).clamp(36.0, 76.0),
                   height: 1.12,
                   fontWeight: FontWeight.w900,
                   letterSpacing: -1,
@@ -957,16 +972,16 @@ class _WelcomeBillboard extends StatelessWidget {
                 ),
               ),
             ),
-            const SizedBox(height: 14),
+            SizedBox(height: short ? 10 : 14),
             Text(
               configured ? l10n.homeWelcomeDetail : l10n.addServerDescription,
               style: text.bodyLarge?.copyWith(
-                fontSize: width < 520 ? 15 : 18,
+                fontSize: short || width < 520 ? 15 : 18,
                 color: Colors.white,
                 height: 1.5,
               ),
             ),
-            const SizedBox(height: 26),
+            SizedBox(height: short ? 18 : 26),
             Wrap(
               spacing: 12,
               runSpacing: 8,
@@ -1049,7 +1064,9 @@ class _SpotlightRooms extends StatelessWidget {
       final pair = rooms.length == 2;
       final sideBySide = pair && width >= 860 && scale <= 1.4;
       final viewport = MediaQuery.sizeOf(context);
-      final height = sideBySide
+      final height = isShortCinemaViewport(viewport)
+          ? _billboardHeight(context)
+          : sideBySide
           ? (viewport.height * 0.54).clamp(380.0, 540.0)
           : pair
           ? (width * 0.79).clamp(300.0, 410.0)

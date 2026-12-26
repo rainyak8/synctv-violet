@@ -6,6 +6,12 @@ double cinemaInset(double width) => ((width - 1480) / 2).clamp(
   double.infinity,
 );
 
+bool isShortCinemaViewport(Size size) =>
+    size.width >= 480 && size.width > size.height && size.height < 500;
+
+double shortCinemaTitleSize(Size size) =>
+    (size.height * 0.096).clamp(28.0, 42.0);
+
 /// A decorative local still. Unlike a room preview it has no media attribution
 /// and can be drawn before sign-in, or while a room cover is loading.
 class CinemaStill extends StatelessWidget {
@@ -47,7 +53,9 @@ class CinemaBillboard extends StatelessWidget {
       final width = constraints.maxWidth;
       final inset = cinemaInset(width);
       final height = constraints.minHeight;
-      final wide = width >= 800;
+      final short = isShortCinemaViewport(MediaQuery.sizeOf(context));
+      final safe = short ? MediaQuery.paddingOf(context) : EdgeInsets.zero;
+      final wide = width >= 800 || short;
       final theme = Theme.of(context);
       final edge = theme.brightness == Brightness.dark
           ? theme.scaffoldBackgroundColor
@@ -91,14 +99,26 @@ class CinemaBillboard extends StatelessWidget {
             alignment: Alignment.bottomLeft,
             child: Padding(
               padding: EdgeInsets.fromLTRB(
-                inset,
-                wide ? 60 : height * 0.34,
-                inset,
-                wide ? (height * 0.14).clamp(40, 94) : 32,
+                inset.clamp(safe.left, double.infinity),
+                short
+                    ? 16
+                    : wide
+                    ? 60
+                    : height * 0.34,
+                inset.clamp(safe.right, double.infinity),
+                short
+                    ? (height * 0.09).clamp(18, 34) + safe.bottom
+                    : wide
+                    ? (height * 0.14).clamp(40, 94)
+                    : 32,
               ),
               child: ConstrainedBox(
                 constraints: BoxConstraints(
-                  maxWidth: wide ? (width * 0.53).clamp(360.0, 750.0) : width,
+                  maxWidth: short
+                      ? (width * 0.6).clamp(320.0, 750.0)
+                      : wide
+                      ? (width * 0.53).clamp(360.0, 750.0)
+                      : width,
                 ),
                 child: child,
               ),
