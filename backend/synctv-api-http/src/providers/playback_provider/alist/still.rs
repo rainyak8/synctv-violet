@@ -27,6 +27,8 @@ use super::{
 };
 
 const PREFIX: u64 = still_decoder::MAX_PREFIX as u64;
+// Keep the proxy's first two 1 MiB windows in flight together.
+const PROBE: u64 = 2 * 1024 * 1024;
 type Key = [u8; 32];
 
 // A new grant can resolve to a different, already-cached image. The client
@@ -212,15 +214,106 @@ impl Sample {
     fn same_file(&self, part: &Self) -> bool {
         self.total == part.total && self.etag == part.etag && self.modified == part.modified
     }
+
+    // Fetch a keyframe from a shorter index only when both responses
+    // can be matched by a strong tag or a paired OpenList stamp.
+    fn can_seek_from_probe(&self) -> bool {
+        let Some(tag) = self.etag.as_deref() else {
+            return false;
+        };
+        if let Some(value) = tag.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            return !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic() && b != b'"');
+        }
+        tag.len() == 32
+            && tag.bytes().all(|b| b.is_ascii_hexdigit())
+            && self.modified.as_deref().is_some_and(|date| {
+                date.len() == 29
+                    && chrono::DateTime::parse_from_rfc2822(date).is_ok_and(|dt| {
+                        dt.timestamp() >= 0
+                            && dt.timestamp_subsec_nanos() == 0
+                            && dt.format("%a, %d %b %Y %H:%M:%S GMT").to_string() == date
+                    })
+            })
+    }
+
+    async fn grow<F: Future<Output = Option<Self>>>(
+        &mut self,
+        length: u64,
+        read: &impl Fn((u64, u64)) -> F,
+    ) -> Option<()> {
+        if length > PREFIX || length > self.total {
+            return None;
+        }
+        let present = self.bytes.len() as u64;
+        if present >= length {
+            return Some(());
+        }
+        // Always ask the authorized provider for one complete range.
+        // Its slice cache can reuse the opening inside this window.
+        let next = read((0, length - 1)).await?;
+        if !self.same_file(&next)
+            || next.bytes.len() as u64 != length
+            || !next.bytes.starts_with(&self.bytes)
+        {
+            return None;
+        }
+        *self = next;
+        Some(())
+    }
 }
 
 // Each extra extent goes through the original authorized provider, including
 // the track index and the cue near the selected Matroska cluster.
-async fn extent(
+async fn read_range(
     state: &AppState,
     control: &ExecutionControl,
     original: &GetAlistFileStreamRequest,
+    (start, end): (u64, u64),
+) -> Option<Sample> {
+    let mut req = original.clone();
+    req.range = Some(format!("bytes={start}-{end}"));
+    let stream = get_alist_file_stream(alist_deps(state, Some(control)), req)
+        .await
+        .ok()?;
+    sample(stream, start, end).await
+}
+
+async fn extract(
+    state: &AppState,
+    control: &ExecutionControl,
+    req: GetAlistFileStreamRequest,
+) -> Option<Bytes> {
+    let cache = &state.proxy_slice_cache;
+    let limit = opening_limit(&req.mode_name, cache.config(), || {
+        cache.stats().current_size_bytes
+    });
+    extract_with(limit, |range| read_range(state, control, &req, range)).await
+}
+
+fn opening_limit(
+    mode: &str,
+    cache: &synctv_proxy::slice_cache::SliceCacheConfig,
+    used: impl FnOnce() -> u64,
+) -> u64 {
+    // A larger second request relies on retaining the first one. Allow
+    // space for both fills and two simultaneous playback reads. Skip the
+    // probe when cache admission is already under pressure.
+    if mode == "direct"
+        && cache.enabled
+        && cache.segment_ttl >= Duration::from_secs(15)
+        && cache.slice_size.is_power_of_two()
+        && (128 * 1024..1024 * 1024).contains(&cache.slice_size)
+        && cache.max_cache_size.saturating_sub(used()) >= 4 * PREFIX
+    {
+        PROBE
+    } else {
+        PREFIX
+    }
+}
+
+async fn extent<F: Future<Output = Option<Sample>>>(
     prefix: &Sample,
+    read: &impl Fn((u64, u64)) -> F,
     (start, end): (u64, u64),
 ) -> Option<Vec<u8>> {
     if end >= prefix.total || start > end || end - start >= PREFIX {
@@ -230,29 +323,48 @@ async fn extent(
         let range = usize::try_from(start).ok()?..=usize::try_from(end).ok()?;
         return Some(prefix.bytes.get(range)?.to_vec());
     }
-    let mut req = original.clone();
-    req.range = Some(format!("bytes={start}-{end}"));
-    let stream = get_alist_file_stream(alist_deps(state, Some(control)), req)
-        .await
-        .ok()?;
-    let part = sample(stream, start, end).await?;
+    let part = read((start, end)).await?;
     prefix.same_file(&part).then_some(part.bytes)
 }
 
-async fn extract(
-    state: &AppState,
-    control: &ExecutionControl,
-    mut req: GetAlistFileStreamRequest,
+async fn extract_with<F: Future<Output = Option<Sample>>>(
+    limit: u64,
+    read: impl Fn((u64, u64)) -> F,
 ) -> Option<Bytes> {
-    req.range = Some(format!("bytes=0-{}", PREFIX - 1));
-    let stream = get_alist_file_stream(alist_deps(state, Some(control)), req.clone())
-        .await
-        .ok()?;
-    let prefix = sample(stream, 0, PREFIX - 1).await?;
-    from_prefix(&prefix, |range| {
-        extent(state, control, &req, &prefix, range)
-    })
-    .await
+    let mut prefix = read((0, limit - 1)).await?;
+    let full = prefix.total.min(PREFIX);
+    if (prefix.bytes.len() as u64) < full
+        && prefix.can_seek_from_probe()
+        && let Some(size) = still_keyframe::front_index_size(&prefix.bytes)
+        && size < full
+    {
+        prefix.grow(size, &read).await?;
+        if let Some(frame) = still_keyframe::locate(&prefix.bytes, None, prefix.total)
+            && frame.start >= full
+        {
+            // A refused or changed range must stop here. Only a complete,
+            // version-matched sample can fall back to the opening when
+            // the selected frame is corrupt or entirely black.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+            let fetch = extent(&prefix, &read, (frame.start, frame.end));
+            let data = tokio::time::timeout_at(deadline, fetch).await.ok()??;
+            if let Ok(Some(jpeg)) =
+                tokio::time::timeout_at(deadline, decode_frame(frame, &data)).await
+            {
+                return Some(jpeg);
+            }
+            drop(data);
+            prefix.grow(full, &read).await?;
+            return still_decoder::decode(&prefix.bytes).await;
+        }
+    }
+    prefix.grow(full, &read).await?;
+    from_prefix(&prefix, |span| extent(&prefix, &read, span)).await
+}
+
+async fn decode_frame(frame: still_keyframe::Keyframe, data: &[u8]) -> Option<Bytes> {
+    let picture = frame.annex_b(data)?;
+    still_decoder::random_access(&picture, frame.demuxer).await
 }
 
 async fn from_prefix<F: Future<Output = Option<Vec<u8>>>>(
@@ -278,8 +390,7 @@ async fn from_prefix<F: Future<Output = Option<Vec<u8>>>>(
         }
         let frame = still_keyframe::locate(&prefix.bytes, index, prefix.total)?;
         let data = read((frame.start, frame.end)).await?;
-        let picture = frame.annex_b(&data)?;
-        still_decoder::random_access(&picture, frame.demuxer).await
+        decode_frame(frame, &data).await
     };
     if let Ok(Some(jpeg)) = timeout(Duration::from_secs(6), feature).await {
         return Some(jpeg);
@@ -301,7 +412,12 @@ async fn sample(mut stream: AlistFileStreamResponseStream, start: u64, end: u64)
     {
         return None;
     }
-    let limit = end.checked_sub(start)?.checked_add(1)?;
+    let mut limit = end.checked_sub(start)?.checked_add(1)?;
+    // A server ignoring the initial range can still return a complete
+    // small file. Preserve the previous cap without reading it twice.
+    if first.status == 200 && start == 0 && limit == PROBE {
+        limit = PREFIX;
+    }
     if limit > PREFIX {
         return None;
     }
@@ -487,6 +603,125 @@ mod tests {
         ))
     }
 
+    #[test]
+    fn only_enabled_small_slices_for_direct_files_use_a_probe() {
+        let mut cache = synctv_proxy::slice_cache::SliceCacheConfig {
+            enabled: true,
+            slice_size: 128 * 1024,
+            ..Default::default()
+        };
+        assert_eq!(opening_limit("direct", &cache, || 0), PROBE);
+        assert_eq!(
+            opening_limit("direct", &cache, || cache.max_cache_size - PREFIX),
+            PREFIX
+        );
+        assert_eq!(opening_limit("direct", &cache, || u64::MAX), PREFIX);
+        assert_eq!(opening_limit("violet_mkv", &cache, || 0), PREFIX);
+        cache.enabled = false;
+        assert_eq!(
+            opening_limit("direct", &cache, || panic!("disabled")),
+            PREFIX
+        );
+        cache.enabled = true;
+        cache.slice_size = 2 * 1024 * 1024;
+        assert_eq!(opening_limit("direct", &cache, || 0), PREFIX);
+        cache.slice_size = 127 * 1024;
+        assert_eq!(opening_limit("direct", &cache, || 0), PREFIX);
+        cache.slice_size = 128 * 1024;
+        cache.segment_ttl = Duration::from_secs(5);
+        assert_eq!(opening_limit("direct", &cache, || 0), PREFIX);
+    }
+
+    fn piece(bytes: &[u8], tag: Option<&str>, date: Option<&str>) -> Sample {
+        Sample {
+            bytes: bytes.to_vec(),
+            total: 12,
+            etag: tag.map(str::to_owned),
+            modified: date.map(str::to_owned),
+        }
+    }
+
+    #[tokio::test]
+    async fn opening_extensions_reject_denied_incomplete_or_changed_ranges() {
+        const TAG: &str = "0123456789abcdef0123456789abcdef";
+        const DATE: &str = "Sun, 06 Nov 1994 08:49:37 GMT";
+        for (etag, date) in [(Some("\"v1\""), None), (Some(TAG), Some(DATE))] {
+            let mut opening = piece(b"1234", etag, date);
+            assert!(opening.can_seek_from_probe());
+            let mut other = piece(b"12345678", etag, date);
+            other.total += 1;
+            for response in [
+                None,
+                Some(other),
+                Some(piece(b"1234567", etag, date)),
+                Some(piece(b"123456789", etag, date)),
+                Some(piece(b"abcd5678", etag, date)),
+                Some(piece(b"12345678", Some("\"v2\""), date)),
+                Some(piece(
+                    b"12345678",
+                    etag,
+                    Some("Sun, 06 Nov 1994 08:49:38 GMT"),
+                )),
+                Some(piece(b"12345678", None, None)),
+            ] {
+                let read = std::cell::RefCell::new(response);
+                let result = opening
+                    .grow(8, &|span| {
+                        assert_eq!(span, (0, 7));
+                        std::future::ready(read.take())
+                    })
+                    .await;
+                assert!(result.is_none());
+                assert_eq!(opening.bytes, b"1234");
+            }
+            opening
+                .grow(8, &|span| {
+                    assert_eq!(span, (0, 7));
+                    std::future::ready(Some(piece(b"12345678", etag, date)))
+                })
+                .await
+                .expect("versioned extension");
+            assert_eq!(opening.bytes, b"12345678");
+            let next = |span| {
+                assert_eq!(span, (8, 11));
+                std::future::ready(Some(piece(b"xyz0", Some("\"v2\""), date)))
+            };
+            assert_eq!(extent(&opening, &next, (8, 11)).await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn uncertain_versions_require_one_complete_replacement() {
+        for (etag, date) in [
+            (None, None),
+            (Some("W/\"item\""), None),
+            (Some("\"\""), None),
+            (Some("\"v\"x\""), None),
+            (None, Some("Sun, 06 Nov 1994 08:49:37 GMT")),
+            (Some("0123456789abcdef0123456789abcdef"), None),
+            (
+                Some("0123456789abcdef0123456789abcdef"),
+                Some("Sun, 37 Nov 1994 08:49:37 GMT"),
+            ),
+        ] {
+            let mut opening = piece(b"1234", etag, date);
+            assert!(!opening.can_seek_from_probe());
+            let read = |data: &'static [u8]| {
+                move |span| {
+                    assert_eq!(span, (0, 7));
+                    std::future::ready(Some(piece(data, etag, date)))
+                }
+            };
+            assert!(opening.grow(8, &read(b"abcd5678")).await.is_none());
+            assert_eq!(opening.bytes, b"1234");
+            opening
+                .grow(8, &read(b"12345678"))
+                .await
+                .expect("whole prefix");
+            assert_eq!(opening.bytes, b"12345678");
+        }
+    }
+
     #[tokio::test]
     async fn denied_cues_or_sync_sample_still_decodes_the_prefix() {
         use std::{cell::Cell, process::Command};
@@ -562,6 +797,129 @@ mod tests {
             let jpeg = image.expect("decode the remaining non-black prefix");
             assert!(jpeg.starts_with(b"\xff\xd8\xff") && jpeg.ends_with(b"\xff\xd9"));
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_verified_bad_keyframe_can_fall_back_to_the_full_opening() {
+        use std::{cell::RefCell, io::Read as _, process::Command};
+
+        let Ok(encoders) = Command::new("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .output()
+        else {
+            return;
+        };
+        if !String::from_utf8_lossy(&encoders.stdout)
+            .split_whitespace()
+            .any(|s| s == "libx264")
+        {
+            return;
+        }
+        // Constant-rate filler puts the selected sync sample past the
+        // 4 MiB opening while keeping encoding work small.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("far.mp4");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-n",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=24:duration=8",
+                "-threads",
+                "1",
+                "-g",
+                "24",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-bf",
+                "0",
+                "-b:v",
+                "22M",
+                "-maxrate",
+                "22M",
+                "-minrate",
+                "22M",
+                "-bufsize",
+                "22M",
+                "-x264-params",
+                "nal-hrd=cbr:scenecut=0",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&file)
+            .status()
+            .expect("create movie");
+        assert!(status.success());
+        let mut file = std::fs::File::open(&file).expect("open fixture");
+        let total = file.metadata().expect("size").len();
+        let mut bytes = vec![0; still_decoder::MAX_PREFIX];
+        file.read_exact(&mut bytes).expect("read opening");
+        let frame = still_keyframe::locate(&bytes, None, total).expect("sync sample");
+        assert!(frame.start >= PREFIX);
+        let seek = (frame.start, frame.end);
+        for tag in [None, Some("\"other\""), Some("\"same\"")] {
+            let calls = RefCell::new(Vec::new());
+            let image = extract_with(PROBE, |span| {
+                calls.borrow_mut().push(span);
+                let part = if span == seek {
+                    tag.map(|id| Sample {
+                        bytes: vec![0; usize::try_from(span.1 - span.0 + 1).expect("sample size")],
+                        total,
+                        etag: Some(id.to_owned()),
+                        modified: None,
+                    })
+                } else {
+                    assert_eq!(span.0, 0);
+                    Some(Sample {
+                        bytes: bytes[..=usize::try_from(span.1).expect("end")].to_vec(),
+                        total,
+                        etag: Some("\"same\"".to_owned()),
+                        modified: None,
+                    })
+                };
+                std::future::ready(part)
+            })
+            .await;
+            let mut expected = vec![(0, PROBE - 1), seek];
+            if tag == Some("\"same\"") {
+                expected.push((0, PREFIX - 1));
+                assert!(
+                    image
+                        .expect("opening fallback")
+                        .starts_with(b"\xff\xd8\xff")
+                );
+            } else {
+                assert!(image.is_none());
+            }
+            assert_eq!(calls.into_inner(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_ignoring_the_initial_probe_can_only_return_one_small_file() {
+        let file = |size| {
+            let response = AlistFileStreamResponse {
+                chunk: Some(StreamChunk {
+                    status: 200,
+                    content_length: Some(size),
+                    data: Bytes::from(vec![0; usize::try_from(size).expect("bounded test file")]),
+                    ..Default::default()
+                }),
+            };
+            Box::pin(futures::stream::iter([Ok(response)])) as AlistFileStreamResponseStream
+        };
+        let small = sample(file(PROBE + 1), 0, PROBE - 1)
+            .await
+            .expect("complete file");
+        assert_eq!(small.bytes.len() as u64, PROBE + 1);
+        assert!(sample(file(PREFIX + 1), 0, PROBE - 1).await.is_none());
+        assert!(sample(file(PROBE + 1), 1, PROBE).await.is_none());
     }
 
     #[tokio::test]

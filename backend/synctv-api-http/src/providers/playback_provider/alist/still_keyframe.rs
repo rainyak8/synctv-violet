@@ -35,6 +35,23 @@ fn header(data: &[u8]) -> Option<(&[u8; 4], usize, u64)> {
     }
 }
 
+/// Hint only. Never scan payloads for box names. Leave room for a free
+/// box and the media header, then let locate validate the full layout.
+pub(super) fn front_index_size(prefix: &[u8]) -> Option<u64> {
+    let (b"ftyp", head, first) = header(prefix)? else {
+        return None;
+    };
+    if first < head as u64 + 8 {
+        return None;
+    }
+    let rest = prefix.get(usize::try_from(first).ok()?..)?;
+    let (b"moov", _, len) = header(rest)? else {
+        return None;
+    };
+    let end = first.checked_add(len)?.checked_add(32)?;
+    (end <= MAX_INDEX as u64).then_some(end)
+}
+
 fn pop<'a>(data: &mut &'a [u8]) -> Option<(&'a [u8; 4], &'a [u8])> {
     let (kind, head, len) = header(data)?;
     let (atom, rest) = data.split_at_checked(usize::try_from(len).ok()?)?;
@@ -391,6 +408,30 @@ mod tests {
     fn atom(kind: &[u8], payload: &[u8]) -> Vec<u8> {
         let len = u32::try_from(8 + payload.len()).expect("box size");
         [len.to_be_bytes().as_slice(), kind, payload].concat()
+    }
+
+    #[test]
+    fn front_index_hints_only_use_bounded_top_level_box_sizes() {
+        let first = atom(b"ftyp", b"01234567");
+        let make = |kind: &[u8], n: u64| {
+            [
+                first.as_slice(),
+                &1_u32.to_be_bytes(),
+                kind,
+                &n.to_be_bytes(),
+            ]
+            .concat()
+        };
+        assert_eq!(front_index_size(&make(b"moov", 1_500_000)), Some(1_500_048));
+        for bytes in [
+            make(b"mdat", 1024),
+            make(b"moov", 15),
+            make(b"moov", u64::MAX),
+            make(b"moov", MAX_INDEX as u64),
+            atom(b"mdat", &make(b"moov", 1024)),
+        ] {
+            assert_eq!(front_index_size(&bytes), None);
+        }
     }
 
     #[test]
