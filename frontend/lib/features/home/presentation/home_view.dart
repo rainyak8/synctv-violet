@@ -916,11 +916,13 @@ class _DiscoveryError extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
-    final message = l10n.loadRoomsFailed(state.loadError!);
+    // Transport errors can include internal endpoint paths and server
+    // responses. Show a recovery action without exposing those details.
     if (standalone) {
       return _DiscoveryNotice(
         icon: const Icon(Icons.cloud_off_outlined, size: 40),
-        message: message,
+        message: l10n.roomDiscoveryUnavailable,
+        detail: l10n.roomDiscoveryHelp,
         actions: [
           AppTooltip(
             message: l10n.retry,
@@ -949,7 +951,12 @@ class _DiscoveryError extends StatelessWidget {
           color: Theme.of(context).colorScheme.error,
         ),
         const SizedBox(width: 12),
-        Expanded(child: Semantics(liveRegion: true, child: Text(message))),
+        Expanded(
+          child: Semantics(
+            liveRegion: true,
+            child: Text(l10n.roomDiscoveryStale),
+          ),
+        ),
         const SizedBox(width: 12),
         AppIconButton(
           tooltip: l10n.retry,
@@ -967,9 +974,11 @@ class _DiscoveryNotice extends StatelessWidget {
     required this.icon,
     required this.message,
     required this.actions,
+    this.detail,
   });
   final Widget icon;
   final String message;
+  final String? detail;
   final List<Widget> actions;
 
   @override
@@ -978,7 +987,9 @@ class _DiscoveryNotice extends StatelessWidget {
       constraints: const BoxConstraints(maxWidth: 520),
       child: Padding(
         padding: EdgeInsets.symmetric(
-          vertical: (MediaQuery.sizeOf(context).height * 0.12).clamp(24, 132),
+          vertical: MediaQuery.sizeOf(context).height < 400
+              ? 8
+              : (MediaQuery.sizeOf(context).height * 0.12).clamp(24, 132),
         ),
         child: Column(
           children: [
@@ -1001,7 +1012,17 @@ class _DiscoveryNotice extends StatelessWidget {
                 ),
               ),
             ),
-            const SizedBox(height: 24),
+            if (detail != null && MediaQuery.sizeOf(context).height >= 400) ...[
+              const SizedBox(height: 6),
+              Text(
+                detail!,
+                textAlign: TextAlign.center,
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+            const SizedBox(height: 20),
             Wrap(
               alignment: WrapAlignment.center,
               spacing: 12,

@@ -488,6 +488,24 @@ abstract class AppLocalizations {
   /// **'Could not load rooms: {error}'**
   String loadRoomsFailed(String error);
 
+  /// No description provided for @roomDiscoveryUnavailable.
+  ///
+  /// In en, this message translates to:
+  /// **'Couldn’t load rooms'**
+  String get roomDiscoveryUnavailable;
+
+  /// No description provided for @roomDiscoveryHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'Check your connection or choose another server.'**
+  String get roomDiscoveryHelp;
+
+  /// No description provided for @roomDiscoveryStale.
+  ///
+  /// In en, this message translates to:
+  /// **'Couldn’t refresh. Showing the last available rooms.'**
+  String get roomDiscoveryStale;
+
   /// No description provided for @filterLabels.
   ///
   /// In en, this message translates to:

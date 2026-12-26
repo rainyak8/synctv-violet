@@ -231,6 +231,15 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
+  String get roomDiscoveryUnavailable => '暂时无法加载房间';
+
+  @override
+  String get roomDiscoveryHelp => '检查网络连接，或尝试切换服务器。';
+
+  @override
+  String get roomDiscoveryStale => '刷新失败，仍显示上次加载的房间。';
+
+  @override
   String get filterLabels => '筛选标签';
 
   @override

@@ -236,6 +236,17 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String get roomDiscoveryUnavailable => 'Couldn’t load rooms';
+
+  @override
+  String get roomDiscoveryHelp =>
+      'Check your connection or choose another server.';
+
+  @override
+  String get roomDiscoveryStale =>
+      'Couldn’t refresh. Showing the last available rooms.';
+
+  @override
   String get filterLabels => 'Filter labels';
 
   @override

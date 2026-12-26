@@ -573,18 +573,42 @@ void main() {
           rooms: const [],
           featuredRooms: const [],
           joinedRooms: const [],
-          loadError: 'Connection unavailable',
+          loadError: 'GET /api/rooms/discover: HTTP 503',
         ),
       ),
     );
     await tester.pumpAndSettle();
+    expect(find.text('Couldn’t load rooms'), findsOneWidget);
     expect(
-      find.text('Could not load rooms: Connection unavailable'),
+      find.text('Check your connection or choose another server.'),
       findsOneWidget,
     );
+    expect(find.textContaining('/api/rooms/'), findsNothing);
     expect(byAppTooltip('Retry'), findsOneWidget);
     expect(find.text('No rooms'), findsNothing);
   });
+
+  testWidgets(
+    'failed refresh keeps rooms without exposing the server response',
+    (tester) async {
+      await setViewport(tester, const Size(390, 844));
+      await tester.pumpWidget(
+        HomeShowcaseApp(
+          state: homeShowcaseState(
+            loadError: 'GET /api/rooms/discover: HTTP 504',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(CinemaRoomCard), findsWidgets);
+      expect(
+        find.text('Couldn’t refresh. Showing the last available rooms.'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('/api/rooms/'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('escape clears one search without interrupting composition', (
     tester,
