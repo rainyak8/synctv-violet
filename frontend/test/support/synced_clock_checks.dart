@@ -75,7 +75,80 @@ final syncedClockChecks = <String, void Function()>{
       SyncedClock.reset();
     }
   },
+  for (final previous in [false, true])
+    for (final rtt in [1343, 4480])
+      'slow ${rtt}ms reply then normal RTT / previous: $previous': () {
+        SyncedClock.reset();
+        try {
+          if (previous) _validSample();
+          final syncedAt = SyncedClock.syncedAt;
+          _timedSample(rttMs: rtt, offsetMs: 1240);
+          _require(SyncedClock.syncedAt == syncedAt, 'slow sample accepted');
+          _expectOffset(previous ? 2000000 : 0);
+          _timedSample(rttMs: 199, offsetMs: -319);
+          _require(SyncedClock.isSynced, 'good sample did not recover');
+          _expectOffset(-319000);
+          _timedSample(rttMs: 4160, offsetMs: -2314);
+          _expectOffset(-319000);
+          _timedSample(rttMs: 203, offsetMs: -320);
+          _expectOffset(-320000);
+        } finally {
+          SyncedClock.reset();
+        }
+      },
+  'slow server processing is excluded from the network RTT': () {
+    SyncedClock.reset();
+    try {
+      _timedSample(rttMs: 202, offsetMs: -319, processingMs: 1300);
+      _expectOffset(-319000);
+      _require(
+        (SyncedClock.roundTripTime!.inMicroseconds - 202000).abs() <= 1,
+        'server time counted as network delay',
+      );
+    } finally {
+      SyncedClock.reset();
+    }
+  },
+  'a device clock step within a request invalidates the estimate': () {
+    SyncedClock.reset();
+    try {
+      for (final elapsedMs in [100, 1100]) {
+        _timedSample(rttMs: 600, offsetMs: 1300, elapsedMs: elapsedMs);
+        _require(!SyncedClock.isSynced, 'accepted a wall clock jump');
+      }
+      _timedSample(rttMs: 180, offsetMs: -3600000);
+      _expectOffset(-3600000000);
+    } finally {
+      SyncedClock.reset();
+    }
+  },
+  'retain a recent sample only while wall and monotonic clocks agree': () {
+    bool current(int wall, int elapsed) => SyncedClock.isSampleCurrent(
+      wallAge: Duration(seconds: wall),
+      elapsed: Duration(seconds: elapsed),
+    );
+    _require(current(60, 60), 'a brief outage lost calibration');
+    _require(!current(120, 120), 'offline calibration never expired');
+    _require(!current(-60, 30), 'backward clock step ignored');
+    _require(!current(3600, 30), 'forward clock step ignored');
+  },
 };
+
+void _timedSample({
+  required int rttMs,
+  required int offsetMs,
+  int processingMs = 0,
+  int? elapsedMs,
+}) {
+  final received = _baseNanos + rttMs * 500000 + offsetMs * 1000000;
+  SyncedClock.updateFromServerTime(
+    clientSentAtNanos: _baseNanos,
+    clientReceivedAtNanos: _baseNanos + (rttMs + processingMs) * 1000000,
+    serverReceivedAtNanos: received,
+    serverSentAtNanos: received + processingMs * 1000000,
+    elapsed: Duration(milliseconds: elapsedMs ?? rttMs + processingMs),
+  );
+}
 
 void _validSample({int offsetMicros = 2000000}) {
   SyncedClock.updateFromServerTime(

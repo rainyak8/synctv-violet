@@ -44,6 +44,19 @@ void main() {
     await request.response.close();
   }
 
+  Future<void> replyTime(HttpRequest request) async {
+    final sent = request.uri.queryParameters['clientSentAtNanos']!;
+    request.response.headers.contentType = ContentType.json;
+    request.response.write(
+      jsonEncode({
+        'clientSentAtNanos': sent,
+        'serverReceivedAtNanos': sent,
+        'serverSentAtNanos': sent,
+      }),
+    );
+    await request.response.close();
+  }
+
   test('repeated startup preserves cached server metadata', () async {
     var requests = 0;
     await serve((request) async {
@@ -89,22 +102,108 @@ void main() {
   }
 
   test('matching time reply still calibrates through real HTTP', () async {
-    await serve((request) async {
-      final sent = request.uri.queryParameters['clientSentAtNanos']!;
-      request.response.headers.contentType = ContentType.json;
-      request.response.write(
-        jsonEncode({
-          'clientSentAtNanos': sent,
-          'serverReceivedAtNanos': sent,
-          'serverSentAtNanos': sent,
-        }),
-      );
-      await request.response.close();
-    });
+    await serve(replyTime);
     await SyncTvService.syncServerTime(refresh: true);
     expect(SyncedClock.isSynced, isTrue);
     expect(SyncedClock.estimatedLatency, isNotNull);
   });
+
+  test('a failed refresh preserves calibration until a good reply', () async {
+    var available = false;
+    await serve((request) async {
+      if (available) return replyTime(request);
+      request.response.statusCode = HttpStatus.serviceUnavailable;
+      await request.response.close();
+    });
+    await SyncTvService.syncServerTime(refresh: true);
+    expect(SyncedClock.isSynced, isFalse);
+    syncClock();
+    final previous = SyncedClock.syncedAt;
+    await SyncTvService.syncServerTime(refresh: true);
+    expect(SyncedClock.syncedAt, previous);
+    available = true;
+    await SyncTvService.syncServerTime(refresh: true);
+    expect(SyncedClock.syncedAt, isNotNull);
+    expect(SyncedClock.syncedAt, isNot(previous));
+  });
+
+  test('a timeout leaves the most recent good calibration in place', () async {
+    final release = Completer<void>();
+    final replied = Completer<void>();
+    await serve((request) async {
+      await release.future;
+      await replyTime(request);
+      replied.complete();
+    });
+    syncClock();
+    final previous = SyncedClock.syncedAt;
+    await SyncTvService.syncServerTime(refresh: true);
+    expect(SyncedClock.syncedAt, previous);
+    release.complete();
+    await replied.future;
+    expect(SyncedClock.syncedAt, previous);
+  });
+
+  test('a slow first response permits a fast retry without refresh', () async {
+    var requests = 0;
+    await serve((request) async {
+      if (++requests == 1) {
+        await Future<void>.delayed(const Duration(milliseconds: 1100));
+      }
+      await replyTime(request);
+    });
+    await SyncTvService.syncServerTime();
+    expect(SyncedClock.isSynced, isFalse);
+    await SyncTvService.syncServerTime();
+    expect(SyncedClock.isSynced, isTrue);
+    expect(requests, 2);
+  });
+
+  for (final switchServer in [false, true]) {
+    test(
+      'switching ${switchServer ? "servers" : "accounts"} drops stale time replies',
+      () async {
+        final started = Completer<void>();
+        final release = Completer<void>();
+        var accounts = 0;
+        await serve((request) async {
+          if (request.uri.path == '/api/auth/direct-password/login') {
+            await request.drain<void>();
+            request.response.headers.contentType = ContentType.json;
+            request.response.write(
+              jsonEncode({'accessToken': 'fixture-${++accounts}'}),
+            );
+            await request.response.close();
+            return;
+          }
+          started.complete();
+          await release.future;
+          await replyTime(request);
+        });
+        Future<void> signIn() async {
+          await SyncTvService.loginWithDirectPassword(
+            loginSessionId: 'fixture',
+            password: 'fixture',
+          );
+        }
+
+        if (!switchServer) await signIn();
+        syncClock();
+        final pending = SyncTvService.syncServerTime(refresh: true);
+        await started.future;
+        if (switchServer) {
+          await serve(replyTime);
+        } else {
+          await signIn();
+          expect(accounts, 2);
+        }
+        expect(SyncedClock.isSynced, isFalse);
+        release.complete();
+        await pending;
+        expect(SyncedClock.isSynced, isFalse);
+      },
+    );
+  }
 
   test('repeated startup preserves an in-flight metadata request', () async {
     final started = Completer<void>();

@@ -81,7 +81,10 @@ class SyncTvService {
   static Future<void> init() async {
     await _runtime.init();
     if (_initialized) return;
-    sessionChanges.addListener(() => _domains.cache.clear());
+    sessionChanges.addListener(() {
+      _domains.cache.clear();
+      _invalidateServerTime();
+    });
     _domains = _createDomains();
     _resetServerCapabilityCaches();
     _invalidateServerTime();
@@ -447,10 +450,12 @@ class SyncTvService {
     final revision = ++_serverTimeSyncRevision;
     final endpointGeneration = _api.endpointGeneration;
     try {
+      final timer = Stopwatch()..start();
       final sentAt = SyncedClock.localUnixNanos();
       final response = await getServerTime(clientSentAtNanos: sentAt)
           .timeout(_serverTimeSyncTimeout);
       final receivedAt = SyncedClock.localUnixNanos();
+      final elapsed = timer.elapsed;
       // Compare the protocol value before lossy integer conversion on the Web.
       if (revision != _serverTimeSyncRevision ||
           !_api.isEndpointGenerationCurrent(endpointGeneration) ||
@@ -462,12 +467,12 @@ class SyncTvService {
         clientReceivedAtNanos: receivedAt,
         serverReceivedAtNanos: response.serverReceivedAtNanos.toInt(),
         serverSentAtNanos: response.serverSentAtNanos.toInt(),
+        elapsed: elapsed,
       );
     } catch (_) {
-      if (revision == _serverTimeSyncRevision &&
-          _api.isEndpointGenerationCurrent(endpointGeneration)) {
-        SyncedClock.reset();
-      }
+      // A missed refresh does not change the clock. SyncedClock bounds the
+      // lifetime of the last sample, and session/server switches reset it.
+      return;
     }
   }
 
