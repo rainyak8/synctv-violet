@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -72,7 +73,12 @@ void main() {
       await open(t, f);
       f.video.ready();
       await step(t);
-      await t.tap(find.byKey(full));
+      if (kIsWeb) {
+        // The browser button requests DOM fullscreen outside this widget test.
+        t.widget<CustomVideoPlayer>(player).onToggleFullScreen!();
+      } else {
+        await t.tap(find.byKey(full));
+      }
       await step(t, 600);
       expect(t.widget<CustomVideoPlayer>(player).isFullScreen, isTrue);
       f.status('two');
