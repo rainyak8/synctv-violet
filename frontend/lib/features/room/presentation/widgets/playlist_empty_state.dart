@@ -51,10 +51,18 @@ class PlaylistEmptyState extends StatelessWidget {
                           ? 14
                           : 20,
                     ),
-                    AppActionButton(
-                      onPressed: onAdd,
-                      icon: Icons.add_rounded,
-                      label: context.l10n.addMedia,
+                    FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: AppOverlayActionButton(
+                        onPressed: onAdd,
+                        icon: Icons.add_rounded,
+                        label: context.l10n.addMedia,
+                        foregroundColor: theme.colorScheme.surface,
+                        backgroundColor: theme.colorScheme.onSurface,
+                        borderRadius: 6,
+                        padding: const EdgeInsets.symmetric(horizontal: 18),
+                        minimumSize: const Size(120, 44),
+                      ),
                     ),
                   ],
                 ],

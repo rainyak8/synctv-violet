@@ -213,7 +213,7 @@ class RoomCollaborationTabBar extends StatelessWidget {
     if (visibleIndexes.isEmpty) return const SizedBox.shrink();
 
     return AppPanelSurface(
-      height: 56,
+      height: 46,
       color: theme.colorScheme.surface,
       borderRadius: BorderRadius.zero,
       border: Border(bottom: BorderSide(color: theme.dividerColor)),
@@ -254,9 +254,9 @@ class _RoomCollaborationTabButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final color = selected
-        ? theme.colorScheme.primary
+        ? theme.colorScheme.onSurface
         : theme.colorScheme.onSurfaceVariant;
-    final showLabel = MediaQuery.textScalerOf(context).scale(12) <= 16;
+    final showLabel = MediaQuery.textScalerOf(context).scale(14) <= 18;
     return AppTooltip(
       message: label,
       excludeFromSemantics: true,
@@ -270,48 +270,48 @@ class _RoomCollaborationTabButton extends StatelessWidget {
           child: AppInkSurface(
             onTap: enabled ? onPressed : null,
             semanticLabel: label,
-            color: selected
-                ? theme.colorScheme.primary.withValues(alpha: 0.06)
-                : Colors.transparent,
+            color: Colors.transparent,
             borderRadius: BorderRadius.zero,
             child: SizedBox.expand(
               child: Stack(
                 children: [
                   Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(icon, size: showLabel ? 20 : 22, color: color),
-                        if (showLabel) ...[
-                          const SizedBox(height: 3),
-                          Text(
-                            label,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.labelMedium?.copyWith(
-                              color: color,
-                              fontWeight: selected
-                                  ? FontWeight.w700
-                                  : FontWeight.w500,
+                    child: showLabel
+                        ? Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 4),
+                            child: Text(
+                              label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.labelLarge?.copyWith(
+                                color: color,
+                                fontSize: 14,
+                                fontWeight: selected
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                              ),
                             ),
-                          ),
-                        ],
-                      ],
-                    ),
+                          )
+                        : Icon(icon, size: 22, color: color),
                   ),
                   Positioned(
-                    left: 12,
-                    right: 12,
+                    left: 0,
+                    right: 0,
                     bottom: 0,
                     child: IgnorePointer(
-                      child: AppAnimatedPanelSurface(
-                        duration: MediaQuery.disableAnimationsOf(context)
-                            ? Duration.zero
-                            : const Duration(milliseconds: 160),
-                        height: selected ? 2 : 0,
-                        color: theme.colorScheme.primary,
-                        borderRadius: BorderRadius.zero,
-                        child: const SizedBox.shrink(),
+                      child: Center(
+                        child: AppAnimatedPanelSurface(
+                          duration: MediaQuery.disableAnimationsOf(context)
+                              ? Duration.zero
+                              : const Duration(milliseconds: 160),
+                          width: selected ? 32 : 0,
+                          height: 3,
+                          color: theme.colorScheme.primary,
+                          borderRadius: const BorderRadius.vertical(
+                            top: Radius.circular(3),
+                          ),
+                          child: const SizedBox.shrink(),
+                        ),
                       ),
                     ),
                   ),
@@ -4241,6 +4241,16 @@ class _RoomScreenBase extends State<RoomScreen> {
         canControlPlayback: _canControlPlaybackState,
         hasCurrentUser: _currentUser != null,
         canManageRoom: _canManageRoom,
+        // IndexedStack also lays out the offstage playlist. Allow the
+        // smaller chat layout only while its toolbar fits on a single row.
+        compactChat:
+            _roomTabIndex == 0 &&
+            _playlistStack.isEmpty &&
+            !_isSelectionMode &&
+            _selectedChatImage == null &&
+            _replyingToMessage == null &&
+            _pinnedMessages.isEmpty &&
+            !_pinnedMessagesLoading,
       ),
       callbacks: RoomShellCallbacks(
         back: () => Navigator.of(context).maybePop(),
@@ -4431,72 +4441,13 @@ class _RoomScreenBase extends State<RoomScreen> {
     );
   }
 
-  Widget _buildRoomSidePanel(ThemeData theme) {
-    return AppInkSurface(
-      color: theme.colorScheme.surface,
-      borderRadius: BorderRadius.circular(12),
-      borderSide: BorderSide(color: theme.dividerColor),
-      child: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        context.l10n.roomCollaboration,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      AppTooltip(
-                        message: context.l10n.roomPresenceSummary(
-                          _onlineMemberCount,
-                          _onlineGuestCount,
-                        ),
-                        child: Text(
-                          context.l10n.roomOnlineTotal(
-                            _onlineMemberCount + _onlineGuestCount,
-                          ),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: theme.colorScheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                if (_canBrowseLibrary) ...[
-                  const SizedBox(width: 8),
-                  AppIconButton(
-                    onPressed: () => _selectRoomTab(1),
-                    icon: Icons.playlist_play_rounded,
-                    tooltip: context.l10n.playlist,
-                  ),
-                ],
-                const SizedBox(width: 4),
-                AppIconButton(
-                  onPressed: () => copyRoomInviteLink(context, widget.room),
-                  icon: Icons.ios_share_rounded,
-                  tooltip: context.l10n.copyInviteLink,
-                  style: AppIconButtonStyle.tonal,
-                ),
-              ],
-            ),
-          ),
-          _buildTabBar(theme),
-          Expanded(child: _buildRoomTabContent()),
-        ],
-      ),
-    );
-  }
+  Widget _buildRoomSidePanel(ThemeData theme) => RoomCollaborationPanel(
+    members: _onlineMemberCount,
+    guests: _onlineGuestCount,
+    onInvite: () => copyRoomInviteLink(context, widget.room),
+    tabs: _buildTabBar(theme),
+    child: _buildRoomTabContent(),
+  );
 
   Widget _buildRoomTabContent() {
     final visibleTabs = _visibleRoomTabIndexes;

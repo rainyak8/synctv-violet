@@ -3,7 +3,6 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:canvas_danmaku/models/danmaku_option.dart';
 import 'package:synctv_app/core/presentation/notifications/app_notifications.dart';
@@ -189,6 +188,7 @@ class PlaybackNavigationControls extends StatelessWidget {
     this.center,
     this.iconSize = 20,
     this.gap = 8,
+    this.buttonSize = 40,
   });
 
   final String previousTooltip;
@@ -198,6 +198,7 @@ class PlaybackNavigationControls extends StatelessWidget {
   final Widget? center;
   final double iconSize;
   final double gap;
+  final double buttonSize;
 
   @override
   Widget build(BuildContext context) {
@@ -209,7 +210,10 @@ class PlaybackNavigationControls extends StatelessWidget {
           icon: Icons.skip_previous_rounded,
           tooltip: previousTooltip,
           onPressed: onPrevious,
-          constraints: const BoxConstraints.tightFor(width: 40, height: 40),
+          constraints: BoxConstraints.tightFor(
+            width: buttonSize,
+            height: buttonSize,
+          ),
           iconSize: iconSize,
         ),
         SizedBox(width: gap),
@@ -219,7 +223,10 @@ class PlaybackNavigationControls extends StatelessWidget {
           icon: Icons.skip_next_rounded,
           tooltip: nextTooltip,
           onPressed: onNext,
-          constraints: const BoxConstraints.tightFor(width: 40, height: 40),
+          constraints: BoxConstraints.tightFor(
+            width: buttonSize,
+            height: buttonSize,
+          ),
           iconSize: iconSize,
         ),
       ],
@@ -290,16 +297,26 @@ class _PlayerIconButton extends StatelessWidget {
           padding: padding,
           constraints: const BoxConstraints(),
           icon: Icon(icon),
-          style: IconButton.styleFrom(
-            minimumSize: Size.zero,
-            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            foregroundColor: Colors.white,
-            disabledForegroundColor: Colors.white60,
-            backgroundColor: selected ? Colors.white24 : Colors.transparent,
-            hoverColor: Colors.white12,
-            focusColor: Colors.white30,
-            highlightColor: Colors.white24,
-          ),
+          style:
+              IconButton.styleFrom(
+                minimumSize: Size.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                foregroundColor: Colors.white,
+                disabledForegroundColor: Colors.white60,
+                shape: const CircleBorder(),
+                backgroundColor: selected
+                    ? Colors.white.withValues(alpha: 0.16)
+                    : Colors.transparent,
+                hoverColor: Colors.white.withValues(alpha: 0.16),
+                focusColor: Colors.white30,
+                highlightColor: Colors.white24,
+              ).copyWith(
+                side: WidgetStateProperty.resolveWith(
+                  (states) => states.contains(WidgetState.focused)
+                      ? const BorderSide(color: Colors.white, width: 2)
+                      : BorderSide.none,
+                ),
+              ),
           iconSize: iconSize,
         ),
       ),
@@ -1430,49 +1447,29 @@ class _BufferingIndicatorState extends State<_BufferingIndicator> {
 
 enum VideoPlayerInteractionMode { mobile, desktop }
 
-class _PlayerVisualIgnorePointer extends SingleChildRenderObjectWidget {
+class _PlayerVisualIgnorePointer extends StatelessWidget {
   const _PlayerVisualIgnorePointer({
     super.key,
     required this.ignoring,
-    required super.child,
+    required this.child,
   });
 
   final bool ignoring;
+  final Widget child;
 
   @override
-  RenderObject createRenderObject(BuildContext context) {
-    return _RenderPlayerVisualIgnorePointer(ignoring);
-  }
-
-  @override
-  void updateRenderObject(
-    BuildContext context,
-    covariant _RenderPlayerVisualIgnorePointer renderObject,
-  ) {
-    renderObject.ignoring = ignoring;
-  }
-}
-
-class _RenderPlayerVisualIgnorePointer extends RenderProxyBox {
-  _RenderPlayerVisualIgnorePointer(this._ignoring);
-
-  bool _ignoring;
-
-  set ignoring(bool value) {
-    if (_ignoring == value) return;
-    _ignoring = value;
-    markNeedsPaint();
-  }
-
-  @override
-  void paint(PaintingContext context, Offset offset) {
-    if (!_ignoring) super.paint(context, offset);
-  }
-
-  @override
-  bool hitTest(BoxHitTestResult result, {required Offset position}) {
-    return !_ignoring && super.hitTest(result, position: position);
-  }
+  Widget build(BuildContext context) => IgnorePointer(
+    ignoring: ignoring,
+    child: AnimatedOpacity(
+      opacity: ignoring ? 0 : 1,
+      alwaysIncludeSemantics: true,
+      duration: MediaQuery.disableAnimationsOf(context)
+          ? Duration.zero
+          : Duration(milliseconds: ignoring ? 180 : 110),
+      curve: Curves.easeOutCubic,
+      child: child,
+    ),
+  );
 }
 
 const playerPlaybackSpeedOptions = <double>[2.0, 1.5, 1.25, 1.0, 0.75, 0.5];
@@ -1669,7 +1666,8 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
   /// Idle delay before the desktop controls hide while the cursor stays
   /// inside the player.
   static const _desktopIdleControlsHideDuration = Duration(seconds: 3);
-  static const _timelineHeight = 36.0;
+  double get _timelineHeight => _isDesktopMode ? 36 : 40;
+  double get _transportHeight => _isDesktopMode ? 40 : 44;
 
   /// Delay before the desktop controls hide once the cursor leaves the
   /// player, or right after a menu closes.
@@ -2251,6 +2249,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     _hideTimer?.cancel();
     _hideTimer = Timer(const Duration(seconds: 4), () {
       if (mounted &&
+          !MediaQuery.accessibleNavigationOf(context) &&
           widget.controller.value.isPlaying &&
           !_isDragging &&
           !_isSliderDragging &&
@@ -2281,6 +2280,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
 
   void _hideDesktopControlsIfIdle() {
     if (!mounted ||
+        MediaQuery.accessibleNavigationOf(context) ||
         !widget.controller.value.isPlaying ||
         _isDragging ||
         _isSliderDragging ||
@@ -2871,7 +2871,10 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
       icon: Icons.settings_rounded,
       tooltip: context.l10n.moreActions,
       onPressed: () => unawaited(_openOverflowMenu(anchorContext, controls)),
-      constraints: const BoxConstraints.tightFor(width: 40, height: 40),
+      constraints: BoxConstraints.tightFor(
+        width: _transportHeight,
+        height: _transportHeight,
+      ),
       padding: EdgeInsets.zero,
       iconSize: iconSize,
     );
@@ -2915,6 +2918,10 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
       tooltip: widget.isFullScreen
           ? context.l10n.exitFullscreen
           : context.l10n.fullscreen,
+      constraints: BoxConstraints.tightFor(
+        width: _transportHeight,
+        height: _transportHeight,
+      ),
       onPressed: widget.isFullScreen
           ? widget.onToggleFullScreen
           : widget.onTrueFullScreen ?? widget.onToggleFullScreen,
@@ -2990,24 +2997,43 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
       child: ExcludeSemantics(
         child: SizedBox(
           height: _timelineHeight,
-          child: SliderTheme(
-            data: SliderTheme.of(context).copyWith(
-              thumbShape: RoundSliderThumbShape(
-                enabledThumbRadius: _isSliderDragging ? 8 : 6,
-                disabledThumbRadius: 0,
-              ),
-              trackHeight: _isSliderDragging ? 6 : 4,
-              overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
-              overlayColor: Colors.white24,
-              activeTrackColor: AppColors.playerAccent,
-              disabledActiveTrackColor: AppColors.playerAccent,
-              secondaryActiveTrackColor: Colors.white60,
-              disabledSecondaryActiveTrackColor: Colors.white60,
-              inactiveTrackColor: Colors.white24,
-              disabledInactiveTrackColor: Colors.white24,
-              thumbColor: Colors.white,
-              trackShape: const RectangularSliderTrackShape(),
-            ),
+          child: _TimelinePreview(
+            canSeek: canSeek,
+            dragging: _isSliderDragging,
+            duration: duration,
+            current: value.position,
+            target: position,
+            visible: _showControls,
+            // On a short inline video the delta would cover the caption.
+            // The transport clock already previews the destination.
+            showPreview:
+                _currentSubtitle.isEmpty ||
+                _isDesktopMode ||
+                widget.isFullScreen,
+            onKeyEvent: (_, event) {
+              if (event is! KeyDownEvent ||
+                  !canSeek ||
+                  HardwareKeyboard.instance.isControlPressed ||
+                  HardwareKeyboard.instance.isAltPressed ||
+                  HardwareKeyboard.instance.isMetaPressed) {
+                return KeyEventResult.ignored;
+              }
+              final key = event.logicalKey;
+              if (key == LogicalKeyboardKey.space) {
+                unawaited(_togglePlayPause());
+              } else if (key == LogicalKeyboardKey.arrowLeft ||
+                  key == LogicalKeyboardKey.arrowRight) {
+                final forward =
+                    (key == LogicalKeyboardKey.arrowRight) ==
+                    (Directionality.of(context) == TextDirection.ltr);
+                unawaited(_seekRelative(forward ? step : -step));
+              } else {
+                return KeyEventResult.ignored;
+              }
+              _navigatingControls = true;
+              _showDesktopControls();
+              return KeyEventResult.handled;
+            },
             child: AppSlider(
               key: const Key('playback_progress_slider'),
               value: position.inMilliseconds.clamp(0, limit).toDouble(),
@@ -3031,7 +3057,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
           bounds.maxWidth >= MediaQuery.textScalerOf(context).scale(124);
       const style = TextStyle(
         fontFeatures: [FontFeature.tabularFigures()],
-        fontSize: 13,
+        fontSize: 14,
         fontWeight: FontWeight.w500,
         color: Colors.white,
       );
@@ -3085,7 +3111,11 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
   }
 
   KeyEventResult _handleDesktopKeyEvent(FocusNode node, KeyEvent event) {
-    if (!_isDesktopMode || event is! KeyDownEvent) {
+    if (!_isDesktopMode ||
+        event is! KeyDownEvent ||
+        HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isAltPressed ||
+        HardwareKeyboard.instance.isMetaPressed) {
       return KeyEventResult.ignored;
     }
     unawaited(_restoreAutoplayAudio());
@@ -4055,99 +4085,134 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     final aspectRatio = videoValue.aspectRatio > 0
         ? videoValue.aspectRatio
         : 16 / 9;
-    return Center(
-      child: AspectRatio(
-        aspectRatio: aspectRatio,
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final contentHeight = constraints.maxHeight;
-            final controlsInset = _showControls
-                ? 48.0 +
-                      (widget.isLive ? 0 : _timelineHeight) +
-                      (widget.isFullScreen
-                          ? MediaQuery.paddingOf(context).bottom
-                          : 0)
-                : 8.0;
-            return Stack(
-              fit: StackFit.expand,
-              children: [
-                VideoPlayer(widget.controller),
-                Positioned.fill(
-                  child: IgnorePointer(
-                    child: ExcludeSemantics(
-                      child: Stack(
-                        fit: StackFit.expand,
-                        children: [
-                          _buildDanmakuOverlay(
-                            DanmakuOrigin.video,
-                            _overlayStyle.videoDanmakuStyle,
-                            _showVideoDanmaku,
-                          ),
-                          _buildDanmakuOverlay(
-                            DanmakuOrigin.chat,
-                            _overlayStyle.chatDanmakuStyle,
-                            _showChatDanmaku,
-                          ),
-                        ],
+    return LayoutBuilder(
+      builder: (context, stage) => Center(
+        child: AspectRatio(
+          aspectRatio: aspectRatio,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final contentHeight = constraints.maxHeight;
+              final letterbox = max(0.0, (stage.maxHeight - contentHeight) / 2);
+              final inset = widget.isFullScreen
+                  ? MediaQuery.paddingOf(context)
+                  : EdgeInsets.zero;
+              // Captions belong to the decoded picture. Count only the
+              // controls that actually overlap it, including gesture insets.
+              final bottomEdge = max(
+                0.0,
+                inset.bottom +
+                    (_showControls
+                        ? _transportHeight +
+                              6 +
+                              (widget.isLive ? 0 : _timelineHeight)
+                        : 0) -
+                    letterbox,
+              );
+              final topEdge = max(
+                0.0,
+                inset.top +
+                    (_showControls ? (widget.isFullScreen ? 54 : 36) : 0) -
+                    letterbox,
+              );
+              final preferredBottom = max(
+                max(8.0, bottomEdge + (_showControls ? 20.0 : 0.0)),
+                bottomEdge + contentHeight * _overlayStyle.subtitleBottom,
+              );
+              final subtitleBottom = min(
+                preferredBottom,
+                max(bottomEdge, contentHeight - topEdge - 52),
+              );
+              final captionHeight = max(
+                0.0,
+                contentHeight - topEdge - subtitleBottom,
+              );
+              return Stack(
+                fit: StackFit.expand,
+                children: [
+                  VideoPlayer(widget.controller),
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: ExcludeSemantics(
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            _buildDanmakuOverlay(
+                              DanmakuOrigin.video,
+                              _overlayStyle.videoDanmakuStyle,
+                              _showVideoDanmaku,
+                            ),
+                            _buildDanmakuOverlay(
+                              DanmakuOrigin.chat,
+                              _overlayStyle.chatDanmakuStyle,
+                              _showChatDanmaku,
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
-                ),
-                if (_currentSubtitle.isNotEmpty)
-                  Positioned(
-                    left: 12,
-                    right: 12,
-                    bottom: min(
-                      contentHeight * (_showControls ? 0.43 : 0.28),
-                      max(
-                        8.0,
-                        controlsInset +
-                            contentHeight * _overlayStyle.subtitleBottom,
-                      ),
-                    ),
-                    child: Align(
-                      alignment: Alignment.center,
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: subtitleBackgroundColor(
-                            _overlayStyle.subtitleBackgroundOpacity,
-                            color: _overlayStyle.subtitleBackgroundColor,
-                          ),
-                          borderRadius: BorderRadius.circular(3),
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 4,
-                          ),
-                          child: ConstrainedBox(
-                            constraints: BoxConstraints(
-                              maxWidth: constraints.maxWidth - 24,
-                            ),
-                            child: Text(
-                              _currentSubtitle,
-                              textScaler: const TextScaler.linear(1),
-                              style: TextStyle(
-                                color: Color(_overlayStyle.subtitleColor)
-                                    .withValues(
-                                      alpha: _overlayStyle.subtitleOpacity,
-                                    ),
-                                fontSize: _overlayStyle.subtitleFontSize,
-                                height: 1.2,
-                                shadows: _subtitleShadows,
+                  if (_currentSubtitle.isNotEmpty && captionHeight > 0)
+                    Positioned(
+                      left: 12 + inset.left,
+                      right: 12 + inset.right,
+                      bottom: subtitleBottom,
+                      child: Align(
+                        alignment: Alignment.center,
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(maxHeight: captionHeight),
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: DecoratedBox(
+                              key: const Key('playback_caption'),
+                              decoration: BoxDecoration(
+                                color: subtitleBackgroundColor(
+                                  _overlayStyle.subtitleBackgroundOpacity,
+                                  color: _overlayStyle.subtitleBackgroundColor,
+                                ),
+                                borderRadius: BorderRadius.circular(3),
                               ),
-                              textAlign: TextAlign.center,
-                              maxLines: 4,
-                              overflow: TextOverflow.ellipsis,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 4,
+                                ),
+                                child: ConstrainedBox(
+                                  constraints: BoxConstraints(
+                                    maxWidth: max(
+                                      1,
+                                      constraints.maxWidth -
+                                          40 -
+                                          inset.horizontal,
+                                    ),
+                                  ),
+                                  child: Text(
+                                    _currentSubtitle,
+                                    textScaler: const TextScaler.linear(1),
+                                    style: TextStyle(
+                                      color: Color(_overlayStyle.subtitleColor)
+                                          .withValues(
+                                            alpha:
+                                                _overlayStyle.subtitleOpacity,
+                                          ),
+                                      fontSize: _overlayStyle.subtitleFontSize,
+                                      height: 1.2,
+                                      shadows: _subtitleShadows,
+                                    ),
+                                    textAlign: TextAlign.center,
+                                    maxLines: 4,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ),
                             ),
                           ),
                         ),
                       ),
                     ),
-                  ),
-              ],
-            );
-          },
+                ],
+              );
+            },
+          ),
         ),
       ),
     );
@@ -4369,7 +4434,11 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
               overflow: TextOverflow.ellipsis,
               style: Theme.of(context).textTheme.titleMedium?.copyWith(
                 color: Colors.white,
-                fontSize: bounds.maxWidth < 520 ? 15 : 18,
+                fontSize: bounds.maxWidth < 520
+                    ? 15
+                    : bounds.maxWidth < 820
+                    ? 18
+                    : 21,
                 fontWeight: FontWeight.w600,
                 shadows: const [Shadow(color: Colors.black87, blurRadius: 5)],
               ),
@@ -4506,9 +4575,9 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                         right: 0,
                         child: AppPanelSurface(
                           padding: EdgeInsets.only(
-                            top: safe.top + 10,
+                            top: safe.top + (widget.isFullScreen ? 6 : 12),
                             bottom: 14,
-                            left: safe.left + (widget.isFullScreen ? 8 : 18),
+                            left: safe.left + (widget.isFullScreen ? 8 : 20),
                             right: safe.right + (temporarilyMuted ? 62 : 18),
                           ),
                           color: Colors.transparent,
@@ -4542,7 +4611,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                           top: false,
                           bottom: false,
                           child: AppPanelSurface(
-                            padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
+                            padding: const EdgeInsets.fromLTRB(8, 8, 8, 6),
                             color: Colors.transparent,
                             borderRadius: BorderRadius.zero,
                             clipBehavior: Clip.none,
@@ -4565,8 +4634,8 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                                       desktop: _isDesktopMode,
                                     );
                                 final iconSize = controlsWidth < 360
-                                    ? 18.0
-                                    : 20.0;
+                                    ? 20.0
+                                    : 22.0;
                                 final playIconSize = controlsWidth < 360
                                     ? 28.0
                                     : 32.0;
@@ -4585,9 +4654,9 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                                   tooltip: videoValue.isPlaying
                                       ? context.l10n.pause
                                       : context.l10n.play,
-                                  constraints: const BoxConstraints.tightFor(
-                                    width: 40,
-                                    height: 40,
+                                  constraints: BoxConstraints.tightFor(
+                                    width: _transportHeight,
+                                    height: _transportHeight,
                                   ),
                                   icon: videoValue.isPlaying
                                       ? Icons.pause_rounded
@@ -4932,6 +5001,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                                             onNext: widget.onNext,
                                             center: playPauseControl,
                                             iconSize: iconSize,
+                                            buttonSize: _transportHeight,
                                             gap: horizontalGap,
                                           )
                                         else
@@ -5032,6 +5102,177 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                   ),
                 ),
               ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Only this small overlay rebuilds while a pointer travels along the rail.
+/// The player receives seek requests exclusively from the existing controls.
+class _TimelinePreview extends StatefulWidget {
+  const _TimelinePreview({
+    required this.canSeek,
+    required this.dragging,
+    required this.current,
+    required this.duration,
+    required this.target,
+    required this.visible,
+    required this.showPreview,
+    required this.onKeyEvent,
+    required this.child,
+  });
+
+  final bool canSeek;
+  final bool dragging;
+  final Duration current;
+  final Duration duration;
+  final Duration target;
+  final bool visible;
+  final bool showPreview;
+  final FocusOnKeyEventCallback onKeyEvent;
+  final Widget child;
+
+  @override
+  State<_TimelinePreview> createState() => _TimelinePreviewState();
+}
+
+class _TimelinePreviewState extends State<_TimelinePreview> {
+  static const _trackInset = 12.0;
+  double? _pointer;
+  bool _focused = false;
+
+  @override
+  void didUpdateWidget(_TimelinePreview oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.canSeek ||
+        !widget.visible ||
+        widget.duration != oldWidget.duration) {
+      _pointer = null;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final active = widget.dragging || _pointer != null || _focused;
+    return MouseRegion(
+      onHover: widget.canSeek
+          ? (event) => setState(() => _pointer = event.localPosition.dx)
+          : null,
+      onExit: (_) {
+        if (_pointer != null) setState(() => _pointer = null);
+      },
+      child: Focus(
+        debugLabel: 'Playback timeline',
+        canRequestFocus: widget.canSeek,
+        // Flutter's default arrow increment is a percentage of the movie.
+        // Use the same five-second step as the player and its semantics.
+        descendantsAreFocusable: false,
+        includeSemantics: false,
+        onFocusChange: (focused) => setState(() => _focused = focused),
+        onKeyEvent: widget.onKeyEvent,
+        child: LayoutBuilder(
+          builder: (context, bounds) => Stack(
+            fit: StackFit.expand,
+            clipBehavior: Clip.none,
+            children: [
+              SliderTheme(
+                data: SliderTheme.of(context).copyWith(
+                  thumbShape: RoundSliderThumbShape(
+                    enabledThumbRadius: active ? 7 : 5,
+                    disabledThumbRadius: 0,
+                  ),
+                  trackHeight: active ? 6 : 4,
+                  overlayShape: const RoundSliderOverlayShape(
+                    overlayRadius: _trackInset,
+                  ),
+                  overlayColor: Colors.white24,
+                  activeTrackColor: AppColors.playerAccent,
+                  disabledActiveTrackColor: AppColors.playerAccent,
+                  secondaryActiveTrackColor: Colors.white60,
+                  disabledSecondaryActiveTrackColor: Colors.white60,
+                  inactiveTrackColor: Colors.white30,
+                  disabledInactiveTrackColor: Colors.white30,
+                  thumbColor: active ? Colors.white : AppColors.playerAccent,
+                  trackShape: const RectangularSliderTrackShape(),
+                ),
+                child: widget.child,
+              ),
+              if (widget.canSeek &&
+                  _pointer != null &&
+                  !widget.dragging &&
+                  widget.visible)
+                Positioned(
+                  left: (_pointer! - 1).clamp(
+                    _trackInset - 1,
+                    max(_trackInset - 1, bounds.maxWidth - _trackInset - 1),
+                  ),
+                  top: (bounds.maxHeight - 12) / 2,
+                  child: const IgnorePointer(
+                    child: ColoredBox(
+                      color: Colors.white,
+                      child: SizedBox(width: 2, height: 12),
+                    ),
+                  ),
+                ),
+              if (widget.canSeek &&
+                  widget.visible &&
+                  widget.showPreview &&
+                  (widget.dragging || _pointer != null))
+                _preview(context, bounds.maxWidth),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _preview(BuildContext context, double width) {
+    final rtl = Directionality.of(context) == TextDirection.rtl;
+    final span = max(1.0, width - 2 * _trackInset);
+    final duration = widget.duration.inMilliseconds;
+    final fraction = widget.dragging
+        ? (widget.target.inMilliseconds / duration).clamp(0.0, 1.0)
+        : (((rtl ? width - _pointer! : _pointer!) - _trackInset) / span).clamp(
+            0.0,
+            1.0,
+          );
+    final x = _trackInset + span * (rtl ? 1 - fraction : fraction);
+    final position = Duration(milliseconds: (fraction * duration).round());
+    final delta = position - widget.current;
+    final label = widget.dragging
+        ? '${delta.isNegative ? '−' : '+'}${formatPlayerDuration(delta.abs())}'
+        : formatPlayerDuration(position);
+    final extent = min(width, 98.0);
+    return Positioned(
+      left: (x - extent / 2).clamp(0.0, width - extent),
+      width: extent,
+      bottom: 28,
+      height: 28,
+      child: IgnorePointer(
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: DecoratedBox(
+            key: const Key('playback_time_preview'),
+            decoration: BoxDecoration(
+              color: const Color(0xe50a0a0a),
+              borderRadius: BorderRadius.circular(5),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+              child: Text(
+                label,
+                textDirection: TextDirection.ltr,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                  height: 1.15,
+                  fontFeatures: [FontFeature.tabularFigures()],
+                ),
+              ),
             ),
           ),
         ),

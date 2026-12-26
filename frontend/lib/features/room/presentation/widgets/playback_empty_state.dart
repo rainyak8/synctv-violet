@@ -42,7 +42,7 @@ class PlaybackEmptyState extends StatelessWidget {
       color: Colors.black,
       child: LayoutBuilder(
         builder: (context, bounds) {
-          final compact = retry && bounds.maxHeight < 260;
+          final compact = bounds.maxHeight < 260;
           // A room can overlay its queue and source controls along the bottom.
           final reserve = retry && roomName != null && bounds.maxHeight >= 150;
           final status = AppSingleChildScrollView(
@@ -50,7 +50,7 @@ class PlaybackEmptyState extends StatelessWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (!compact) ...[
+                if (!compact || !retry) ...[
                   if (error != null)
                     Icon(
                       Icons.error_outline_rounded,
@@ -60,20 +60,27 @@ class PlaybackEmptyState extends StatelessWidget {
                   else if (waiting)
                     VioletMark(width: iconSize, color: AppColors.primaryDark)
                   else
-                    const AppLoadingIndicator(
+                    AppLoadingIndicator(
+                      size: compact ? AppLoadingSize.sm : AppLoadingSize.md,
                       centered: false,
                       color: AppColors.playerAccent,
                     ),
-                  const SizedBox(height: 16),
+                  SizedBox(height: compact ? 10 : 16),
                 ],
                 Semantics(
-                  liveRegion: error != null,
+                  liveRegion: !waiting,
                   child: Text(
                     message,
                     textAlign: TextAlign.center,
                     style: type.bodyLarge?.copyWith(
                       color: error == null ? Colors.white70 : Colors.white,
-                      fontSize: textSize,
+                      fontSize: compact
+                          ? textSize.clamp(12, 15).toDouble()
+                          : textSize,
+                      height: 1.4,
+                      fontWeight: error == null
+                          ? FontWeight.w500
+                          : FontWeight.w600,
                     ),
                   ),
                 ),

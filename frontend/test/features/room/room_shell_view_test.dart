@@ -51,6 +51,7 @@ void main() {
     state: const RoomShellState(
       roomName: 'Friday Cinema Club',
       hasCurrentPlayback: true,
+      compactChat: true,
       canControlPlayback: true,
       hasCurrentUser: true,
       canManageRoom: true,
@@ -143,6 +144,30 @@ void main() {
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
       expect(find.byType(EditableText).hitTestable(), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(find.byType(EditableText), findsNothing);
+      // Escape dismisses the focused button's tooltip before the room.
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('Room collaboration · Expand'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.text('Room collaboration · Expand'), findsNothing);
+      expect(find.byType(EditableText), findsNothing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.byType(EditableText).hitTestable(), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'a small phone keeps the active chat editor reachable without scrolling',
+    (tester) async {
+      await setViewport(tester, const Size(320, 568));
+      await tester.pumpWidget(interactiveRoom());
+      await tester.pumpAndSettle();
+      expect(find.byType(EditableText).hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
     },
   );
 

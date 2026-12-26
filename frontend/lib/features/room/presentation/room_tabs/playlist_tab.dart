@@ -1,5 +1,136 @@
 part of '../room_screen.dart';
 
+/// The playlist name remains in the tab or breadcrumb on narrow screens.
+class RoomPlaylistToolbar extends StatelessWidget {
+  const RoomPlaylistToolbar({
+    super.key,
+    required this.title,
+    required this.actions,
+    this.parent,
+  });
+
+  final String title;
+  final Widget? parent;
+  final List<Widget> actions;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final buttons = actions.length + (parent == null ? 0 : 1);
+        final titleWidth = MediaQuery.textScalerOf(context).scale(14) * 6;
+        if (constraints.maxWidth < buttons * 48) {
+          return Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            children: [?parent, ...actions],
+          );
+        }
+        return Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            ?parent,
+            if (constraints.maxWidth >= buttons * 48 + titleWidth)
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsetsDirectional.only(start: 6),
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleSmall
+                        ?.copyWith(fontWeight: FontWeight.w700),
+                  ),
+                ),
+              ),
+            ...actions,
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// Long queues should not compete with playback for thumbnail bandwidth.
+class RoomPlaylistRow extends StatelessWidget {
+  const RoomPlaylistRow({
+    super.key,
+    required this.title,
+    required this.meta,
+    required this.number,
+    required this.icon,
+    required this.accent,
+    required this.current,
+    required this.selected,
+    this.suffix,
+    this.onTap,
+    this.onLongPress,
+  });
+
+  final String title;
+  final String meta;
+  final int number;
+  final IconData icon;
+  final Color accent;
+  final bool current;
+  final bool selected;
+  final Widget? suffix;
+  final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return AppTile(
+      selected: selected,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+      prefix: SizedBox.square(
+        dimension: 32,
+        child: Center(
+          child: icon == Icons.movie_rounded && !current
+              ? FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    number.toString().padLeft(2, '0'),
+                    style: theme.textTheme.labelLarge?.copyWith(
+                      color: accent,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                )
+              : Icon(
+                  current ? Icons.graphic_eq_rounded : icon,
+                  color: accent,
+                  semanticLabel: current
+                      ? context.l10n.currentMediaLocation
+                      : null,
+                ),
+        ),
+      ),
+      title: Text(
+        title,
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+        style: theme.textTheme.titleSmall?.copyWith(
+          color: colors.onSurface,
+          fontWeight: current ? FontWeight.w700 : FontWeight.w500,
+        ),
+      ),
+      subtitle: Text(
+        meta,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: theme.textTheme.bodySmall?.copyWith(
+          color: colors.onSurfaceVariant,
+        ),
+      ),
+      suffix: suffix,
+      onPressed: onTap,
+      onLongPress: onLongPress,
+    );
+  }
+}
+
 mixin _RoomPlaylistTab on _RoomScreenBase {
   @override
   Widget _buildPlaylistTab() {
@@ -15,109 +146,77 @@ mixin _RoomPlaylistTab on _RoomScreenBase {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              LayoutBuilder(
-                builder: (context, constraints) {
-                  final actions = <Widget>[
-                    _buildPlaylistViewModeMenu(),
-                    if (canAddMedia)
-                      AppIconButton(
-                        icon: Icons.add_rounded,
-                        onPressed: _showAddMediaDialog,
-                        tooltip: context.l10n.add,
-                      ),
-                    if (_canClearCurrentPlaylistEntries && !selectionMode)
-                      AppIconButton(
-                        key: const Key('playlist-clear-button'),
-                        icon: Icons.delete_sweep_outlined,
-                        onPressed: _mediaEntries.isEmpty
-                            ? null
-                            : _clearCurrentPlaylistEntries,
-                        tooltip: _playlistStack.isEmpty
-                            ? context.l10n.clearMediaLibrary
-                            : context.l10n.clearPlaylist,
-                        style: AppIconButtonStyle.destructiveSubtle,
-                      ),
-                    if (canSelectEntries)
-                      AppIconButton(
-                        icon: selectionMode
-                            ? Icons.close_rounded
-                            : Icons.checklist_rounded,
-                        onPressed: () {
-                          setState(() {
-                            _isSelectionMode = !_isSelectionMode;
-                            _selectedMediaEntryIds.clear();
-                            _selectedMediaEntries.clear();
-                          });
-                        },
-                        tooltip: selectionMode
-                            ? context.l10n.cancelSelection
-                            : context.l10n.batchManage,
-                        style: selectionMode
-                            ? AppIconButtonStyle.tonal
-                            : AppIconButtonStyle.ghost,
-                      ),
-                  ];
-                  // Reserve the directory title before fitting optional controls.
-                  final titleWidth =
-                      MediaQuery.textScalerOf(context).scale(14) * 7;
-                  final wrap =
-                      constraints.maxWidth <
-                      (actions.length + 2) * 48 + titleWidth;
-                  final toolbar = Row(
-                    children: [
-                      AppIconButton(
+              RoomPlaylistToolbar(
+                title: _playlistStack.isEmpty
+                    ? context.l10n.playlist
+                    : _playlistNameStack.last,
+                parent: _playlistStack.isEmpty
+                    ? null
+                    : AppIconButton(
                         key: const Key('playlist-parent-button'),
                         icon: Icons.arrow_back_rounded,
-                        onPressed: _playlistStack.isEmpty
-                            ? null
-                            : _exitPlaylist,
+                        onPressed: _exitPlaylist,
                         tooltip: context.l10n.parentPlaylist,
-                        style: _playlistStack.isEmpty
-                            ? AppIconButtonStyle.ghost
-                            : AppIconButtonStyle.tonal,
                       ),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          _playlistStack.isEmpty
-                              ? context.l10n.playlist
-                              : _playlistNameStack.last,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.titleSmall
-                              ?.copyWith(fontWeight: FontWeight.w700),
+                actions: [
+                  if (_isRefreshingMediaEntries)
+                    const SizedBox.square(
+                      dimension: 44,
+                      child: Center(
+                        child: AppLoadingIndicator(
+                          size: AppLoadingSize.sm,
+                          centered: false,
                         ),
                       ),
-                      if (_isRefreshingMediaEntries)
-                        const SizedBox(
-                          width: 36,
-                          height: 36,
-                          child: AppLoadingIndicator(
-                            size: AppLoadingSize.sm,
-                            centered: false,
-                          ),
-                        )
-                      else
-                        AppIconButton(
-                          key: const Key('playlist-refresh-button'),
-                          icon: Icons.refresh_rounded,
-                          onPressed: _refreshCurrentPlaylist,
-                          tooltip: _isInsideProviderTargetScope
-                              ? context.l10n.refreshDynamicList
-                              : context.l10n.refresh,
-                        ),
-                      if (!wrap) ...actions,
-                    ],
-                  );
-                  if (!wrap) return toolbar;
-                  return Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      toolbar,
-                      Wrap(alignment: WrapAlignment.end, children: actions),
-                    ],
-                  );
-                },
+                    )
+                  else
+                    AppIconButton(
+                      key: const Key('playlist-refresh-button'),
+                      icon: Icons.refresh_rounded,
+                      onPressed: _refreshCurrentPlaylist,
+                      tooltip: _isInsideProviderTargetScope
+                          ? context.l10n.refreshDynamicList
+                          : context.l10n.refresh,
+                    ),
+                  _buildPlaylistViewModeMenu(),
+                  if (canAddMedia)
+                    AppIconButton(
+                      icon: Icons.add_rounded,
+                      onPressed: _showAddMediaDialog,
+                      tooltip: context.l10n.add,
+                    ),
+                  if (_canClearCurrentPlaylistEntries && !selectionMode)
+                    AppIconButton(
+                      key: const Key('playlist-clear-button'),
+                      icon: Icons.delete_sweep_outlined,
+                      onPressed: _mediaEntries.isEmpty
+                          ? null
+                          : _clearCurrentPlaylistEntries,
+                      tooltip: _playlistStack.isEmpty
+                          ? context.l10n.clearMediaLibrary
+                          : context.l10n.clearPlaylist,
+                      style: AppIconButtonStyle.destructiveSubtle,
+                    ),
+                  if (canSelectEntries)
+                    AppIconButton(
+                      icon: selectionMode
+                          ? Icons.close_rounded
+                          : Icons.checklist_rounded,
+                      onPressed: () {
+                        setState(() {
+                          _isSelectionMode = !_isSelectionMode;
+                          _selectedMediaEntryIds.clear();
+                          _selectedMediaEntries.clear();
+                        });
+                      },
+                      tooltip: selectionMode
+                          ? context.l10n.cancelSelection
+                          : context.l10n.batchManage,
+                      style: selectionMode
+                          ? AppIconButtonStyle.tonal
+                          : AppIconButtonStyle.ghost,
+                    ),
+                ],
               ),
               if (_playlistStack.isNotEmpty) ...[
                 const SizedBox(height: 6),
@@ -204,6 +303,9 @@ mixin _RoomPlaylistTab on _RoomScreenBase {
           if (index == _mediaEntries.length) return _buildPlaylistLoadingRow();
           return _buildCompactPlaylistEntry(
             _mediaEntries[index],
+            index +
+                1 +
+                (_usesCursorPagination ? 0 : (_currentPage - 1) * _pageSize),
             primaryColor,
             selectionMode,
           );
@@ -227,9 +329,9 @@ mixin _RoomPlaylistTab on _RoomScreenBase {
       _PlaylistViewMode.grid => AppGridView.builder(
         controller: _mediaEntryScrollController,
         padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
-        gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+        gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
           maxCrossAxisExtent: 180,
-          mainAxisExtent: 184,
+          mainAxisExtent: 130 + 4 * MediaQuery.textScalerOf(context).scale(14),
           mainAxisSpacing: 8,
           crossAxisSpacing: 8,
         ),
@@ -292,14 +394,7 @@ mixin _RoomPlaylistTab on _RoomScreenBase {
           .toList(growable: false),
       child: AppTooltip(
         message: tooltip,
-        child: AppPanelSurface(
-          width: 36,
-          height: 36,
-          color: Theme.of(context).colorScheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(7),
-          alignment: Alignment.center,
-          child: Icon(icon, size: 19),
-        ),
+        child: SizedBox.square(dimension: 44, child: Icon(icon, size: 20)),
       ),
     );
   }
@@ -386,36 +481,24 @@ mixin _RoomPlaylistTab on _RoomScreenBase {
 
   Widget _buildCompactPlaylistEntry(
     RoomMediaEntry entry,
+    int number,
     Color primaryColor,
     bool selectionMode,
   ) {
     final isCurrent = _currentStatus?.entry?.id == entry.id;
     final isSelected = _selectedMediaEntryIds.contains(entry.id);
-
-    return AppTile(
+    return RoomPlaylistRow(
+      title: entry.name,
+      meta: _playlistEntryShortMeta(entry),
+      number: number,
+      icon: _playlistEntryIcon(entry),
+      accent: _playlistEntryAccent(entry, isCurrent, primaryColor),
+      current: isCurrent,
       selected: isSelected,
-      prefix: Icon(
-        _playlistEntryIcon(entry),
-        color: _playlistEntryAccent(entry, isCurrent, primaryColor),
-      ),
-      title: Text(
-        entry.name,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: TextStyle(
-          color: isCurrent ? primaryColor : null,
-          fontWeight: isCurrent ? FontWeight.bold : null,
-        ),
-      ),
-      subtitle: Text(
-        _playlistEntryShortMeta(entry),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-      ),
       suffix: selectionMode
           ? _buildPlaylistSelectionIcon(entry, isSelected, true, primaryColor)
           : _buildRtmpPublishKeyButton(entry),
-      onPressed: _playlistEntryTapHandler(entry, selectionMode),
+      onTap: _playlistEntryTapHandler(entry, selectionMode),
       onLongPress: _playlistEntryLongPressHandler(entry, selectionMode),
     );
   }
@@ -437,20 +520,16 @@ mixin _RoomPlaylistTab on _RoomScreenBase {
       color: isSelected
           ? theme.colorScheme.primaryContainer.withValues(alpha: 0.34)
           : theme.colorScheme.surface,
-      border: Border.all(
-        color: isCurrent
-            ? primaryColor.withValues(alpha: 0.58)
-            : theme.dividerColor.withValues(alpha: 0.12),
-      ),
+      borderRadius: BorderRadius.circular(8),
       child: InkWell(
         onTap: _playlistEntryTapHandler(entry, selectionMode),
         onLongPress: _playlistEntryLongPressHandler(entry, selectionMode),
         child: Padding(
-          padding: const EdgeInsets.all(10),
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              _buildPlaylistArtwork(entry, isCurrent, primaryColor, size: 52),
+              _buildPlaylistArtwork(entry, isCurrent, primaryColor, size: 50),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(
@@ -461,10 +540,10 @@ mixin _RoomPlaylistTab on _RoomScreenBase {
                         Expanded(
                           child: Text(
                             entry.name,
-                            maxLines: 1,
+                            maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                             style: theme.textTheme.titleSmall?.copyWith(
-                              color: isCurrent ? primaryColor : null,
+                              color: theme.colorScheme.onSurface,
                               fontWeight: isCurrent
                                   ? FontWeight.w700
                                   : FontWeight.w600,
@@ -483,22 +562,21 @@ mixin _RoomPlaylistTab on _RoomScreenBase {
                         ],
                       ],
                     ),
+                    if (entry.description.trim().isNotEmpty) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        entry.description.trim(),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall,
+                      ),
+                    ],
                     const SizedBox(height: 4),
                     Text(
-                      _playlistEntrySummary(entry),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
+                      _playlistEntryChips(entry).toSet().join(' · '),
                       style: theme.textTheme.bodySmall?.copyWith(
                         color: theme.colorScheme.onSurfaceVariant,
                       ),
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: _playlistEntryChips(entry)
-                          .map((label) => _buildPlaylistMetaChip(label))
-                          .toList(growable: false),
                     ),
                   ],
                 ),
@@ -535,11 +613,10 @@ mixin _RoomPlaylistTab on _RoomScreenBase {
       color: isSelected
           ? theme.colorScheme.primaryContainer.withValues(alpha: 0.38)
           : theme.colorScheme.surface,
-      border: Border.all(
-        color: isCurrent
-            ? primaryColor.withValues(alpha: 0.64)
-            : theme.dividerColor.withValues(alpha: 0.12),
-      ),
+      borderRadius: BorderRadius.circular(8),
+      border: isCurrent
+          ? Border.all(color: primaryColor.withValues(alpha: 0.72))
+          : null,
       child: InkWell(
         onTap: _playlistEntryTapHandler(entry, selectionMode),
         onLongPress: _playlistEntryLongPressHandler(entry, selectionMode),
@@ -581,10 +658,19 @@ mixin _RoomPlaylistTab on _RoomScreenBase {
                     Positioned(
                       right: 8,
                       bottom: 8,
-                      child: Icon(
-                        Icons.graphic_eq_rounded,
-                        size: 20,
-                        color: primaryColor,
+                      child: const DecoratedBox(
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: Colors.black87,
+                        ),
+                        child: Padding(
+                          padding: EdgeInsets.all(4),
+                          child: Icon(
+                            Icons.graphic_eq_rounded,
+                            size: 20,
+                            color: Colors.white,
+                          ),
+                        ),
                       ),
                     ),
                 ],
@@ -640,20 +726,21 @@ mixin _RoomPlaylistTab on _RoomScreenBase {
     );
     final placeholder = AppPanelSurface(
       color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.78),
-      borderRadius: BorderRadius.circular(size == null ? 0 : 8),
+      borderRadius: BorderRadius.circular(size == null ? 0 : 6),
       child: Center(child: icon),
     );
     if (size != null) {
+      final width = size * 16 / 9;
       if (imageUrl.isEmpty) {
-        return SizedBox(width: size, height: size, child: placeholder);
+        return SizedBox(width: width, height: size, child: placeholder);
       }
       return AppImageThumbnail(
         url: imageUrl,
-        width: size,
+        width: width,
         height: size,
         fit: fit,
         errorChild: placeholder,
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(6),
         semanticLabel: entry.name,
       );
     }
@@ -878,12 +965,6 @@ mixin _RoomPlaylistTab on _RoomScreenBase {
     if (entry.isPlaylist) return AppColors.warning;
     if (entry.live) return Colors.redAccent;
     return Theme.of(context).colorScheme.onSurfaceVariant;
-  }
-
-  String _playlistEntrySummary(RoomMediaEntry entry) {
-    final description = entry.description.trim();
-    if (description.isNotEmpty) return description;
-    return _playlistEntryShortMeta(entry);
   }
 
   String _playlistEntryShortMeta(RoomMediaEntry entry) {

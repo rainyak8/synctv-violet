@@ -1088,13 +1088,18 @@ void main() {
       VoidCallback? onPrevious,
       ViewerQualityControl? quality,
       Widget? diagnostics,
+      bool fullScreen = false,
+      bool captions = false,
+      VoidCallback? onFullScreen,
     }) async {
       await tester.binding.setSurfaceSize(size);
       addTearDown(() => tester.binding.setSurfaceSize(null));
       final controller = _RecordingVideoPlayerController(
         VideoPlayerValue(
           duration: const Duration(hours: 2),
-          position: const Duration(minutes: 21, seconds: 39),
+          position: captions
+              ? const Duration(seconds: 2)
+              : const Duration(minutes: 21, seconds: 39),
           isInitialized: true,
           isPlaying: playing,
           size: const Size(1920, 1080),
@@ -1118,17 +1123,28 @@ void main() {
           supportedLocales: AppLocalizations.supportedLocales,
           home: CustomVideoPlayer(
             volumePreferences: _volumePreferences(),
-            subtitleSource: const _EmptySubtitleSource(),
+            subtitleSource: captions
+                ? _RecordingSubtitleSource()
+                : const _EmptySubtitleSource(),
+            subtitles: captions
+                ? const {
+                    'en': {
+                      'name': 'English',
+                      'url': 'https://example.test/en.vtt',
+                    },
+                  }
+                : null,
             controller: controller,
+            isFullScreen: fullScreen,
             title: 'The Midnight Express',
             viewerQuality: quality,
             diagnosticsBuilder: (_) => diagnostics,
-            interactionMode: size.width < 500
+            interactionMode: size.width < 500 || fullScreen
                 ? VideoPlayerInteractionMode.mobile
                 : VideoPlayerInteractionMode.desktop,
             canControlPlayback: owner,
             isLive: live,
-            onToggleFullScreen: () {},
+            onToggleFullScreen: onFullScreen ?? () {},
             onSurfaceFullScreen: () {},
             onSync: () {},
             onPrevious: onPrevious ?? () {},
@@ -1144,6 +1160,172 @@ void main() {
     Slider slider(WidgetTester tester) => tester.widget<Slider>(
       find.descendant(of: track, matching: find.byType(Slider)),
     );
+
+    testWidgets('hover previews a clamped time without seeking', (
+      tester,
+    ) async {
+      final controller = await mount(tester, size: const Size(1200, 700));
+      final pointer = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await pointer.addPointer(location: const Offset(200, 200));
+      final bounds = tester.getRect(track);
+      final preview = find.byKey(const Key('playback_time_preview'));
+      for (final (x, label) in [
+        (bounds.center.dx, '01:00:00'),
+        (bounds.left + 2, '00:00'),
+        (bounds.right - 2, '02:00:00'),
+      ]) {
+        await pointer.moveTo(Offset(x, bounds.center.dy));
+        await tester.pump();
+        expect(
+          find.descendant(of: preview, matching: find.text(label)),
+          findsOneWidget,
+        );
+        final marker = tester.getRect(preview);
+        expect(marker.left, greaterThanOrEqualTo(bounds.left));
+        expect(marker.right, lessThanOrEqualTo(bounds.right));
+      }
+      await pointer.moveTo(const Offset(100, 100));
+      await tester.pump();
+      expect(preview, findsNothing);
+      expect(controller.seekPositions, isEmpty);
+      await pointer.removePointer();
+    });
+
+    testWidgets(
+      'the focused timeline steps by five seconds and leaves shortcuts alone',
+      (tester) async {
+        final controller = await mount(tester, size: const Size(1200, 700));
+        Focus.of(tester.element(track)).requestFocus();
+        await tester.pump();
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        expect(controller.seekPositions, isEmpty);
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+        await tester.pump();
+        expect(controller.seekPositions, [
+          const Duration(minutes: 21, seconds: 44),
+        ]);
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+        await tester.pump();
+        expect(
+          controller.seekPositions.last,
+          const Duration(minutes: 21, seconds: 39),
+        );
+      },
+    );
+
+    for (final size in const [Size(320, 180), Size(568, 320), Size(844, 390)]) {
+      testWidgets('captions and touch controls clear the safe area at $size', (
+        tester,
+      ) async {
+        final fullScreen = size.width > 320;
+        const notch = FakeViewPadding(left: 44, right: 34, bottom: 20);
+        tester.view.devicePixelRatio = 1;
+        if (fullScreen) tester.view.padding = notch;
+        addTearDown(tester.view.reset);
+        var fullscreenTaps = 0;
+        final controller = await mount(
+          tester,
+          size: size,
+          fullScreen: fullScreen,
+          captions: true,
+          onFullScreen: () => fullscreenTaps++,
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+        final caption = tester.getRect(
+          find.byKey(const Key('playback_caption')),
+        );
+        final rail = tester.getRect(track);
+        expect(caption.top, greaterThan(0));
+        expect(caption.bottom, lessThanOrEqualTo(rail.top));
+        expect(rail.left, greaterThanOrEqualTo(fullScreen ? notch.left : 0));
+        expect(
+          rail.right,
+          lessThanOrEqualTo(size.width - (fullScreen ? notch.right : 0)),
+        );
+        for (final key in [
+          'playback_next_button',
+          'playback_previous_button',
+          'playback_fullscreen_button',
+        ]) {
+          final button = tester.getRect(find.byKey(Key(key)));
+          expect(button.shortestSide, greaterThanOrEqualTo(44));
+          expect(
+            button.left,
+            greaterThanOrEqualTo(fullScreen ? notch.left : 0),
+          );
+          expect(
+            button.right,
+            lessThanOrEqualTo(size.width - (fullScreen ? notch.right : 0)),
+          );
+          expect(
+            button.bottom,
+            lessThanOrEqualTo(size.height - (fullScreen ? notch.bottom : 0)),
+          );
+        }
+        final fullscreen = tester.getRect(
+          find.byKey(const Key('playback_fullscreen_button')),
+        );
+        await tester.tapAt(fullscreen.centerRight - const Offset(2, 0));
+        expect(fullscreenTaps, 1);
+        expect(controller.pauseCalls, 0);
+        expect(controller.seekPositions, isEmpty);
+      });
+    }
+
+    testWidgets(
+      'a touch drag seeks once and stays separate from double-tap and previous',
+      (tester) async {
+        var previous = 0;
+        final controller = await mount(tester, onPrevious: () => previous++);
+        const picture = Offset(180, 80);
+        await tester.tapAt(picture);
+        await tester.pump(const Duration(milliseconds: 80));
+        await tester.tapAt(picture);
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(controller.pauseCalls, 1);
+        expect(controller.seekPositions, isEmpty);
+        final drag = await tester.startGesture(tester.getCenter(track));
+        await drag.moveBy(const Offset(28, 0));
+        await drag.moveBy(const Offset(52, 0));
+        await tester.pump();
+        expect(controller.seekPositions, isEmpty);
+        expect(find.byKey(const Key('playback_time_preview')), findsOneWidget);
+        await drag.up();
+        await tester.pump();
+        expect(controller.seekPositions, hasLength(1));
+        expect(
+          controller.seekPositions.single,
+          greaterThan(const Duration(hours: 1)),
+        );
+        expect(controller.playCalls, 0);
+        expect(controller.pauseCalls, 1);
+        expect(previous, 0);
+        await tester.tap(find.byKey(const Key('playback_previous_button')));
+        await tester.pump();
+        expect(previous, 1);
+        expect(controller.seekPositions, hasLength(1));
+        expect(controller.playCalls, 0);
+        expect(controller.pauseCalls, 1);
+      },
+    );
+
+    testWidgets('a spectator cannot preview, seek or pause by touch', (
+      tester,
+    ) async {
+      final controller = await mount(tester, owner: false);
+      await tester.drag(track, const Offset(90, 0));
+      await tester.pump();
+      expect(find.byKey(const Key('playback_time_preview')), findsNothing);
+      await tester.tapAt(const Offset(180, 80));
+      await tester.pump(const Duration(milliseconds: 80));
+      await tester.tapAt(const Offset(180, 80));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(controller.seekPositions, isEmpty);
+      expect(controller.pauseCalls, 0);
+      expect(controller.playCalls, 0);
+    });
 
     for (final size in const [
       Size(320, 180),
@@ -1203,6 +1385,7 @@ void main() {
         initial.onChanged!(4023150);
         await tester.pump();
         expect(find.text('01:07:03'), findsOneWidget);
+        expect(find.text('+45:24'), findsOneWidget);
         expect(slider(tester).secondaryTrackValue, isNull);
         expect(controller.seekPositions, isEmpty);
         await tester.pump(const Duration(seconds: 5));
@@ -1219,6 +1402,28 @@ void main() {
       await mount(tester, live: true);
       expect(track, findsNothing);
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('a short captioned frame keeps the seek preview in the clock', (
+      tester,
+    ) async {
+      final controller = await mount(
+        tester,
+        size: const Size(320, 180),
+        captions: true,
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+      final sliderControl = slider(tester);
+      sliderControl.onChangeStart!(sliderControl.value);
+      sliderControl.onChanged!(4023150);
+      await tester.pump();
+      expect(find.byKey(const Key('playback_caption')), findsOneWidget);
+      expect(find.text('01:07:03'), findsOneWidget);
+      expect(find.byKey(const Key('playback_time_preview')), findsNothing);
+      expect(controller.seekPositions, isEmpty);
+      sliderControl.onChangeEnd!(4023150);
+      await tester.pump();
+      expect(controller.seekPositions, [const Duration(milliseconds: 4023150)]);
     });
 
     testWidgets('a remote start dismisses idle controls after a long pause', (

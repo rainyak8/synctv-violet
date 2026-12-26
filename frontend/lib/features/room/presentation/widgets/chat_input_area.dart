@@ -480,6 +480,7 @@ class _TextInputAreaState extends State<TextInputArea> {
     final bool hasSelectedImage = widget.selectedImageBytes != null;
     final canSend = (_hasText || hasSelectedImage) && !widget.isLoading;
     final colors = theme.colorScheme;
+    final room = widget.conversationType == 'synctv';
 
     return Opacity(
       opacity: widget.animationValue,
@@ -561,7 +562,7 @@ class _TextInputAreaState extends State<TextInputArea> {
                         horizontal: 14,
                         vertical: 12,
                       ),
-                      borderRadius: BorderRadius.circular(5),
+                      borderRadius: BorderRadius.circular(room ? 8 : 5),
                       enabledBorderSide: BorderSide.none,
                       focusedBorderSide: BorderSide(color: colors.onSurface),
                       disabledBorderSide: BorderSide.none,
@@ -579,9 +580,16 @@ class _TextInputAreaState extends State<TextInputArea> {
                       enabled: !widget.isLoading,
                     ),
                   ),
-                  if ((widget.conversationType == 'dify' ||
-                          widget.conversationType == 'openai' ||
-                          widget.conversationType == 'synctv') &&
+                  if (room && !hasSelectedImage) ...[
+                    const SizedBox(width: 4),
+                    AppIconButton(
+                      icon: Icons.add_photo_alternate_outlined,
+                      iconSize: 22,
+                      tooltip: context.l10n.chooseImage,
+                      onPressed: widget.onShowImagePicker,
+                    ),
+                  ] else if ((widget.conversationType == 'dify' ||
+                          widget.conversationType == 'openai') &&
                       !hasSelectedImage) ...[
                     const SizedBox(width: 4),
                     AppGlassIconButton(
@@ -606,7 +614,9 @@ class _TextInputAreaState extends State<TextInputArea> {
                       icon: Icons.send_rounded,
                       tooltip: context.l10n.send,
                       loading: widget.isLoading,
-                      style: AppIconButtonStyle.filled,
+                      style: room && !canSend
+                          ? AppIconButtonStyle.ghost
+                          : AppIconButtonStyle.filled,
                       iconSize: 20,
                     ),
                   ),
