@@ -1135,3 +1135,41 @@ test('only a fast ongoing HTTP/2 seek fills the free slot behind a pending range
     }
   }
 });
+
+test('HTTP/2 shortens prefetch only for a late body queued behind the previous one', async t => {
+  for (const phase of ['queued', 'prompt', 'late-source', 'high-rtt']) {
+    let now = 1, stream, pulls = 0, blocks = 0, overlap;
+    const second = Promise.withResolvers();
+    const {open, read, requests} = setup(t, (row, n, signal) => {
+      if (n === 1) return indexResponse(row);
+      if (n === 2) {
+        stream = steppedInput(row.body, signal, offset => {
+          if (phase === 'high-rtt' && !offset) now += 800;
+          now += phase === 'prompt' ? 10 : 40;
+        });
+        row.body = stream.body;
+      }
+      if (n === 3) {
+        return second.promise.then(() => {
+          if (phase === 'late-source') now += 300;
+          stream = steppedInput(row.body, signal, () => { blocks++; now += 20; });
+          stream.advance();
+          row.body = stream.body;
+        });
+      }
+      if (n === 4) overlap = 32 - blocks;
+    }, {
+      index: true, clock: {...timings(), now: () => now},
+      advance() {
+        stream?.advance();
+        if (++pulls === 31) second.resolve();
+      },
+    });
+    const session = await open(signed);
+    const result = await read(session, 'bytes=' + 42 * block + '-');
+    assert.equal(overlap, phase === 'queued' ? 16 : 24, phase);
+    assert.deepEqual(result.body, movie.subarray(42 * block));
+    assert.equal(session.stats().peak, 2);
+    assert.equal(requests.length, 4);
+  }
+});

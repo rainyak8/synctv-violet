@@ -409,9 +409,12 @@
         // A long seek can finish a whole window before the next one
         // starts arriving. Only its immediate successor may use that
         // spare slot. Ignore short gaps, the MP4 index and slow links.
-        if (options.window && this.video.seeking && count >= 29 * BLOCK && rate > 1.5 * MiB) {
+        if (options.window) {
           for (const next of this.jobs) {
-            if (next.start === job.limit) next.fastSeek = true;
+            if (next.start !== job.limit || next.firstPacket != null) continue;
+            next.previousEnd = performance.now();
+            next.bestStart = Math.min(job.bestStart ?? Infinity, job.firstPacket - job.began);
+            next.fastSeek = this.video.seeking && count >= 29 * BLOCK && rate > 1.5 * MiB;
           }
         }
         this.rate = this.rate ? this.rate * 0.65 + rate * 0.35 : rate;
@@ -512,6 +515,11 @@
       // Don't prefetch more than five seconds of measured progress.
       if (i > wanted) {
         const prior = [...this.jobs].find(j => j.limit === i && j.firstPacket);
+        // A much later first packet right behind the previous window
+        // suggests H2 queueing. Limit overlap to 512 KiB so a seek or
+        // clock request can get through. Stable high RTT is not a queue.
+        if (prior?.previousEnd && prior.firstPacket - prior.began >= Math.max(500, 1.5 * prior.bestStart) &&
+            prior.firstPacket - prior.previousEnd <= 90 && i - prior.first > 16) return;
         if (prior && (i - prior.first) * (performance.now() - prior.firstPacket) >
             5000 * (prior.first - prior.start)) return;
       }
