@@ -29,10 +29,12 @@ class AuthPanel extends StatefulWidget {
     required this.oauth2Callbacks,
     required this.nativeAppleSignIn,
     this.initialGuestRoomId,
+    this.initialGuestRoomName,
     this.startWithGuest = false,
   });
 
   final String? initialGuestRoomId;
+  final String? initialGuestRoomName;
   final bool startWithGuest;
   final AuthGateway gateway;
   final PasskeyClient passkeyClient;
@@ -818,7 +820,12 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
     }
     final editor = focus.findAncestorStateOfType<EditableTextState>();
     if (editor != null) {
-      unawaited(Scrollable.ensureVisible(editor.context, alignment: 0.35));
+      unawaited(
+        Scrollable.ensureVisible(
+          editor.context,
+          alignment: (_panelHeight ?? double.infinity) < 165 ? 0.29 : 0.35,
+        ),
+      );
     }
   }
 
@@ -830,9 +837,19 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
     final size = media.size;
     final keyboardInset = media.viewInsets.bottom;
     final isDesktopSheet = size.width >= 720;
+    final compact = size.height <= 440;
+    final linkedGuest =
+        _tabController.index == 2 &&
+        _mfaChallenge == null &&
+        _linkedRoomId.isNotEmpty;
+    final roomName = linkedGuest ? widget.initialGuestRoomName?.trim() : null;
+    final transition = media.disableAnimations
+        ? Duration.zero
+        : const Duration(milliseconds: 180);
     final panelWidth = isDesktopSheet ? 480.0 : size.width;
     final inset = isDesktopSheet ? 32.0 : (size.width < 360 ? 16.0 : 20.0);
-    final maxPanelHeight = (size.height - keyboardInset - 24)
+    final topGap = compact && keyboardInset > 0 && !isDesktopSheet ? 8 : 24;
+    final maxPanelHeight = (size.height - keyboardInset - topGap)
         .clamp(0.0, isDesktopSheet ? 680.0 : size.height * 0.92)
         .toDouble();
     // Browsers may shrink the viewport without reporting keyboard insets.
@@ -846,7 +863,7 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
         : const BorderRadius.vertical(top: Radius.circular(12));
 
     return AnimatedPadding(
-      duration: const Duration(milliseconds: 180),
+      duration: transition,
       curve: Curves.easeOut,
       padding: EdgeInsets.fromLTRB(
         isDesktopSheet ? 16 : 0,
@@ -871,21 +888,33 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
                 children: [
                   Padding(
                     padding: EdgeInsets.only(
-                      top: isDesktopSheet ? 28 : 18,
-                      bottom: 16,
+                      top: compact
+                          ? 10
+                          : isDesktopSheet
+                          ? 28
+                          : 18,
+                      bottom: compact ? 4 : 12,
                     ),
                     child: Row(
                       children: [
-                        const VioletMark(width: 32),
-                        const SizedBox(width: 12),
+                        VioletMark(width: compact ? 26 : 32),
+                        SizedBox(width: compact ? 10 : 12),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                l10n.connectToApp(l10n.appTitle),
+                                roomName?.isNotEmpty == true
+                                    ? roomName!
+                                    : l10n.connectToApp(l10n.appTitle),
+                                maxLines: compact ? 1 : 2,
+                                overflow: TextOverflow.ellipsis,
                                 style: theme.textTheme.headlineSmall?.copyWith(
-                                  fontSize: isDesktopSheet ? 24 : 20,
+                                  fontSize: compact
+                                      ? 18
+                                      : isDesktopSheet
+                                      ? 24
+                                      : 20,
                                   height: 1.2,
                                 ),
                               ),
@@ -953,7 +982,7 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
                 ],
               ),
               body: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 180),
+                duration: transition,
                 switchInCurve: Curves.easeOut,
                 switchOutCurve: Curves.easeOut,
                 child: Padding(
@@ -962,7 +991,10 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
                         ? 'tab-${_tabController.index}'
                         : 'mfa',
                   ),
-                  padding: const EdgeInsets.only(top: 22, bottom: 12),
+                  padding: EdgeInsets.only(
+                    top: compact ? 12 : 22,
+                    bottom: compact ? 4 : 12,
+                  ),
                   child: _mfaChallenge == null
                       ? _buildCurrentTab(theme)
                       : _buildMfaPanel(theme),
@@ -1700,33 +1732,35 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
   Widget _buildGuestTab(ThemeData theme) {
     final l10n = context.l10n;
     final guestEnabled = _settings?.enableGuest == true;
+    final linked = _linkedRoomId.isNotEmpty;
+    final description = Text(
+      l10n.guestAccessDescription,
+      style: (linked ? theme.textTheme.bodySmall : theme.textTheme.bodyMedium)
+          ?.copyWith(color: theme.colorScheme.onSurfaceVariant, height: 1.4),
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text(
-          l10n.guestAccessDescription,
-          style: theme.textTheme.bodyMedium?.copyWith(
-            color: theme.colorScheme.onSurfaceVariant,
-            height: 1.35,
-          ),
-        ),
-        const SizedBox(height: 18),
+        if (!linked) ...[description, const SizedBox(height: 18)],
         _buildTextField(
           controller: _guestRoomController,
           label: guestEnabled ? l10n.roomId : l10n.guestAccessDisabled,
           icon: Icons.meeting_room_outlined,
           enabled: guestEnabled && !_loading,
-          readOnly: _linkedRoomId.isNotEmpty,
+          readOnly: linked,
           onSubmitted: (_) => _submitGuest(),
         ),
         const SizedBox(height: 14),
         AppActionButton(
           onPressed: guestEnabled && !_loading ? _submitGuest : null,
-          icon: Icons.door_front_door_outlined,
+          icon: linked
+              ? Icons.play_arrow_rounded
+              : Icons.door_front_door_outlined,
           label: l10n.enterAsGuest,
           wrapLabel: true,
           loading: _isLoading(_AuthAction.guestLogin),
         ),
+        if (linked) ...[const SizedBox(height: 14), description],
       ],
     );
   }
@@ -2146,6 +2180,8 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
       key: key ?? ObjectKey(controller),
       controller: controller,
       label: label,
+      labelAbove: MediaQuery.textScalerOf(context).scale(14) >= 20,
+      selectAllOnFocus: readOnly ? true : null,
       prefixIcon: icon,
       filled: true,
       borderRadius: BorderRadius.circular(5),

@@ -372,6 +372,36 @@ void main() {
     expect(opened, [room, room]);
   });
 
+  testWidgets(
+    'short featured rows span a laptop and keep both titles in view',
+    (tester) async {
+      await setViewport(tester, const Size(1366, 860));
+      for (final count in [2, 3]) {
+        final rooms = homeShowcaseRooms.take(count + 1).toList();
+        await tester.pumpWidget(
+          HomeShowcaseApp(
+            state: homeShowcaseState(
+              rooms: rooms,
+              featuredRooms: rooms,
+              joinedRooms: [],
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final cards = find.byWidgetPredicate(
+          (widget) => widget is CinemaRoomCard && !widget.spotlight,
+        );
+        expect(cards, findsNWidgets(count));
+        final first = tester.getRect(cards.first);
+        final last = tester.getRect(cards.last);
+        expect(first.width, closeTo(last.width, 1));
+        expect(last.right, closeTo(1366 - first.left, 1));
+        expect(last.top, first.top);
+        expect(find.text(rooms.last.roomName).hitTestable(), findsOneWidget);
+      }
+    },
+  );
+
   testWidgets('two occupied rooms share the stage, idle rooms stay reachable', (
     tester,
   ) async {

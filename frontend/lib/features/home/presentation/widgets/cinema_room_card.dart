@@ -246,6 +246,7 @@ class CinemaRoomCard extends StatelessWidget {
                 ?cue,
                 _CompactRoomCard(
                   roomName: roomName,
+                  wide: constraints.maxWidth >= 420 && scale <= 1.25,
                   description: roomForDescription ? description : '',
                   creatorName: creatorName,
                   audienceText: audienceText,
@@ -423,6 +424,7 @@ class _PosterCue extends StatelessWidget {
 
 class _CompactRoomCard extends StatelessWidget {
   const _CompactRoomCard({
+    required this.wide,
     required this.roomName,
     required this.description,
     required this.creatorName,
@@ -437,6 +439,7 @@ class _CompactRoomCard extends StatelessWidget {
   final String audienceText;
   final String audienceTooltip;
   final bool stackMetadata;
+  final bool wide;
 
   @override
   Widget build(BuildContext context) {
@@ -461,7 +464,9 @@ class _CompactRoomCard extends StatelessWidget {
           ),
         ),
         child: Padding(
-          padding: EdgeInsets.fromLTRB(12, stackMetadata ? 56 : 36, 12, 11),
+          padding: wide
+              ? const EdgeInsets.fromLTRB(18, 54, 18, 16)
+              : EdgeInsets.fromLTRB(12, stackMetadata ? 56 : 36, 12, 11),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -472,7 +477,7 @@ class _CompactRoomCard extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
                 style: theme.textTheme.titleMedium?.copyWith(
                   color: Colors.white,
-                  fontSize: 17,
+                  fontSize: wide ? 21 : 17,
                   fontWeight: FontWeight.w700,
                   height: 1.18,
                 ),
@@ -483,9 +488,13 @@ class _CompactRoomCard extends StatelessWidget {
                   description.trim(),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: Colors.white.withValues(alpha: 0.90),
-                  ),
+                  style:
+                      (wide
+                              ? theme.textTheme.bodyMedium
+                              : theme.textTheme.bodySmall)
+                          ?.copyWith(
+                            color: Colors.white.withValues(alpha: 0.90),
+                          ),
                 ),
               ],
               const SizedBox(height: 6),

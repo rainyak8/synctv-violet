@@ -25,6 +25,43 @@ import 'package:synctv_app/src/generated/proto/oauth2.pbenum.dart'
     as oauth2_enum;
 
 void main() {
+  testWidgets('guest entry stays in reach on a short phone', (tester) async {
+    tester.view
+      ..physicalSize = const Size(568, 320)
+      ..devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final (_, page) = await _pumpGuestSheet(tester, roomId: 'room-5');
+    final enter = find.widgetWithText(AppActionButton, page.l10n.enterAsGuest);
+    expect(enter.hitTestable(), findsOneWidget);
+    expect(tester.getBottomRight(enter).dy, lessThanOrEqualTo(320));
+    expect(tester.widget<TextField>(find.byType(TextField)).readOnly, isTrue);
+  });
+
+  testWidgets('large text login labels wrap outside the field', (tester) async {
+    tester.view
+      ..physicalSize = const Size(320, 568)
+      ..devicePixelRatio = 1;
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.view.reset);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final (_, page) = await _pumpGuestSheet(tester);
+    final login = find.widgetWithText(Tab, page.l10n.login);
+    await tester.ensureVisible(login);
+    await tester.pumpAndSettle();
+    await tester.tap(login);
+    await tester.pumpAndSettle();
+    final field = tester.widget<AppTextField>(find.byType(AppTextField));
+    final label = find.text(field.label);
+    expect(
+      tester.getBottomRight(label).dy,
+      lessThan(tester.getTopLeft(find.byType(TextField)).dy),
+    );
+    expect(
+      tester.renderObject<RenderParagraph>(label).didExceedMaxLines,
+      isFalse,
+    );
+  });
+
   for (final resize in [false, true]) {
     testWidgets('guest field stays visible with large text, resize=$resize', (
       tester,

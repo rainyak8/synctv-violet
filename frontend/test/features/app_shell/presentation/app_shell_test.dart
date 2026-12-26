@@ -25,9 +25,45 @@ import 'package:synctv_app/features/media_p2p/application/p2p_media_preferences_
 import 'package:synctv_app/features/media_p2p/domain/p2p_media_preferences.dart';
 import 'package:synctv_app/features/room/application/room_management_gateway.dart';
 import 'package:synctv_app/l10n/l10n.dart';
+import 'package:synctv_app/src/generated/proto/client.pbenum.dart' as client;
 import 'package:synctv_app/src/generated/proto/common.pbenum.dart' as common;
 
 void main() {
+  testWidgets('only an eligible guest entry repeats the selected public name', (
+    tester,
+  ) async {
+    final harness = await _pumpShell(tester);
+    final room = SyncTvRoom(
+      roomId: 'room_public',
+      roomName: 'Public screening',
+      creatorId: 'member',
+      hasExplicitVisibility: true,
+      isPublic: true,
+      canJoin: true,
+      discoveryAccess: client.RoomDiscoveryAccess.ROOM_DISCOVERY_ACCESS_GUEST,
+    );
+    for (final target in [
+      room,
+      room.copyWith(isPublic: false),
+      room.copyWith(creatorBlocked: true),
+      room.copyWith(isBanned: true),
+    ]) {
+      tester.widget<HomeView>(find.byType(HomeView)).callbacks.openRoom(target);
+      await tester.pumpAndSettle();
+      final inPanel = find.descendant(
+        of: find.byType(AuthPanel),
+        matching: find.text(room.roomName),
+      );
+      expect(inPanel, identical(room, target) ? findsOneWidget : findsNothing);
+      final login = find.widgetWithText(Tab, 'Log in');
+      await tester.tap(login);
+      await tester.pumpAndSettle();
+      expect(inPanel, findsNothing);
+      harness.navigator.currentState!.pop();
+      await tester.pumpAndSettle();
+    }
+  });
+
   testWidgets('startup invite opens authentication for its room once', (
     tester,
   ) async {

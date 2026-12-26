@@ -541,6 +541,7 @@ class _AppShellState extends State<AppShell> {
 
   Future<bool> _showLoginDialog({
     String? guestRoomId,
+    String? guestRoomName,
     bool startWithGuest = false,
   }) async {
     if (_modalOpen) return false;
@@ -562,6 +563,7 @@ class _AppShellState extends State<AppShell> {
           oauth2Callbacks: widget.dependencies.oauth2Callbacks,
           nativeAppleSignIn: widget.dependencies.nativeAppleSignIn,
           initialGuestRoomId: guestRoomId,
+          initialGuestRoomName: guestRoomName,
           startWithGuest: startWithGuest,
         ),
       );
@@ -871,6 +873,14 @@ class _AppShellState extends State<AppShell> {
       if (authenticationMode != RoomAuthenticationMode.ready) {
         final authenticated = await _showLoginDialog(
           guestRoomId: room.roomId,
+          guestRoomName:
+              authenticationMode == RoomAuthenticationMode.guest &&
+                  room.hasExplicitVisibility &&
+                  room.isPublic &&
+                  !room.creatorBlocked &&
+                  !room.isBanned
+              ? room.roomName
+              : null,
           startWithGuest: authenticationMode == RoomAuthenticationMode.guest,
         );
         if (!authenticated || !mounted) return;

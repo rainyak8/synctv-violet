@@ -1302,13 +1302,21 @@ class _FeaturedRooms extends StatelessWidget {
       final scenes = CinemaBackdrop.sequence(
         rooms.map((room) => room.roomName),
       );
+      // A short featured row can use the available width without changing
+      // phone swipes or the position of any member preview.
+      final width = constraints.maxWidth;
+      final shortRow = width >= 720 && (rooms.length == 2 || rooms.length == 3);
+      final itemWidth = width < 520
+          ? (width * 0.80).clamp(230.0, 340.0)
+          : shortRow
+          ? ((width + 12) / rooms.length - 12).clamp(280.0, 640.0)
+          : ((width - 36) / 4).clamp(280.0, 360.0);
+      final baseHeight = (itemWidth * 0.55).clamp(216.0, 252.0);
       return _HorizontalRoomRail(
         title: context.l10n.featuredRooms,
-        height: _scaledRoomHeight(context, 216),
+        height: _scaledRoomHeight(context, baseHeight),
         itemCount: rooms.length,
-        itemWidth: (width) => width < 520
-            ? (width * 0.80).clamp(230, 340)
-            : ((width - 36) / 4).clamp(280, 360),
+        itemWidth: (_) => itemWidth,
         previousTooltip: context.l10n.previousRooms,
         nextTooltip: context.l10n.nextRooms,
         itemBuilder: (_, index) => _RoomCard(
