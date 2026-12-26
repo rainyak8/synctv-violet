@@ -1084,3 +1084,54 @@ test('a paused HTTP/2 seek can overlap the next range until the target is buffer
     }
   }
 });
+
+test('only a fast ongoing HTTP/2 seek fills the free slot behind a pending range', async t => {
+  for (const phase of ['fast', 'slow', 'playing', 'settled', 'denied', 'changed']) {
+    const videoState = {...video, paused: phase !== 'playing', seeking: phase !== 'playing'};
+    const second = Promise.withResolvers(), failures = [];
+    let now = 1, pulls = 0, stream, secondAt, thirdAt;
+    const {open, read, requests} = setup(t, (row, n, signal) => {
+      if (n === 1) return indexResponse(row);
+      if (n === 2) {
+        stream = steppedInput(row.body, signal, () => { now += phase === 'slow' ? 80 : 10; });
+        row.body = stream.body;
+      }
+      if (n === 3) {
+        secondAt = pulls;
+        return Promise.race([second.promise, untilAborted(signal)]);
+      }
+      if (n === 4) {
+        thirdAt = pulls;
+        if (phase === 'denied') row.status = 403;
+        if (phase === 'changed') row.headers.ETag = '"new"';
+      }
+    }, {
+      video: videoState, index: true, clock: {...timings(), now: () => now},
+      advance() {
+        stream?.advance();
+        if (++pulls === 30 && phase === 'settled') videoState.seeking = false;
+        // Block 72 starts the second window. Hold its headers until the
+        // decoder has asked for it and the first response is fully consumed.
+        if (pulls === 31) second.resolve();
+      },
+    });
+    const session = await open(signed, 'mp4', undefined, {onFailure: x => failures.push(x)});
+    const result = await read(session, 'bytes=' + 42 * block + '-');
+    const failed = phase === 'denied' || phase === 'changed';
+    assert(secondAt >= 6 && secondAt < 30, phase + ':' + secondAt);
+    assert(phase === 'fast' || failed ? thirdAt === 30 : thirdAt > 30, phase + ':' + thirdAt);
+    assert.equal(session.stats().peak, 2, phase);
+    assert.equal(requests.length, 4, phase);
+    if (failed) {
+      assert.equal(result.end, 'error');
+      assert(requests[2].init.signal.aborted);
+      assert.deepEqual(failures, [phase === 'denied' ? 'denied' : 'invalid-range']);
+      assert.equal(session.stats().cachedBlocks, 0);
+      assert.equal(result.body.length, 30 * block);
+    } else {
+      assert.equal(result.end, 'end');
+      assert.deepEqual(failures, []);
+      assert.deepEqual(result.body, movie.subarray(42 * block));
+    }
+  }
+});

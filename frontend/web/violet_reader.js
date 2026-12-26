@@ -406,6 +406,14 @@
         }
         if (count !== length) throw new ReaderError('invalid-range');
         const rate = count * 1000 / Math.max(1, performance.now() - job.began);
+        // A long seek can finish a whole window before the next one
+        // starts arriving. Only its immediate successor may use that
+        // spare slot. Ignore short gaps, the MP4 index and slow links.
+        if (options.window && this.video.seeking && count >= 29 * BLOCK && rate > 1.5 * MiB) {
+          for (const next of this.jobs) {
+            if (next.start === job.limit) next.fastSeek = true;
+          }
+        }
         this.rate = this.rate ? this.rate * 0.65 + rate * 0.35 : rate;
       } catch (error) {
         if (!this.closed && (!job.abort.signal.aborted || job.timeout)) {
@@ -490,9 +498,12 @@
       if (this.jobs.size >= 2) return;
       const available = i => this.cache.has(i) ||
         [...this.jobs].some(j => j.first <= i && i < j.limit);
+      const [pending] = this.jobs;
+      const lead = this.video.seeking && pending?.fastSeek && pending.first === wanted &&
+        pending.firstPacket == null && !pending.abort.signal.aborted ? 32 : 24;
       let i = wanted;
-      while (i < stop && i - wanted <= 24 && available(i)) ++i;
-      if (i === stop || i - wanted > 24) return;
+      while (i < stop && i - wanted <= lead && available(i)) ++i;
+      if (i === stop || i - wanted > lead) return;
       const runway = this.runway();
       if (i > wanted && ((this.video.paused && !this.video.seeking) || !this.video.readyState || runway >= 12 ||
           wanted * BLOCK < (this.metrics.indexBytes || 0))) return;
