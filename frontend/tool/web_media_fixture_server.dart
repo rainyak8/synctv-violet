@@ -42,11 +42,8 @@ Future<void> _serve(HttpRequest request, Directory root) async {
     return;
   }
 
-  final relativePath = request.uri.pathSegments
-      .map(Uri.decodeComponent)
-      .join('/');
-  final file = File('${root.path}/$relativePath').absolute;
-  if (!_isInside(root, file) || !file.existsSync()) {
+  final file = resolveMediaFixture(root, request.uri);
+  if (file == null || !file.existsSync()) {
     request.response.statusCode = HttpStatus.notFound;
     await request.response.close();
     return;
@@ -74,9 +71,21 @@ Future<void> _serve(HttpRequest request, Directory root) async {
   await request.response.close();
 }
 
-bool _isInside(Directory root, File file) {
-  final rootPrefix = '${root.absolute.path}${Platform.pathSeparator}';
-  return file.absolute.path.startsWith(rootPrefix);
+File? resolveMediaFixture(Directory root, Uri request) {
+  // pathSegments is already decoded. Let dart:io choose the native separator
+  // so the same nested HLS and DASH fixtures work on Windows and Unix.
+  final parts = request.pathSegments;
+  if (parts.isEmpty ||
+      parts.any(
+        (part) =>
+            part.isEmpty ||
+            part == '.' ||
+            part == '..' ||
+            part.contains(RegExp(r'[/\\:\x00]')),
+      )) {
+    return null;
+  }
+  return File.fromUri(root.absolute.uri.resolveUri(Uri(pathSegments: parts)));
 }
 
 (int, int)? _parseRange(String? value, int length) {
