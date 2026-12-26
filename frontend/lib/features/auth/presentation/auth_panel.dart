@@ -80,6 +80,8 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
   final _registerEmailTokenController = TextEditingController();
   final _registerPasswordController = TextEditingController();
   final _passkeyNameController = TextEditingController();
+  final _agreementKey = GlobalKey();
+  double? _panelHeight;
   final _guestRoomController = TextEditingController();
   final _mfaTokenController = TextEditingController();
   final _mfaTotpController = TextEditingController();
@@ -101,6 +103,7 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
   bool _mfaEmailRequested = false;
   bool _passkeyAvailable = false;
   bool _agreedToTerms = kDebugMode;
+  bool _showTermsHint = false;
   bool _registerIdentifierConfirmed = false;
   bool _registerIncludeEmail = false;
   bool _mfaRecoveryCodeActive = false;
@@ -125,7 +128,7 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
     );
     _tabController.addListener(_handleTabChanged);
     _opaqueAuthenticator = widget.opaqueAuthenticator;
-    _guestRoomController.text = widget.initialGuestRoomId ?? '';
+    _guestRoomController.text = _linkedRoomId;
     _loadOptions();
   }
 
@@ -245,16 +248,22 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
     });
   }
 
+  // A closing sheet is still mounted during the reverse transition. An old
+  // button or IME action must not pop a new route or start another login.
+  bool get _current => mounted && ModalRoute.of(context)?.isCurrent == true;
+
   Future<void> _withLoading(
     _AuthAction action,
     Future<void> Function() operation,
   ) async {
-    if (!mounted || _loading) return;
+    if (!_current || _loading) return;
     setState(() => _activeAction = action);
     try {
       await operation();
     } catch (e) {
-      if (mounted) AppNotifications.showError(context, e.toString());
+      if (mounted && _current) {
+        AppNotifications.showError(context, e.toString());
+      }
     } finally {
       if (mounted && _activeAction == action) {
         setState(() => _activeAction = null);
@@ -263,9 +272,34 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
   }
 
   bool _ensureTermsAccepted() {
+    if (!_current || _loading) return false;
     if (_agreedToTerms) return true;
-    AppNotifications.showWarning(context, context.l10n.acceptTermsFirst);
+    // A toast covers the agreement itself when the keyboard is open.
+    // Place the message next to its checkbox and reveal it after layout.
+    setState(() => _showTermsHint = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_current || _agreedToTerms) return;
+      final agreement = _agreementKey.currentContext;
+      if (agreement == null) return;
+      unawaited(
+        Scrollable.ensureVisible(
+          agreement,
+          alignment: 0.8,
+          duration: MediaQuery.disableAnimationsOf(context)
+              ? Duration.zero
+              : const Duration(milliseconds: 160),
+          curve: Curves.easeOut,
+        ),
+      );
+    });
     return false;
+  }
+
+  void _setAgreement(bool accepted) {
+    setState(() {
+      _agreedToTerms = accepted;
+      _showTermsHint = false;
+    });
   }
 
   void _finishAuth(AuthResult result) {
@@ -503,9 +537,20 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
     });
   }
 
+  // A room card continues joining that exact room after authentication.
+  // Free entry is available only when the caller did not select a room.
+  String get _linkedRoomId => widget.initialGuestRoomId?.trim() ?? '';
+
   Future<void> _submitGuest() async {
-    if (!_ensureTermsAccepted()) return;
-    final roomId = _guestRoomController.text.trim();
+    if (!_current ||
+        _tabController.index != 2 ||
+        _settings?.enableGuest != true ||
+        !_ensureTermsAccepted()) {
+      return;
+    }
+    final roomId = _linkedRoomId.isEmpty
+        ? _guestRoomController.text.trim()
+        : _linkedRoomId;
     if (roomId.isEmpty) {
       AppNotifications.showWarning(context, context.l10n.roomIdRequired);
       return;
@@ -740,7 +785,7 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
   }
 
   Future<void> _showUserAgreement() async {
-    if (!mounted || _agreementDialogOpen) return;
+    if (!_current || _agreementDialogOpen) return;
     _agreementDialogOpen = true;
     try {
       final accepted = await showAppDialog<bool>(
@@ -749,7 +794,7 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
           agreementContent: context.l10n.agreementContent,
         ),
       );
-      if (mounted && accepted == true) setState(() => _agreedToTerms = true);
+      if (mounted && accepted == true) _setAgreement(true);
     } finally {
       _agreementDialogOpen = false;
     }
@@ -763,24 +808,18 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
     );
   }
 
-  /// Last whole-panel scrolling decision captured while no text field was
-  /// focused. `null` until the first idle build.
-  bool? _scrollWholePanelWhileIdle;
-
-  /// Resolve the whole-panel scrolling decision, frozen while editing.
-  ///
-  /// See the build method comment: the viewport height shrinks with the soft
-  /// keyboard on mobile browsers, so the threshold must not be re-evaluated
-  /// while a field holds focus or the form remounts and dismisses the IME.
-  bool _resolveScrollWholePanel(MediaQueryData media) {
-    final next = media.textScaler.scale(14) > 21 || media.size.height < 820;
-    final focus = FocusManager.instance.primaryFocus;
-    final editing =
-        focus?.context?.findAncestorStateOfType<EditableTextState>() != null;
-    if (editing) {
-      return _scrollWholePanelWhileIdle ?? next;
+  void _revealEditor(Duration _) {
+    if (!_current) return;
+    final focus = FocusManager.instance.primaryFocus?.context;
+    if (focus == null ||
+        !focus.mounted ||
+        focus.findAncestorStateOfType<_AuthPanelState>() != this) {
+      return;
     }
-    return _scrollWholePanelWhileIdle = next;
+    final editor = focus.findAncestorStateOfType<EditableTextState>();
+    if (editor != null) {
+      unawaited(Scrollable.ensureVisible(editor.context, alignment: 0.35));
+    }
   }
 
   @override
@@ -791,35 +830,17 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
     final size = media.size;
     final keyboardInset = media.viewInsets.bottom;
     final isDesktopSheet = size.width >= 720;
-    // Decide whole-panel scrolling from stable inputs only (text scale and
-    // the full viewport height), never from the live keyboard inset:
-    // flipping the structure while the IME animates in jolts the form
-    // layout mid-focus, which drag-dismissing scrollables can interpret as
-    // a drag and close the keyboard right after it opened. 820dp reserves
-    // for a typical keyboard what the old inset check (<500 usable) meant.
-    //
-    // Mobile browsers do not just report a keyboard inset -- WebKit also
-    // shrinks the layout viewport itself, so `size.height` crosses the 820
-    // threshold the moment the keyboard opens (tall phones and iPads in
-    // portrait). The structure swap remounts the form, the focused field is
-    // detached, and the keyboard closes right after it opened. Freeze the
-    // decision while any text field is focused and recompute once editing
-    // ends, so no viewport churn can flip the structure mid-focus.
-    final scrollWholePanel = _resolveScrollWholePanel(media);
-    Widget panelContent(List<Widget> children) {
-      final column = Column(mainAxisSize: MainAxisSize.min, children: children);
-      return scrollWholePanel
-          ? AppSingleChildScrollView(child: column)
-          : column;
-    }
-
-    Widget formContent(Widget child) =>
-        scrollWholePanel ? child : Flexible(fit: FlexFit.loose, child: child);
     final panelWidth = isDesktopSheet ? 480.0 : size.width;
     final inset = isDesktopSheet ? 32.0 : (size.width < 360 ? 16.0 : 20.0);
     final maxPanelHeight = (size.height - keyboardInset - 24)
         .clamp(0.0, isDesktopSheet ? 680.0 : size.height * 0.92)
         .toDouble();
+    // Browsers may shrink the viewport without reporting keyboard insets.
+    // Bring a focused field back into view on resize, never on manual scroll.
+    if (_panelHeight != maxPanelHeight) {
+      _panelHeight = maxPanelHeight;
+      WidgetsBinding.instance.addPostFrameCallback(_revealEditor);
+    }
     final panelRadius = isDesktopSheet
         ? BorderRadius.circular(10)
         : const BorderRadius.vertical(top: Radius.circular(12));
@@ -844,115 +865,138 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
             color: theme.colorScheme.surface,
             borderRadius: panelRadius,
             padding: EdgeInsets.symmetric(horizontal: inset),
-            child: panelContent([
-              Padding(
-                padding: EdgeInsets.only(
-                  top: isDesktopSheet ? 28 : 18,
-                  bottom: 16,
-                ),
-                child: Row(
-                  children: [
-                    const VioletMark(width: 32),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            l10n.connectToApp(l10n.appTitle),
-                            style: theme.textTheme.headlineSmall?.copyWith(
-                              fontSize: isDesktopSheet ? 24 : 20,
-                              height: 1.2,
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            widget.gateway.activeServerName ??
-                                l10n.noServerConnected,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
-                      ),
+            child: _AuthViewport(
+              header: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Padding(
+                    padding: EdgeInsets.only(
+                      top: isDesktopSheet ? 28 : 18,
+                      bottom: 16,
                     ),
-                    AppIconButton(
-                      tooltip: l10n.close,
-                      onPressed: () => Navigator.pop(context),
-                      icon: Icons.close_rounded,
-                    ),
-                  ],
-                ),
-              ),
-              if (_loadingOptions) const AppLinearProgress(),
-              if (_mfaChallenge == null)
-                LayoutBuilder(
-                  builder: (context, constraints) {
-                    final textScale =
-                        MediaQuery.textScalerOf(context).scale(14) / 14;
-                    final scrollable = constraints.maxWidth / textScale < 300;
-                    final tabHeight =
-                        46.0 + (textScale - 1).clamp(0, double.infinity) * 22;
-                    return AppTabBar(
-                      controller: _tabController,
-                      isScrollable: scrollable,
-                      tabAlignment: scrollable ? TabAlignment.start : null,
-                      labelPadding: EdgeInsets.symmetric(
-                        horizontal: scrollable ? 16 : 6,
-                      ),
-                      labelColor: theme.colorScheme.onSurface,
-                      labelStyle: theme.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w700,
-                      ),
-                      unselectedLabelStyle: theme.textTheme.titleSmall,
-                      indicator: UnderlineTabIndicator(
-                        borderSide: BorderSide(
-                          color: theme.colorScheme.primary,
-                          width: 2,
+                    child: Row(
+                      children: [
+                        const VioletMark(width: 32),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                l10n.connectToApp(l10n.appTitle),
+                                style: theme.textTheme.headlineSmall?.copyWith(
+                                  fontSize: isDesktopSheet ? 24 : 20,
+                                  height: 1.2,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                widget.gateway.activeServerName ??
+                                    l10n.noServerConnected,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: theme.colorScheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
-                      ),
-                      dividerColor: theme.dividerColor,
-                      tabs: [
-                        Tab(height: tabHeight, text: l10n.login),
-                        Tab(height: tabHeight, text: l10n.register),
-                        Tab(height: tabHeight, text: l10n.guest),
+                        AppIconButton(
+                          tooltip: l10n.close,
+                          onPressed: () {
+                            if (_current) Navigator.of(context).maybePop();
+                          },
+                          icon: Icons.close_rounded,
+                        ),
                       ],
-                    );
-                  },
-                ),
-              formContent(
-                AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 180),
-                  switchInCurve: Curves.easeOut,
-                  switchOutCurve: Curves.easeOut,
+                    ),
+                  ),
+                  if (_loadingOptions) const AppLinearProgress(),
+                  if (_mfaChallenge == null)
+                    LayoutBuilder(
+                      builder: (context, constraints) {
+                        final textScale =
+                            MediaQuery.textScalerOf(context).scale(14) / 14;
+                        final scrollable =
+                            constraints.maxWidth / textScale < 300;
+                        final tabHeight =
+                            46.0 +
+                            (textScale - 1).clamp(0, double.infinity) * 22;
+                        return AppTabBar(
+                          controller: _tabController,
+                          isScrollable: scrollable,
+                          tabAlignment: scrollable ? TabAlignment.start : null,
+                          labelPadding: EdgeInsets.symmetric(
+                            horizontal: scrollable ? 16 : 6,
+                          ),
+                          labelColor: theme.colorScheme.onSurface,
+                          labelStyle: theme.textTheme.titleSmall?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                          unselectedLabelStyle: theme.textTheme.titleSmall,
+                          indicator: UnderlineTabIndicator(
+                            borderSide: BorderSide(
+                              color: theme.colorScheme.primary,
+                              width: 2,
+                            ),
+                          ),
+                          dividerColor: theme.dividerColor,
+                          tabs: [
+                            Tab(height: tabHeight, text: l10n.login),
+                            Tab(height: tabHeight, text: l10n.register),
+                            Tab(height: tabHeight, text: l10n.guest),
+                          ],
+                        );
+                      },
+                    ),
+                ],
+              ),
+              body: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 180),
+                switchInCurve: Curves.easeOut,
+                switchOutCurve: Curves.easeOut,
+                child: Padding(
+                  key: ValueKey(
+                    _mfaChallenge == null
+                        ? 'tab-${_tabController.index}'
+                        : 'mfa',
+                  ),
+                  padding: const EdgeInsets.only(top: 22, bottom: 12),
                   child: _mfaChallenge == null
-                      ? _PanelScroll(
-                          key: ValueKey('tab-${_tabController.index}'),
-                          scrollable: !scrollWholePanel,
-                          child: _buildCurrentTab(theme),
-                        )
-                      : _PanelScroll(
-                          key: const ValueKey('mfa'),
-                          scrollable: !scrollWholePanel,
-                          child: _buildMfaPanel(theme),
+                      ? _buildCurrentTab(theme)
+                      : _buildMfaPanel(theme),
+                ),
+              ),
+              footer: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (_loading)
+                    const AppLinearProgress(minHeight: 2)
+                  else
+                    const SizedBox(height: 2),
+                  if (_showTermsHint)
+                    Semantics(
+                      liveRegion: true,
+                      child: Text(
+                        l10n.acceptTermsFirst,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.error,
                         ),
-                ),
+                      ),
+                    ),
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 16),
+                    child: _AgreementRow(
+                      checkboxKey: _agreementKey,
+                      agreed: _agreedToTerms,
+                      onChanged: _setAgreement,
+                      onOpenAgreement: _showUserAgreement,
+                    ),
+                  ),
+                ],
               ),
-              if (_loading)
-                const AppLinearProgress(minHeight: 2)
-              else
-                const SizedBox(height: 2),
-              Padding(
-                padding: const EdgeInsets.only(bottom: 16),
-                child: _AgreementRow(
-                  agreed: _agreedToTerms,
-                  onChanged: (value) => setState(() => _agreedToTerms = value),
-                  onOpenAgreement: _showUserAgreement,
-                ),
-              ),
-            ]),
+            ),
           ),
         ),
       ),
@@ -1672,6 +1716,7 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
           label: guestEnabled ? l10n.roomId : l10n.guestAccessDisabled,
           icon: Icons.meeting_room_outlined,
           enabled: guestEnabled && !_loading,
+          readOnly: _linkedRoomId.isNotEmpty,
           onSubmitted: (_) => _submitGuest(),
         ),
         const SizedBox(height: 14),
@@ -1679,6 +1724,7 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
           onPressed: guestEnabled && !_loading ? _submitGuest : null,
           icon: Icons.door_front_door_outlined,
           label: l10n.enterAsGuest,
+          wrapLabel: true,
           loading: _isLoading(_AuthAction.guestLogin),
         ),
       ],
@@ -2090,6 +2136,7 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
     required IconData icon,
     bool obscureText = false,
     bool enabled = true,
+    bool readOnly = false,
     TextInputType? keyboardType,
     TextInputAction? textInputAction,
     ValueChanged<String>? onChanged,
@@ -2108,6 +2155,7 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
         width: 1.5,
       ),
       enabled: enabled && !_loading,
+      readOnly: readOnly,
       obscureText: obscureText,
       keyboardType: keyboardType,
       textInputAction: textInputAction,
@@ -2121,18 +2169,50 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
   }
 }
 
-class _PanelScroll extends StatelessWidget {
-  const _PanelScroll({super.key, required this.child, this.scrollable = true});
+/// The keyboard can change both the viewport height (WebKit) and the insets.
+/// Keep the form in the same scroll view so neither change detaches an editor.
+/// With less space the header and consent row scroll with the form instead
+/// of crowding out its input fields.
+class _AuthViewport extends StatelessWidget {
+  const _AuthViewport({
+    required this.header,
+    required this.body,
+    required this.footer,
+  });
 
-  final Widget child;
-  final bool scrollable;
+  final Widget header;
+  final Widget body;
+  final Widget footer;
 
   @override
-  Widget build(BuildContext context) {
-    const padding = EdgeInsets.only(top: 22, bottom: 12);
-    if (!scrollable) return Padding(padding: padding, child: child);
-    return AppListView(shrinkWrap: true, padding: padding, children: [child]);
-  }
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+      final pin =
+          constraints.maxHeight >= 520 &&
+          constraints.maxWidth >= 320 &&
+          MediaQuery.textScalerOf(context).scale(16) <= 20;
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (pin) header,
+          Flexible(
+            key: const ValueKey('auth-viewport'),
+            child: AppSingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (!pin) header,
+                  KeyedSubtree(key: const ValueKey('auth-body'), child: body),
+                  if (!pin) footer,
+                ],
+              ),
+            ),
+          ),
+          if (pin) footer,
+        ],
+      );
+    },
+  );
 }
 
 class _SectionLabel extends StatelessWidget {
@@ -2166,42 +2246,64 @@ class _SectionLabel extends StatelessWidget {
 
 class _AgreementRow extends StatelessWidget {
   const _AgreementRow({
+    required this.checkboxKey,
     required this.agreed,
     required this.onChanged,
     required this.onOpenAgreement,
   });
 
+  final Key checkboxKey;
   final bool agreed;
   final ValueChanged<bool> onChanged;
   final VoidCallback onOpenAgreement;
 
   @override
   Widget build(BuildContext context) {
-    return AppCheckboxTile(
+    final text = Theme.of(context).textTheme.bodyMedium;
+    final prefix = Text(context.l10n.termsPrefix, style: text);
+    Widget link(String label) => AppActionButton(
+      onPressed: onOpenAgreement,
+      label: label,
+      wrapLabel: true,
+      style: AppActionButtonStyle.text,
+      size: AppActionButtonSize.sm,
+    );
+    final links = Wrap(
+      alignment: WrapAlignment.center,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        link(context.l10n.userAgreementLink),
+        Text(context.l10n.and, style: text),
+        link(context.l10n.privacyPolicyLink),
+      ],
+    );
+    Widget checkbox(Widget label) => AppCheckboxTile(
+      key: checkboxKey,
       value: agreed,
       onChanged: onChanged,
       semanticsLabel: context.l10n.acceptTermsSemantics,
       contentPadding: EdgeInsets.zero,
-      title: Wrap(
-        crossAxisAlignment: WrapCrossAlignment.center,
-        spacing: 2,
-        children: [
-          Text(context.l10n.termsPrefix),
-          AppActionButton(
-            onPressed: onOpenAgreement,
-            label: context.l10n.userAgreementLink,
-            style: AppActionButtonStyle.text,
-            size: AppActionButtonSize.sm,
+      title: label,
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // Give links the full row at large accessibility sizes. Their
+        // height must not push the checkbox away from its own label.
+        final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+        if (constraints.maxWidth / scale < 210) {
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [checkbox(prefix), links],
+          );
+        }
+        return checkbox(
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 2,
+            children: [prefix, links],
           ),
-          Text(context.l10n.and),
-          AppActionButton(
-            onPressed: onOpenAgreement,
-            label: context.l10n.privacyPolicyLink,
-            style: AppActionButtonStyle.text,
-            size: AppActionButtonSize.sm,
-          ),
-        ],
-      ),
+        );
+      },
     );
   }
 }

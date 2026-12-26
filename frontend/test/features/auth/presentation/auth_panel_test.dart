@@ -25,6 +25,101 @@ import 'package:synctv_app/src/generated/proto/oauth2.pbenum.dart'
     as oauth2_enum;
 
 void main() {
+  for (final resize in [false, true]) {
+    testWidgets('guest field stays visible with large text, resize=$resize', (
+      tester,
+    ) async {
+      tester.view
+        ..physicalSize = const Size(412, 860)
+        ..devicePixelRatio = 1;
+      tester.platformDispatcher.textScaleFactorTestValue = 1.4;
+      addTearDown(tester.view.reset);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final (gateway, _) = await _pumpGuestSheet(tester);
+      final field = find.byType(TextField);
+      expect(tester.widget<TextField>(field).readOnly, isFalse);
+      await tester.ensureVisible(field);
+      await tester.enterText(field, '  room-42  ');
+      final editor = tester.state<EditableTextState>(find.byType(EditableText));
+      if (resize) {
+        tester.view.physicalSize = const Size(412, 294);
+      } else {
+        tester.view.viewInsets = const FakeViewPadding(bottom: 566);
+      }
+      await tester.pumpAndSettle();
+      expect(editor.mounted, isTrue);
+      expect(editor.widget.focusNode.hasFocus, isTrue);
+      expect(field.hitTestable(), findsOneWidget);
+      expect(tester.getBottomRight(field).dy, lessThanOrEqualTo(294));
+      final agree = find.byType(AppCheckboxTile);
+      tester.widget<AppCheckboxTile>(agree).onChanged!(false);
+      await tester.pump();
+      final submit = tester.widget<TextField>(field).onSubmitted!;
+      submit('');
+      await tester.pumpAndSettle();
+      expect(gateway.guestRooms, isEmpty);
+      expect(
+        find.text(tester.element(agree).l10n.acceptTermsFirst),
+        findsOneWidget,
+      );
+      expect(agree.hitTestable(), findsOneWidget);
+      await tester.tapAt(tester.getCenter(find.byType(AppCheckbox)));
+      await tester.pump();
+      expect(tester.widget<AppCheckboxTile>(agree).value, isTrue);
+      submit('');
+      submit('');
+      await tester.pump();
+      expect(gateway.guestRooms, ['room-42']);
+      gateway.guestResult.complete();
+      await tester.pumpAndSettle();
+      expect(find.byType(AuthPanel), findsNothing);
+    });
+  }
+
+  testWidgets('a guest joining from a card can copy its fixed room ID', (
+    tester,
+  ) async {
+    final (gateway, page) = await _pumpGuestSheet(tester, roomId: 'room-5');
+    final room = tester.widget<TextField>(find.byType(TextField));
+    expect(room.readOnly, isTrue);
+    expect(room.enableInteractiveSelection, isTrue);
+    expect(room.controller!.text, 'room-5');
+    final action = find.widgetWithText(AppActionButton, page.l10n.enterAsGuest);
+    await tester.ensureVisible(action);
+    await tester.tap(action);
+    await tester.pump();
+    expect(tester.widget<AppActionButton>(action).loading, isTrue);
+    expect(gateway.guestRooms, ['room-5']);
+    await _replaceSheet(tester, page);
+    gateway.guestResult.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Replacement page'), findsOneWidget);
+  });
+
+  testWidgets('closing guest sheet ignores late submit and close actions', (
+    tester,
+  ) async {
+    final (gateway, page) = await _pumpGuestSheet(tester);
+    await tester.enterText(find.byType(TextField), 'room-6');
+    final submit = tester
+        .widget<TextField>(find.byType(TextField))
+        .onSubmitted!;
+    final close = tester
+        .widget<AppIconButton>(
+          find.byWidgetPredicate(
+            (widget) =>
+                widget is AppIconButton && widget.icon == Icons.close_rounded,
+          ),
+        )
+        .onPressed!;
+    await _replaceSheet(tester, page);
+    submit('');
+    close();
+    await tester.pumpAndSettle();
+    expect(gateway.guestRooms, isEmpty);
+    expect(find.text('Replacement page'), findsOneWidget);
+  });
+
   testWidgets('login sheet keeps field focus while the keyboard opens', (
     tester,
   ) async {
@@ -892,6 +987,57 @@ void main() {
   });
 }
 
+Future<(_OAuth2AuthGateway, BuildContext)> _pumpGuestSheet(
+  WidgetTester tester, {
+  String? roomId,
+}) async {
+  final gateway = _OAuth2AuthGateway([], guest: true);
+  await tester.pumpWidget(
+    MaterialApp(
+      locale: const Locale('en'),
+      theme: AppTheme.dark,
+      supportedLocales: AppLocalizations.supportedLocales,
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      home: const Scaffold(),
+    ),
+  );
+  final page = tester.element(find.byType(Scaffold));
+  unawaited(
+    showAppBottomSheet<bool>(
+      context: page,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: false,
+      builder: (context) => AuthPanel(
+        gateway: gateway,
+        initialGuestRoomId: roomId,
+        startWithGuest: true,
+        passkeyClient: _UnavailablePasskeyClient(),
+        opaqueAuthenticator: OpaqueAuthenticatorService(
+          gateway: _UnusedOpaqueGateway(),
+        ),
+        oauth2Callbacks: _OAuth2Callbacks([]),
+        nativeAppleSignIn: _UnavailableAppleSignIn(),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+  return (gateway, page);
+}
+
+Future<void> _replaceSheet(WidgetTester tester, BuildContext page) async {
+  final navigator = Navigator.of(page);
+  navigator.pop();
+  unawaited(
+    navigator.push(
+      MaterialPageRoute<void>(
+        builder: (_) => const Scaffold(body: Text('Replacement page')),
+      ),
+    ),
+  );
+  await tester.pump();
+}
+
 Widget _agreementAuthApp() => MaterialApp(
   locale: const Locale('en'),
   supportedLocales: AppLocalizations.supportedLocales,
@@ -916,12 +1062,23 @@ final class _OAuth2AuthGateway implements AuthGateway {
     this.emailCodes = false,
     this.totp = false,
     this.recovery = false,
+    this.guest = false,
   });
 
   final bool passkeys;
   final bool emailCodes;
   final bool totp;
   final bool recovery;
+  final bool guest;
+  final guestResult = Completer<void>();
+  final guestRooms = <String>[];
+
+  @override
+  Future<void> createGuestSession(String roomId) async {
+    guestRooms.add(roomId);
+    await guestResult.future;
+  }
+
   final totpCodes = <String>[];
   Completer<AuthResult>? oauthResult;
   AuthResult? totpResult;
@@ -1033,7 +1190,7 @@ final class _OAuth2AuthGateway implements AuthGateway {
     passwordSignupNeedReview: false,
     enableEmailSignup: emailCodes,
     enableEmail: emailCodes,
-    enableGuest: false,
+    enableGuest: guest,
     emailSignupNeedReview: false,
     enableWebauthn: passkeys,
     webauthnRpId: '',
