@@ -2,6 +2,7 @@ import {strict as assert} from 'node:assert';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import {runInNewContext} from 'node:vm';
+import {gzipSync} from 'node:zlib';
 
 const script = readFileSync(new URL('../web/violet_reader.js', import.meta.url), 'utf8');
 const origin = 'https://watch.example';
@@ -14,6 +15,7 @@ const video = {duration: 300, currentTime: 10, buffered: {length: 0}, readyState
 
 function setup(t, alter = () => {}, flags = {}) {
   const requests = [];
+  const content = flags.bytes || movie;
   const window = {};
   let listen;
   const controller = {postMessage(data, [port]) {
@@ -25,10 +27,10 @@ function setup(t, alter = () => {}, flags = {}) {
   const fetch = async (url, init) => {
     requests.push({url, init});
     const [, a, b] = /^bytes=(\d+)-(\d*)$/.exec(init.headers.Range);
-    const start = +a, stop = b ? Math.min(movie.length, +b + 1) : movie.length;
-    const row = {body: movie.subarray(start, stop), status: 206, headers: {
+    const start = +a, stop = b ? Math.min(content.length, +b + 1) : content.length;
+    const row = {body: content.subarray(start, stop), status: 206, headers: {
       'Content-Length': String(stop - start),
-      'Content-Range': 'bytes ' + start + '-' + (stop - 1) + '/' + movie.length,
+      'Content-Range': 'bytes ' + start + '-' + (stop - 1) + '/' + content.length,
       'ETag': '"version-one"',
     }};
     await alter(row, requests.length, init.signal);
@@ -37,10 +39,13 @@ function setup(t, alter = () => {}, flags = {}) {
   runInNewContext(script, {
     window, navigator: {serviceWorker, connection: {saveData: flags.saveData}},
     location: {origin}, fetch, crypto, performance: flags.clock || performance, URL, MessageChannel,
-    AbortController, AbortSignal, clearTimeout, setTimeout,
+    AbortController, AbortSignal, clearTimeout: flags.clearTimer || clearTimeout, Date: flags.date || Date,
+    DecompressionStream: flags.index ? DecompressionStream : undefined,
+    setTimeout: flags.setTimer || ((fn, ms) => setTimeout(fn,
+      flags.fastTimeout && [1600, 3200, 4000, 8000].includes(ms) ? 25 : ms)),
   });
-  async function open(url = direct, format = 'mp4', signal) {
-    const session = await window.VioletReader.open(url, format, flags.video || video, signal);
+  async function open(url = direct, format = 'mp4', signal, options) {
+    const session = await window.VioletReader.open(url, format, flags.video || video, signal, options);
     if (session) t.after(() => session.dispose());
     return session;
   }
@@ -76,6 +81,96 @@ function setup(t, alter = () => {}, flags = {}) {
   }
   return {open, read, requests, api: window.VioletReader};
 }
+
+function indexResponse(row, stop = 36 * block) {
+  row.status = 200;
+  const filtered = Buffer.alloc(stop);
+  for (let i = 0; i < stop; ++i) {
+    const base = i - i % block;
+    const col = (i % 4) * (block / 4);
+    filtered[base + col + (i % block >> 2)] = movie[i] - (i < base + 4 ? 0 : movie[i - 4]);
+  }
+  row.body = gzipSync(filtered, {level: 2});
+  row.headers = {
+    'Content-Type': 'application/gzip',
+    'X-Violet-Index-Filter': 'delta4',
+    'X-Violet-Index-Range': 'bytes 0-' + (stop - 1) + '/' + movie.length,
+    'X-Violet-Index-Validator': '"version-one"',
+  };
+}
+
+test('signed MP4 prefix is decoded at the original offsets and never downloaded twice', async t => {
+  const stop = 36 * block;
+  const {open, read, requests} = setup(t, (row, n) => {
+    if (n === 1) indexResponse(row, stop);
+  }, {index: true});
+  const session = await open(signed);
+  assert(session);
+  assert.equal(requests[0].init.headers['X-Violet-Index'], 'gzip-delta4');
+  assert.equal(requests[0].init.headers.Range, 'bytes=0-');
+  assert.equal(session.stats().indexBytes, stop);
+  const first = await read(session, 'bytes=0-');
+  assert.equal(first.status, 206);
+  assert.equal(+first.headers['Content-Length'], movie.length);
+  assert.deepEqual(first.body, movie);
+  assert(requests.length > 1);
+  for (const {init} of requests.slice(1)) {
+    assert.equal(init.headers['X-Violet-Index'], undefined);
+    assert.ok(Number(/^bytes=(\d+)-/.exec(init.headers.Range)[1]) >= stop);
+  }
+  const authIndex = requests.length;
+  assert.deepEqual((await read(session, 'bytes=1200-1230')).body, movie.subarray(1200, 1231));
+  assert.equal(requests[authIndex].init.headers.Range, 'bytes=1200-1200');
+});
+
+test('only a capable same-origin MP4 probe opts in and old servers keep their 206', async t => {
+  for (const [url, format, index, expected] of [
+    [signed, 'mp4', true, 'gzip-delta4'], [signed, 'mp4', false, undefined],
+    [direct, 'mp4', true, undefined], [signed, 'webm', true, undefined],
+  ]) {
+    const {open, requests} = setup(t, undefined, {index});
+    const session = await open(url, format);
+    assert(session);
+    assert.equal(requests[0].init.headers['X-Violet-Index'], expected);
+    assert.equal(session.stats().indexBytes, undefined);
+  }
+});
+
+test('reject malformed or unexpected compressed initialization segments', async t => {
+  for (const alter of [
+    row => delete row.headers['X-Violet-Index-Validator'],
+    row => delete row.headers['X-Violet-Index-Filter'],
+    row => row.headers['X-Violet-Index-Filter'] = 'unknown',
+    row => row.headers['X-Violet-Index-Range'] = 'bytes 12-65535/5000000',
+    row => row.headers['X-Violet-Index-Range'] = 'bytes 0-1048577/5000000',
+    row => row.headers['X-Violet-Index-Range'] = 'bytes 0-5242879/6000000',
+    row => row.headers['X-Violet-Index-Range'] = 'bytes 0-1048575/1048576',
+    row => row.headers['Content-Encoding'] = 'gzip',
+    row => row.headers['Content-Range'] = row.headers['X-Violet-Index-Range'],
+    row => row.body = Buffer.from('broken'),
+  ]) {
+    const {open, requests} = setup(t, row => {
+      indexResponse(row);
+      alter(row);
+    }, {index: true});
+    assert.equal(await open(signed), null);
+    assert.equal(requests.length, 1);
+  }
+  const {open} = setup(t, row => indexResponse(row), {index: true});
+  assert.equal(await open(direct), null);
+});
+
+test('validator changes after a compressed index cannot splice two versions', async t => {
+  const {open, read} = setup(t, (row, n) => {
+    if (n === 1) indexResponse(row);
+    else row.headers.ETag = '"version-two"';
+  }, {index: true});
+  const session = await open(signed);
+  assert(session);
+  const request = await read(session, 'bytes=' + 60 * block + '-');
+  assert.equal(request.end, 'error');
+  assert.equal(request.body.length, 0);
+});
 
 test('only eligible file sessions use the range worker', async t => {
   const {open, requests} = setup(t);
@@ -230,6 +325,7 @@ test('only a sustained playback deficit probes a second lane and a late helper i
       let offset = 0;
       row.body = new ReadableStream({
         start(controller) {
+          signal.addEventListener('abort', () => controller.error(Error('cancelled')), {once: true});
           release = () => {
             if (offset >= bytes.length) return;
             now += mode === 'fast' ? 5 : 85;
@@ -262,4 +358,575 @@ test('only a sustained playback deficit probes a second lane and a late helper i
       assert.equal(requests.length, 2);
     }
   }
+});
+
+test('optional direct probe is block aligned and never changes the signed proxy stream', async t => {
+  for (const [url, probeBytes, range] of [
+    [direct, block, 'bytes=0-32767'],
+    [direct, block + 1, 'bytes=0-65535'],
+    [direct, 1, 'bytes=0-32767'],
+    [direct, 10e6, 'bytes=0-524287'],
+    [direct, NaN, 'bytes=0-524287'],
+    [signed, block, 'bytes=0-'],
+  ]) {
+    const {open, requests} = setup(t);
+    const failures = [];
+    const session = await open(url, 'mp4', undefined, {probeBytes, onFailure: code => failures.push(code)});
+    assert(session);
+    assert.equal(requests[0].init.headers.Range, range);
+    session.dispose();
+    assert.deepEqual(failures, []);
+  }
+});
+
+test('failure callback reports only fixed codes once, without provider data', async t => {
+  for (const [expected, alter] of [
+    ['range-hidden', row => { delete row.headers['Content-Range']; }],
+    ['invalid-range', row => { row.headers['Content-Range'] = signed; }],
+    ['denied', row => { row.status = 403; }],
+    ['busy', row => { row.status = 429; }],
+    ['busy', row => { row.status = 503; }],
+    ['network', () => { throw Error(direct); }],
+  ]) {
+    const {open, requests} = setup(t, alter);
+    const failures = [];
+    const options = {onFailure(code) { failures.push(code); throw Error('consumer unavailable'); }};
+    assert.equal(await open(direct, 'mp4', undefined, options), null);
+    assert.deepEqual(failures, [expected]);
+    assert.equal(await open(direct, 'mp4', undefined, options), null);
+    assert.deepEqual(failures, [expected, 'cooldown']);
+    assert.equal(requests.length, 1);
+  }
+  for (const [url, expected] of [[signed.replace('4102444800', '1'), 'expired'], [direct + '#t=0', 'unsupported']]) {
+    const {open, requests} = setup(t);
+    const failures = [];
+    assert.equal(await open(url, 'mp4', undefined, {onFailure: code => failures.push(code)}), null);
+    assert.deepEqual(failures, [expected]);
+    assert.equal(requests.length, 0);
+  }
+});
+
+function untilAborted(signal) {
+  return new Promise((_, reject) => signal.addEventListener('abort', () => reject(Error(signed)), {once: true}));
+}
+
+test('probe and playback timeouts are distinct, a cancelled open is silent', async t => {
+  for (const [phase, expected] of [['probe', 'probe-timeout'], ['media', 'range-timeout'], ['cancel', null]]) {
+    const controller = new AbortController();
+    const failures = [];
+    const {open, read} = setup(t, (_, n, signal) => {
+      if (phase === 'media' && n === 1) return;
+      const pending = untilAborted(signal);
+      if (phase === 'cancel') controller.abort();
+      return pending;
+    }, {fastTimeout: true});
+    const session = await open(direct, 'mp4', controller.signal, {onFailure: code => failures.push(code)});
+    if (phase === 'media') {
+      assert.equal((await read(session, 'bytes=2000000-2000003')).end, 'error');
+    } else {
+      assert.equal(session, null);
+    }
+    assert.deepEqual(failures, expected ? [expected] : []);
+  }
+});
+
+test('disposing a cached rewind releases its pending permission check without reporting an error', async t => {
+  const pending = Promise.withResolvers();
+  const failures = [];
+  const {open, read} = setup(t, (_, n, signal) => {
+    if (n === 1) return;
+    pending.resolve(signal);
+    return untilAborted(signal);
+  });
+  const session = await open(signed, 'mp4', undefined, {onFailure: code => failures.push(code)});
+  assert.equal((await read(session, 'bytes=0-1')).body.length, 2);
+  const result = read(session, 'bytes=0-1');
+  const signal = await pending.promise;
+  session.dispose();
+  assert.equal((await result).end, 'error');
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(failures, []);
+});
+
+test('one stalled signed seek resumes at the same offset without reloading the MP4 header', async t => {
+  for (const scenario of ['recovered', 'twice', 'denied', 'changed', 'busy', 'truncated']) {
+    const failures = [];
+    const {open, read, requests} = setup(t, (row, n, signal) => {
+      if (n === 2 || (scenario === 'twice' && n === 4)) return untilAborted(signal);
+      if (n !== 3) return;
+      if (scenario === 'denied') row.status = 403;
+      if (scenario === 'changed') row.headers.ETag = '"new-version"';
+      if (scenario === 'busy') row.status = 429;
+      if (scenario === 'truncated') row.body = row.body.subarray(0, 19);
+    }, {fastTimeout: true});
+    const session = await open(signed, 'mp4', undefined, {onFailure: code => failures.push(code)});
+    const first = 40 * block, next = first + 8 * block;
+    const result = await read(session, 'bytes=' + (first + 23) + '-');
+    assert.deepEqual(requests.map(r => r.init.headers.Range), [
+      'bytes=0-', 'bytes=' + first + '-', 'bytes=' + first + '-' + (next - 1),
+      ...(['twice', 'recovered'].includes(scenario) ? ['bytes=' + next + '-'] : []),
+    ], scenario);
+    assert(requests[1].init.signal.aborted);
+    if (scenario === 'recovered') {
+      assert.equal(result.end, 'end');
+      assert.deepEqual(result.body, movie.subarray(first + 23));
+      assert.deepEqual(failures, []);
+    } else {
+      assert.equal(result.end, 'error');
+      const expected = {twice: 'range-timeout', denied: 'denied', busy: 'busy'};
+      assert.deepEqual(failures, [expected[scenario] || 'invalid-range']);
+      if (scenario !== 'twice') assert.equal(result.body.length, 0);
+    }
+  }
+});
+
+// Supply one full block per worker pull so tests exercise backpressure and
+// measurement time without depending on OS timer precision.
+function steppedInput(bytes, signal, step) {
+  let offset = 0, release;
+  const body = new ReadableStream({
+    start(controller) {
+      signal.addEventListener('abort', () => controller.error(Error('cancelled')), {once: true});
+      release = () => {
+        if (offset >= bytes.length) return;
+        step(offset);
+        controller.enqueue(bytes.subarray(offset, offset + block));
+        offset += block;
+        if (offset >= bytes.length) controller.close();
+      };
+      release();
+    },
+    cancel() { release = null; },
+  });
+  let primed = true;
+  return {body, advance: () => {
+    if (!primed) release?.();
+    primed = false;
+  }};
+}
+
+test('large front indexes use disjoint reads, without weakening version and access checks', async t => {
+  for (const url of [signed, direct]) {
+    for (const mode of ['slow', 'fast', 'unknown', 'paused', 'late', 'denied', 'changed']) {
+      if (url === direct && mode === 'late') continue;
+      const bytes = Buffer.from(movie);
+      bytes.writeUInt32BE(32, 0);
+      bytes.write('ftyp', 4);
+      bytes.writeUInt32BE(64 * block - 32, 32);
+      bytes.write(mode === 'unknown' ? 'mdat' : 'moov', 36);
+      let now = 100, stream;
+      const {open, read, requests} = setup(t, (row, n, signal) => {
+        if (n === 1) {
+          stream = steppedInput(row.body, signal, () => { now += mode === 'fast' ? 2 : 50; });
+          row.body = stream.body;
+        } else if (n === 2) {
+          if (mode === 'late') return untilAborted(signal);
+          if (mode === 'denied') row.status = 403;
+          if (mode === 'changed') row.headers.ETag = '"different"';
+        }
+      }, {bytes, clock: {now: () => now}, advance: () => stream?.advance(),
+        video: {...video, duration: 0, readyState: 0, paused: mode === 'paused'}});
+      const session = await open(url);
+      const result = await read(session, 'bytes=0-');
+      if (mode === 'denied' || mode === 'changed') {
+        assert.equal(result.end, 'error', mode);
+        assert.equal(session.stats().cachedBlocks, 0);
+        assert(result.body.length < 16 * block + 1);
+        continue;
+      }
+      assert.deepEqual(result.body, bytes);
+      assert.equal(session.stats().peak, ['slow', 'late'].includes(mode) ? 2 : 1, mode);
+      if (mode === 'late') assert(requests[1].init.signal.aborted);
+      if (mode === 'slow') {
+        const ranges = requests.map(r => r.init.headers.Range);
+        if (url === signed) {
+          assert.match(ranges[1], /^bytes=\d+-$/);
+          assert.equal(ranges[2], 'bytes=' + 68 * block + '-');
+        } else {
+          assert.equal(ranges[1], 'bytes=' + 16 * block + '-' + (40 * block - 1));
+          assert.equal(ranges[2], 'bytes=' + 40 * block + '-' + (68 * block - 1));
+        }
+      }
+    }
+  }
+});
+
+test('a fast but insufficient lane leaves enough time to measure a high latency helper', async t => {
+  let now = 100, stream, position, split;
+  const first = 24;
+  const {open, read} = setup(t, (row, n, signal) => {
+    if (n === 2) {
+      stream = steppedInput(row.body, signal, offset => {
+        now += offset === 0 ? 250 : 40;
+        position = first + offset / block + 1;
+      });
+      row.body = stream.body;
+    }
+    if (n === 3) {
+      split = +row.headers['Content-Range'].match(/^bytes (\d+)-/)[1] / block - position;
+      return untilAborted(signal);
+    }
+  }, {clock: {now: () => now}, advance: () => stream?.advance(),
+    video: {...video, duration: 4, playbackRate: 1.5}});
+  const session = await open(signed);
+  const result = await read(session, 'bytes=' + first * block + '-');
+  assert.deepEqual(result.body, movie.subarray(first * block));
+  assert(split * 40 >= 450 && split <= 24, 'split after ' + split + ' blocks');
+  assert.equal(session.stats().parallel, 'shared');
+});
+
+// Simulate the navigation information available before and after a worker claims the page.
+function timings(protocol = 'h2', resources = []) {
+  return {now: () => performance.now(), getEntriesByType: type =>
+    type === 'navigation' ? [{nextHopProtocol: protocol}] : resources};
+}
+
+test('only confirmed same-origin HTTP/2 uses finite proxy windows', async t => {
+  const api = nextHopProtocol => ({name: origin + '/api/public/time', nextHopProtocol});
+  const offsite = {name: origin + '.invalid/api/foo', nextHopProtocol: 'h2'};
+  for (const [clock, bounded] of [
+    [timings(), true], [timings('http/1.1'), false], [timings(''), false],
+    [timings('', [api('h2'), api(''), offsite]), true],
+    [timings('h2', [api('h2'), api('http/1.1')]), false],
+    [timings('', [offsite]), false], [timings('h3'), false],
+  ]) {
+    const {open, read, requests} = setup(t, (row, n) => {
+      if (n === 1) indexResponse(row);
+    }, {clock, index: true});
+    const session = await open(signed);
+    const first = 42 * block;
+    const result = await read(session, 'bytes=' + (first + 23) + '-');
+    assert.deepEqual(result.body, movie.subarray(first + 23));
+    const prefix = 'bytes=' + first + '-';
+    assert.equal(requests[1].init.headers.Range, prefix + (bounded ? 72 * block - 1 : ''));
+    if (!bounded) continue;
+    const spans = requests.slice(1).map(r => r.init.headers.Range);
+    assert.deepEqual(spans, [
+      prefix + (72 * block - 1),
+      'bytes=' + 72 * block + '-' + (104 * block - 1),
+      'bytes=' + 104 * block + '-' + (116 * block - 1),
+    ]);
+    assert(session.stats().peak <= 2);
+    // A nonzero seek can cancel the still decoding prefix after the first block.
+    const prefixBytes = session.stats().bytes - (movie.length - first);
+    assert(prefixBytes >= block && prefixBytes <= 36 * block);
+  }
+});
+
+test('HTTP/2 with a legacy 206 probe does not start a second open index transfer', async t => {
+  const bytes = Buffer.from(movie);
+  bytes.writeUInt32BE(32, 0);
+  bytes.write('ftyp', 4);
+  bytes.writeUInt32BE(64 * block - 32, 32);
+  bytes.write('moov', 36);
+  let now = 0, stream;
+  const {open, read, requests} = setup(t, (row, n, signal) => {
+    if (n !== 1) return;
+    stream = steppedInput(row.body, signal, () => { now += 50; });
+    row.body = stream.body;
+  }, {index: true, bytes, clock: {...timings(), now: () => now}, advance: () => stream?.advance(),
+    video: {...video, duration: 0, readyState: 0}});
+  const session = await open(signed);
+  const result = await read(session, 'bytes=0-');
+  assert.deepEqual(result.body, bytes);
+  assert.deepEqual(requests.map(r => r.init.headers.Range), ['bytes=0-']);
+});
+
+test('HTTP/2 waits for the first body before prefetch and does not restart a queued seek', async t => {
+  for (const mode of ['timeout', 'cancel', 'expired']) {
+    let now = Date.now();
+    const signal = new AbortController();
+    const pending = Promise.withResolvers(), failures = [];
+    const {open, read, requests} = setup(t, (row, n, input) => {
+      if (n === 1) return indexResponse(row);
+      if (mode === 'expired') { now = 4102444800000; return; }
+      pending.resolve();
+      return untilAborted(input);
+    }, {index: true, clock: timings(), date: {now: () => now}, fastTimeout: true});
+    const session = await open(signed, 'mp4', signal.signal, {onFailure: code => failures.push(code)});
+    const result = read(session, 'bytes=' + 42 * block + '-');
+    if (mode === 'cancel') {
+      await pending.promise;
+      signal.abort();
+    }
+    const reply = await result;
+    assert.equal(reply.end, 'error', mode);
+    assert.equal(reply.body.length, 0, mode);
+    assert.equal(requests.length, 2, mode);
+    assert.deepEqual(failures, mode === 'cancel' ? [] : [mode === 'timeout' ? 'range-timeout' : 'expired']);
+  }
+});
+
+test('HTTP/2 stops both windows on authorization, validator or throttling failures', async t => {
+  for (const [mode, expected] of [
+    ['denied', 'denied'], ['changed', 'invalid-range'], ['throttled', 'busy'],
+    ['retryAfter', 'busy'], ['badLength', 'invalid-range'],
+  ]) {
+    const failures = [];
+    let stream, progress = 0;
+    const {open, read, requests} = setup(t, (row, n, signal) => {
+      if (n === 1) return indexResponse(row);
+      if (n === 2) {
+        stream = steppedInput(row.body, signal, offset => { progress = offset + block; });
+        row.body = stream.body;
+        return;
+      }
+      if (mode === 'denied') row.status = 403;
+      if (mode === 'changed') row.headers.ETag = '"other"';
+      if (mode === 'throttled') row.status = 429;
+      if (mode === 'retryAfter') { row.status = 503; row.headers['Retry-After'] = '6'; }
+      if (mode === 'badLength') row.headers['Content-Length'] = '13';
+    }, {index: true, clock: timings(), advance: () => stream?.advance()});
+    const session = await open(signed, 'mp4', undefined, {onFailure: code => failures.push(code)});
+    const result = await read(session, 'bytes=' + 42 * block + '-');
+    assert.equal(result.end, 'error', mode);
+    assert.equal(requests.length, 3);
+    assert(progress >= 6 * block && progress < 30 * block);
+    assert(requests[1].init.signal.aborted);
+    assert.deepEqual(failures, [expected]);
+    assert.equal(session.stats().cachedBlocks, 0);
+    assert.equal(session.stats().peak, 2);
+    assert(result.body.length < 30 * block);
+  }
+});
+
+test('HTTP/2 checks membership again even when all rewind bytes are cached', async t => {
+  let revoked = false;
+  const failures = [];
+  const {open, read, requests} = setup(t, (row, n) => {
+    if (n === 1) return indexResponse(row);
+    if (revoked) row.status = 403;
+  }, {clock: timings(), index: true});
+  const session = await open(signed, 'mp4', undefined, {onFailure: code => failures.push(code)});
+  const start = 42 * block;
+  assert.deepEqual((await read(session, 'bytes=' + start + '-')).body, movie.subarray(start));
+  revoked = true;
+  const result = await read(session, 'bytes=' + start + '-' + (start + 100));
+  assert.equal(requests.at(-1).init.headers.Range, 'bytes=' + start + '-' + start);
+  assert.equal(result.body.length, 0);
+  assert.equal(result.end, 'error');
+  assert.deepEqual(failures, ['denied']);
+});
+
+test('a worker-controlled page can learn HTTP/2 after the index probe', async t => {
+  const resources = [];
+  const {open, read, requests} = setup(t, (row, n) => {
+    if (n === 1) indexResponse(row);
+  }, {clock: timings('', resources), index: true});
+  const session = await open(signed);
+  resources.push({name: signed, transferSize: 300, nextHopProtocol: 'h2'});
+  const result = await read(session, 'bytes=' + 42 * block + '-');
+  assert.deepEqual(result.body, movie.subarray(42 * block));
+  assert.equal(requests[1].init.headers.Range, 'bytes=' + 42 * block + '-' + (72 * block - 1));
+});
+
+test('denial on a cached HTTP/2 rewind closes the other pending media transfer', async t => {
+  const pending = Promise.withResolvers();
+  const failures = [];
+  const {open, read, requests} = setup(t, (row, n, signal) => {
+    if (n === 1) return indexResponse(row);
+    if (n === 2) {
+      pending.resolve(signal);
+      return untilAborted(signal);
+    }
+    row.status = 403;
+  }, {clock: timings(), index: true});
+  const session = await open(signed, 'mp4', undefined, {onFailure: code => failures.push(code)});
+  assert.deepEqual((await read(session, 'bytes=0-31')).body, movie.subarray(0, 32));
+  const current = read(session, 'bytes=' + 42 * block + '-');
+  const signal = await pending.promise;
+  const back = await read(session, 'bytes=0-31');
+  assert.equal(back.end, 'error');
+  assert.equal(back.body.length, 0);
+  assert.equal(requests.at(-1).init.headers.Range, 'bytes=0-0');
+  assert.equal(signal.aborted, true);
+  assert.equal((await current).end, 'error');
+  assert.equal(session.stats().cachedBlocks, 0);
+  assert.deepEqual(failures, ['denied']);
+});
+
+test('streaming hints only apply to authorized, aligned proxy MP4 windows', async t => {
+  for (const [url, format, protocol, expected] of [
+    [signed, 'mp4', 'h2', true], [signed, 'm4v', 'h2', true],
+    [signed, 'mp4', 'http/1.1', false], [signed, 'webm', 'h2', false],
+    [direct, 'mp4', 'h2', false],
+  ]) {
+    const {open, read, requests} = setup(t, undefined, {clock: timings(protocol)});
+    const session = await open(url, format);
+    const first = 42 * block;
+    assert.deepEqual((await read(session, 'bytes=' + first + '-')).body, movie.subarray(first));
+    assert.equal(requests[0].init.headers['X-Violet-Window'], undefined);
+    const hints = requests.filter(r => r.init.headers['X-Violet-Window'] !== undefined);
+    assert.equal(hints.length > 0, expected);
+    for (const {url, init} of hints) {
+      assert.equal(url, signed);
+      assert.equal(init.headers['X-Violet-Window'], 'stream');
+      const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(init.headers.Range);
+      assert.equal((+end + 1) % (4 * block), 0);
+      assert(+end < movie.length && +end + 1 - start <= 32 * block);
+    }
+    if (expected) {
+      await read(session, 'bytes=' + first + '-' + (first + 31));
+      assert.equal(requests.at(-1).init.headers['X-Violet-Window'], undefined);
+    }
+  }
+});
+
+test('an interrupted validated HTTP/2 window resumes once at its first incomplete block', async t => {
+  const first = 42 * block, stop = 72 * block;
+  for (const mode of ['reset', 'short', 'twice', 'denied', 'changed', 'busy', 'retryAfter',
+    'expired', 'cancel', 'missing', 'weak', 'badRange', 'unavailable']) {
+    const failures = [];
+    const abort = new AbortController();
+    let now = Date.now();
+    const {open, read, requests} = setup(t, (row, n) => {
+      if (mode === 'missing') delete row.headers.ETag;
+      if (mode === 'weak') row.headers.ETag = 'W/"weak"';
+      if (n === 2) {
+        if (mode === 'badRange') { row.headers['Content-Range'] = 'bytes 2-8/9'; return; }
+        if (mode === 'unavailable') { row.status = 403; return; }
+        const bytes = Buffer.from(row.body.subarray(0, 3 * block + 117));
+        bytes.fill(255, 3 * block); // Corrupt the incomplete block on purpose.
+        let sent = false;
+        row.body = new ReadableStream({
+          pull(controller) {
+            if (!sent) { sent = true; controller.enqueue(bytes); return; }
+            if (mode === 'expired') now = 4102444800000;
+            if (mode === 'cancel') abort.abort();
+            if (mode === 'short') controller.close();
+            else controller.error(new TypeError('interrupted'));
+          },
+        }, {highWaterMark: 0});
+      }
+      if (n === 3) {
+        if (mode === 'twice') row.body = row.body.subarray(0, 13);
+        if (mode === 'denied') row.status = 403;
+        if (mode === 'changed') row.headers.ETag = '"other"';
+        if (mode === 'busy') row.status = 429;
+        if (mode === 'retryAfter') { row.status = 503; row.headers['Retry-After'] = '6'; }
+      }
+    }, {clock: timings(), date: {now: () => now}});
+    const session = await open(signed, 'mp4', abort.signal, {onFailure: code => failures.push(code)});
+    const result = await read(session, 'bytes=' + (first + 17) + '-');
+    const retried = !['expired', 'cancel', 'missing', 'weak', 'badRange', 'unavailable'].includes(mode);
+    assert.equal(requests[1].init.headers['X-Violet-Window'],
+      ['missing', 'weak'].includes(mode) ? undefined : 'stream', mode);
+    if (retried) {
+      assert.equal(requests[2].init.headers.Range, 'bytes=' + (first + 3 * block) + '-' + (stop - 1));
+      assert.equal(requests[2].init.headers['X-Violet-Window'], undefined);
+    }
+    if (mode === 'reset' || mode === 'short') {
+      assert.equal(result.end, 'end');
+      assert.deepEqual(result.body, movie.subarray(first + 17));
+      assert.deepEqual(failures, []);
+    } else {
+      assert.equal(result.end, 'error', mode);
+      assert.equal(requests.length, retried ? 3 : 2, mode);
+      const codes = {denied: 'denied', busy: 'busy', retryAfter: 'busy', expired: 'expired',
+        missing: 'network', weak: 'network', unavailable: 'denied'};
+      assert.deepEqual(failures, mode === 'cancel' ? [] : [codes[mode] || 'invalid-range'], mode);
+      assert(result.body.length <= 3 * block);
+    }
+  }
+});
+
+test('only signed HTTP/2 MP4 startup gets the longer header budget', async t => {
+  for (const [url, format, protocol, expected] of [
+    [signed, 'mp4', 'h2', 3200], [signed, 'm4v', 'h2', 3200],
+    [signed, 'mp4', 'http/1.1', 1600], [signed, 'mp4', '', 1600],
+    [signed, 'webm', 'h2', 1600], [direct, 'mp4', 'h2', 1600],
+  ]) {
+    const timers = [], failures = [];
+    const {open, requests} = setup(t, (_, n, signal) => untilAborted(signal), {
+      index: true, clock: timings(protocol),
+      setTimer: (fn, ms) => {
+        if (ms === 250) return setTimeout(fn, ms);
+        timers.push(ms);
+        return setTimeout(fn, 0);
+      },
+    });
+    assert.equal(await open(url, format, undefined, {onFailure: x => failures.push(x)}), null);
+    assert.equal(requests.length, 1);
+    assert.deepEqual(timers, [expected]);
+    assert.deepEqual(failures, ['probe-timeout']);
+  }
+});
+
+test('a partial first block cannot restart the HTTP/2 probe budget', async t => {
+  for (const delay of [300, 3000, 3300]) {
+    const timers = [], failures = [];
+    let now = 0;
+    const {open, requests} = setup(t, (row, n, signal) => {
+      now = delay;
+      row.body = new ReadableStream({start(controller) {
+        controller.enqueue(movie.subarray(0, 9));
+        signal.addEventListener('abort', () => controller.error(Error('cancelled')), {once: true});
+      }});
+    }, {
+      clock: {...timings(), now: () => now},
+      setTimer: (fn, ms) => {
+        if (ms === 250) return setTimeout(fn, ms);
+        timers.push(ms);
+        return setTimeout(fn, ms === 3200 ? ms : 0);
+      },
+    });
+    assert.equal(await open(signed, 'mp4', undefined, {onFailure: x => failures.push(x)}), null);
+    assert.equal(requests.length, 1);
+    assert(requests[0].init.signal.aborted);
+    const left = Math.min(1600, 3200 - delay);
+    assert.deepEqual(timers, left > 0 ? [3200, left, left] : [3200]);
+    assert.deepEqual(failures, ['probe-timeout']);
+  }
+});
+
+test('slow HTTP/2 playback postpones the next range without losing bytes', async t => {
+  for (const delay of [10, 900]) {
+    let now = 0, stream, count = 0, prefetched;
+    const {open, read} = setup(t, (row, n, signal) => {
+      if (n === 1) return indexResponse(row);
+      if (n === 2) {
+        stream = steppedInput(row.body, signal, () => { now += delay; count++; });
+        row.body = stream.body;
+      }
+      if (n === 3) prefetched = count;
+    }, {index: true, clock: {...timings(), now: () => now}, advance: () => stream?.advance()});
+    const session = await open(signed);
+    const result = await read(session, 'bytes=' + 42 * block + '-');
+    assert.deepEqual(result.body, movie.subarray(42 * block));
+    assert(prefetched < 30 && (delay === 10 ? prefetched <= 8 : prefetched >= 24), String(prefetched));
+    assert.equal(session.stats().peak, 2);
+  }
+});
+
+test('a contiguous HTTP/2 prefetch survives a slowdown only while the first range progresses', async t => {
+  let now = 0, stream, started, done;
+  const timers = new Map(), gate = Promise.withResolvers();
+  const {open, read} = setup(t, (row, n, signal) => {
+    if (n === 1) return indexResponse(row);
+    if (n === 2) {
+      stream = steppedInput(row.body, signal, offset => {
+        now += offset < 10 * block ? 10 : 900;
+        for (const [fn, end] of timers) if (now >= end) fn();
+        if (offset + block === 30 * block) { done = now; gate.resolve(); }
+      });
+      row.body = stream.body;
+    }
+    if (n === 3) {
+      started = now;
+      return Promise.race([gate.promise, untilAborted(signal)]);
+    }
+  }, {
+    index: true, clock: {...timings(), now: () => now}, advance: () => stream?.advance(),
+    setTimer: (fn, ms) => {
+      if (ms !== 8000) return setTimeout(fn, ms);
+      timers.set(fn, now + ms);
+      return fn;
+    },
+    clearTimer: handle => { if (!timers.delete(handle)) clearTimeout(handle); },
+  });
+  const session = await open(signed);
+  const result = await read(session, 'bytes=' + 42 * block + '-');
+  assert.deepEqual(result.body, movie.subarray(42 * block));
+  assert(done - started > 8000);
+  assert.equal(timers.size, 0);
 });

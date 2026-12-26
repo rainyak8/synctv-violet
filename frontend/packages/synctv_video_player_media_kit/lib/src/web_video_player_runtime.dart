@@ -125,6 +125,7 @@ class WebVideoPlayerRuntime
   web.AbortController? _readerAbort;
   JSObject? _reader;
   String? _nativeRetry;
+  bool _readerRejected = false;
   WebPlaybackEngine? _engineKind;
   bool _mkvHls = false;
   void Function()? _onAdaptiveSeek;
@@ -269,6 +270,15 @@ class WebVideoPlayerRuntime
           ? await _openReader(resolvedUri, format, generation)
           : null;
       if (!_isCurrentMediaGeneration(generation)) return;
+      if (_readerRejected) {
+        // A rejected grant cannot be repaired by opening the same URL
+        // again in a video element. Let the room resolve its fallback.
+        reportOpenError(
+          PlatformException(code: 'media_access_denied'),
+          StackTrace.current,
+        );
+        return;
+      }
       if (local != null) _nativeRetry = '$resolvedUri$fragment';
       _openNative('${local ?? resolvedUri}$fragment');
     }
@@ -341,17 +351,40 @@ class WebVideoPlayerRuntime
     if (api == null) return null;
     final abort = web.AbortController();
     _readerAbort = abort;
+    final options = JSObject()
+      ..setProperty(
+        'onFailure'.toJS,
+        ((JSString reason) {
+          if (!_isCurrentMediaGeneration(generation) || abort.signal.aborted) {
+            return;
+          }
+          if (reason.toDart == 'denied' || reason.toDart == 'expired') {
+            _readerRejected = true;
+            _nativeRetry = null;
+          }
+        }).toJS,
+      );
+    final isProxyIndex =
+        _directMonitor == null &&
+        (format == 'mp4' || format == 'm4v') &&
+        source.startsWith(
+          '${web.window.location.origin}/api/playback-providers/',
+        );
     try {
       final session = await api
-          .callMethod<JSPromise<JSObject?>>(
-            'open'.toJS,
+          .callMethodVarArgs<JSPromise<JSObject?>>('open'.toJS, [
             source.toJS,
             format.toJS,
             _video,
             abort.signal,
-          )
+            options,
+          ])
           .toDart
-          .timeout(const Duration(seconds: 2));
+          .timeout(
+            isProxyIndex
+                ? const Duration(milliseconds: 3700)
+                : const Duration(seconds: 2),
+          );
       if (session == null || !_isCurrentMediaGeneration(generation)) {
         abort.abort();
         return null;
@@ -374,6 +407,7 @@ class WebVideoPlayerRuntime
   void _releaseReader({bool failed = false}) {
     final session = _reader;
     _reader = null;
+    _readerRejected = false;
     _nativeRetry = null;
     try {
       session?.callMethod<JSAny?>((failed ? 'failed' : 'dispose').toJS);
@@ -1176,6 +1210,14 @@ class WebVideoPlayerRuntime
       _video.onCanPlay.listen((event) {
         _notifyInitialized(event);
         _setBuffering(false);
+        // A paused startup can finish between throttled progress events.
+        // It has no playing event to publish the newly playable fragment.
+        if (_engineKind == WebPlaybackEngine.progressive &&
+            _video.paused &&
+            !_video.seeking &&
+            _video.readyState >= 2) {
+          _sendBufferingRanges();
+        }
       }),
       _video.onCanPlayThrough.listen((_) => _setBuffering(false)),
       _video.onPlaying.listen((_) {

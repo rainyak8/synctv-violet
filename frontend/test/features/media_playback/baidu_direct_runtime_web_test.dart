@@ -129,6 +129,67 @@ void main() {
     );
   }
 
+  for (final reason in ['denied', 'expired', 'range-hidden', 'network']) {
+    test('reader failure $reason only blocks a rejected grant', () async {
+      final api = JSObject();
+      final original = globalContext.getProperty<JSAny?>('VioletReader'.toJS);
+      final runtime = WebVideoPlayerRuntime(++id);
+      final video = web.document.getElementById(
+        'synctv-video-element-$id',
+      ) as web.HTMLVideoElement;
+      _set(video, 'src', '');
+      final errors = <PlatformException>[];
+      final sub = runtime.events.listen(
+        (_) {},
+        onError: (Object e) {
+          errors.add(e as PlatformException);
+        },
+      );
+      JSObject? previous;
+      api.setProperty(
+        'open'.toJS,
+        ((
+              JSString source,
+              JSString format,
+              web.HTMLVideoElement element,
+              web.AbortSignal signal,
+              JSObject options,
+            ) {
+              if (previous == null) {
+                options.callMethod<JSAny?>('onFailure'.toJS, reason.toJS);
+              } else {
+                // A delayed response from the previous grant cannot reject the next.
+                previous!.callMethod<JSAny?>('onFailure'.toJS, 'denied'.toJS);
+              }
+              previous = options;
+              return Future<JSObject?>.value(null).toJS;
+            })
+            .toJS,
+      );
+      globalContext.setProperty('VioletReader'.toJS, api);
+      try {
+        await runtime.open(mp4);
+        await Future<void>.delayed(Duration.zero);
+        if (reason == 'denied' || reason == 'expired') {
+          expect(video.src, isEmpty);
+          expect(errors.single.code, 'media_access_denied');
+          expect(errors.single.message, isNot(contains('sign=')));
+        } else {
+          expect(video.src, url);
+          expect(errors, isEmpty);
+        }
+        await runtime.open(
+          Media('$url&new=1', extras: const {'formatHint': 'mp4'}),
+        );
+        expect(video.src, '$url&new=1');
+      } finally {
+        globalContext.setProperty('VioletReader'.toJS, original);
+        await sub.cancel();
+        await runtime.dispose();
+      }
+    });
+  }
+
   test(
     'direct fragments preserve the signed URL and ignore unsafe hints',
     () async {

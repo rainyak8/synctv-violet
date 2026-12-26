@@ -13,7 +13,14 @@
   const worker = navigator.serviceWorker;
   const cooling = new Map();
   let last = {mode: 'native', reason: 'idle'};
-  class ProxyBusy extends Error {}
+  // Only codes created here may cross into the player. Browser exceptions
+  // and upstream responses may contain a signed URL.
+  class ReaderError extends Error {}
+  class ProxyBusy extends ReaderError {}
+
+  function reason(error) {
+    return error instanceof ReaderError ? error.message : 'network';
+  }
 
   function supported(controller) {
     return new Promise(resolve => {
@@ -52,8 +59,49 @@
     return [a, m[2] ? Math.min(b + 1, size) : size];
   }
 
+  // Recognize only a conventional front index (ftyp, then moov). A tail
+  // index, extended size or unfamiliar layout stays with the native demuxer.
+  function frontIndex(block, size) {
+    if (block.length !== BLOCK) return 0;
+    const view = new DataView(block.buffer, block.byteOffset, block.length);
+    const offset = view.getUint32(0);
+    if (offset < 16 || offset > 4096 || view.getUint32(4) !== 0x66747970 ||
+        view.getUint32(offset + 4) !== 0x6d6f6f76) return 0;
+    const end = offset + view.getUint32(offset);
+    return end >= MiB && end <= 8 * MiB && end < size ? Math.ceil(end / BLOCK) : 0;
+  }
+
+  // Undo the byte-wise differences and four columns of one index block.
+  // Each block resets independently, including the first samples after moov.
+  function restoreIndexBlock(input) {
+    const block = new Uint8Array(BLOCK);
+    for (let lane = 0; lane < 4; ++lane) {
+      let value = 0, column = lane * (BLOCK / 4);
+      for (let i = lane; i < BLOCK; i += 4) {
+        value = (value + input[column++]) & 255;
+        block[i] = value;
+      }
+    }
+    return block;
+  }
+
+  // The worker can hide the navigation protocol. Prefer a recent, completed
+  // request to our API. Do not infer a transport from a provider or a cache hit.
+  function sameOriginH2() {
+    const resources = performance.getEntriesByType?.('resource') || [];
+    for (let i = resources.length - 1; i >= 0; --i) {
+      const entry = resources[i];
+      if (entry.nextHopProtocol && entry.transferSize !== 0 && entry.name.startsWith(location.origin + '/api/')) {
+        return entry.nextHopProtocol === 'h2';
+      }
+    }
+    const protocol = performance.getEntriesByType?.('navigation')?.[0]?.nextHopProtocol;
+    return protocol ? protocol === 'h2' : null;
+  }
+
   class Reader {
-    constructor(source, format, video) {
+    constructor(source, format, video, report) {
+      this.report = report;
       this.source = source;
       this.video = video;
       this.mime = MIME.get(format);
@@ -62,6 +110,7 @@
       // its stream again makes the server assemble each bounded Range before
       // releasing any bytes, including the keyframe after a seek.
       this.proxyStream = this.local && (format === 'mp4' || format === 'm4v');
+      this.h2 = this.proxyStream && sameOriginH2();
       this.expiry = this.local ? Number(source.searchParams.get('exp')) * 1000 : 0;
       this.id = Array.from(crypto.getRandomValues(new Uint8Array(16)),
         n => n.toString(16).padStart(2, '0')).join('');
@@ -73,7 +122,7 @@
       this.size = 0;
       this.rate = 0;
       this.solo = 0;
-      this.parallel = 'testing';
+      this.parallel = this.h2 ? 'shared' : 'testing';
       this.metrics = {requests: 0, bytes: 0, delivered: 0, reused: 0, cancelled: 0, peak: 0};
       this.advance();
     }
@@ -105,23 +154,49 @@
     }
 
     check() {
-      if (this.closed || (this.expiry && Date.now() >= this.expiry)) throw Error('expired');
+      if (this.closed || (this.expiry && Date.now() >= this.expiry)) throw new ReaderError('expired');
     }
 
     // A simple single Range works without custom provider headers. An opaque
     // response, a redirect or an inaccessible Content-Range is not sufficient.
-    async request(start, end, signal, continuous = false) {
+    async request(start, end, signal, continuous = false, indexJob = null, windowed = false) {
       this.check();
       this.metrics.requests++;
       const res = await fetch(this.source.href, {
         signal, mode: 'cors', credentials: 'omit', redirect: 'error',
         referrerPolicy: 'no-referrer', cache: 'no-store',
-        headers: {Range: 'bytes=' + start + '-' + (continuous ? '' : end - 1)},
+        headers: {
+          Range: 'bytes=' + start + '-' + (continuous ? '' : end - 1),
+          ...(indexJob && {'X-Violet-Index': 'gzip-delta4'}),
+          ...(windowed && {'X-Violet-Window': 'stream'}),
+        },
       });
       const h = res.headers;
       if ([502, 503, 504].includes(res.status) && !h.has('retry-after')) {
         res.body?.cancel().catch(() => {});
-        throw new ProxyBusy();
+        throw new ProxyBusy('busy');
+      }
+      // Only an explicitly requested, signed same-origin index can replace
+      // the open probe. Other servers keep returning their ordinary 206.
+      if (indexJob && res.status === 200 && h.get('content-type') === 'application/gzip') {
+        const range = /^bytes 0-(\d+)\/(\d+)$/.exec(h.get('x-violet-index-range') || '');
+        const stop = Number(range?.[1]) + 1, total = Number(range?.[2]);
+        const validator = h.get('x-violet-index-validator');
+        if (!res.body || !validator || h.get('x-violet-index-filter') !== 'delta4' ||
+            h.has('content-range') || h.has('content-encoding') ||
+            !Number.isSafeInteger(total) || stop >= total || stop < 12 * BLOCK ||
+            stop > 4 * MiB || stop % BLOCK !== 0) {
+          res.body?.cancel().catch(() => {});
+          throw new ReaderError('invalid-range');
+        }
+        this.size = total;
+        this.validator = validator;
+        indexJob.limit = stop / BLOCK;
+        indexJob.index = true;
+        indexJob.delta4 = true;
+        indexJob.prefix = false;
+        this.metrics.indexBytes = stop;
+        return res.body.pipeThrough(new DecompressionStream('gzip')).getReader();
       }
       const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(h.get('content-range') || '');
       const total = Number(match?.[3]);
@@ -134,7 +209,10 @@
           (h.has('content-encoding') && h.get('content-encoding') !== 'identity') ||
           (this.size && (this.size !== total || this.validator !== validator))) {
         res.body?.cancel().catch(() => {});
-        throw Error('range');
+        if ([401, 403, 410].includes(res.status)) throw new ReaderError('denied');
+        if ([429, 502, 503, 504].includes(res.status)) throw new ReaderError('busy');
+        if (res.status === 206 && !h.has('content-range')) throw new ReaderError('range-hidden');
+        throw new ReaderError('invalid-range');
       }
       this.size = total;
       this.validator = validator;
@@ -146,7 +224,9 @@
     sample(job) {
       const now = performance.now();
       job.firstPacket ??= now;
-      if (this.parallel !== 'testing') return;
+      // A proxy index handoff deliberately stops the first response early.
+      // Only the two full, bounded CDN reads are useful as a speed sample.
+      if (this.parallel !== 'testing' || (job.index && this.local)) return;
       const live = [...this.jobs].filter(j => j.firstPacket && !j.abort.signal.aborted);
       const bytes = this.metrics.bytes;
       if (live.length === 1) {
@@ -163,7 +243,7 @@
       if (elapsed < 200) return;
       const combined = 1000 * (bytes - this.pair.bytes) / elapsed;
       this.parallel = combined > this.solo * 1.3 ? 'beneficial' : 'shared';
-      if (this.parallel === 'shared') {
+      if (this.parallel === 'shared' && !job.index) {
         // Keep an open-ended proxy response that is already feeding the
         // playhead instead of closing it at the next window boundary.
         for (const active of live) {
@@ -179,8 +259,9 @@
 
     // Windows are split as data arrives. Deliver a complete 32 KiB block
     // without waiting for the rest of the window. Never cache a partial block.
-    async start(first, limit, {probe = false, continuous = false, opening = false, primary} = {}) {
-      const job = {first, limit, continuous, abort: new AbortController()};
+    async start(first, limit, options = {}) {
+      const {probe, continuous, opening, rescue, primary, index} = options;
+      const job = {first, start: first, limit, continuous, index, abort: new AbortController(), began: performance.now()};
       this.jobs.add(job);
       this.metrics.peak = Math.max(this.metrics.peak, this.jobs.size);
       let timeout;
@@ -188,16 +269,29 @@
         clearTimeout(timeout);
         timeout = setTimeout(() => { job.timeout = true; job.abort.abort(); }, ms);
       };
-      const began = performance.now();
+      if (options.window) job.pending = () => deadline(8000);
       let count = 0;
+      const canRescue = this.proxyStream && !this.h2 && continuous && first > 0 && !this.retried &&
+        this.jobs.size === 1 && this.video.duration > 0;
       try {
-        deadline(probe ? 1600 : 8000);
+        // Share the existing header budget between this seek and one rescue.
+        const probeMs = this.h2 ? 3200 : 1600;
+        deadline(probe ? probeMs : canRescue || rescue ? 4000 : 8000);
         // A bounded request makes the Rust proxy assemble every slice before
         // returning headers. During startup allow it to stream, then stop
         // at the planned boundary if the demuxer hasn't already moved on.
         job.prefix = this.local && (probe || opening);
-        const input = await this.request(first * BLOCK, limit * BLOCK, job.abort.signal, continuous || job.prefix);
-        let length = Math.min(this.size, limit * BLOCK) - first * BLOCK;
+        const indexJob = probe && this.proxyStream && typeof DecompressionStream === 'function'
+          ? job : null;
+        // Only a signed same-origin MP4 window can opt in. Never send the
+        // extension on a provider request, probe, or permission check.
+        let windowed = options.window && this.proxyStream && this.h2 && !!this.validator &&
+          !/^W\//i.test(this.validator) && limit % 4 === 0 && limit * BLOCK <= this.size &&
+          limit - first <= 32;
+        let input = await this.request(first * BLOCK, limit * BLOCK, job.abort.signal,
+          continuous || job.prefix, indexJob, windowed);
+        job.headers = true;
+        let length = Math.min(this.size, job.limit * BLOCK) - first * BLOCK;
         let block = new Uint8Array(Math.min(BLOCK, length));
         let used = 0;
         while (true) {
@@ -214,17 +308,45 @@
             }
             if (job.abort.signal.aborted) return;
           }
-          deadline(probe && !count ? 1600 : 8000);
-          const {done, value: packet} = await input.read();
+          // On a shared H2 connection the first headers can wait behind
+          // another response. Bound the whole first block, even if a
+          // server sends one byte and then stops delivering the body.
+          if (probe && this.h2 && count < BLOCK) {
+            const left = probeMs - (performance.now() - job.began);
+            if (left <= 0) throw new ReaderError('probe-timeout');
+            deadline(Math.min(1600, left));
+          } else {
+            deadline(probe && !count ? 1600 : 8000);
+          }
+          let result;
+          try {
+            result = await input.read();
+          } catch (error) {
+            if (!windowed || job.abort.signal.aborted || count >= length) throw error;
+            result = {done: true};
+          }
           if (this.closed || job.abort.signal.aborted) return;
+          const {done, value: packet} = result;
+          if (done && windowed && count < length) {
+            // The 206 and validator were checked before accepting any bytes.
+            // Resume an interrupted body once, through a fresh ordinary Range.
+            // Only complete blocks entered the cache. Discard the partial block.
+            windowed = false;
+            count -= used;
+            used = 0;
+            deadline(8000);
+            input = await this.request(job.first * BLOCK, limit * BLOCK, job.abort.signal);
+            continue;
+          }
           if (done) break;
           this.metrics.bytes += packet.length;
           this.sample(job);
           if (job.abort.signal.aborted) return;
           // A proxy can hold bounded reads until every slice is ready.
           // If the helper proved no gain before the split, keep the live pipe.
-          if (job.trial && this.parallel === 'testing' &&
-              count + packet.length >= (job.limit - first) * BLOCK) {
+          if (this.parallel === 'testing' && count + packet.length >= (job.limit - first) * BLOCK &&
+              (job.trial || (job.index && !primary && this.local &&
+                [...this.jobs].some(j => j !== job && j.index && !j.firstPacket)))) {
             this.parallel = 'shared';
             job.continuous = true;
             job.limit = Math.ceil(this.size / BLOCK);
@@ -235,7 +357,7 @@
           }
           const prefix = job.prefix && !job.continuous;
           const value = prefix ? packet.subarray(0, length - count) : packet;
-          if (value.length + count > length) throw Error('oversize');
+          if (value.length + count > length) throw new ReaderError('invalid-range');
           for (let offset = 0; offset < value.length;) {
             const n = Math.min(block.length - used, value.length - offset);
             block.set(value.subarray(offset, offset + n), used);
@@ -243,7 +365,18 @@
             count += n;
             offset += n;
             if (used === block.length) {
-              this.cache.set(job.first++, block);
+              if (!job.first && !job.index && this.mime === 'video/mp4' && this.validator) {
+                this.indexEnd = frontIndex(block, this.size);
+              }
+              // The next H2 window can be queued behind this response.
+              // Count only completed blocks of its immediate predecessor
+              // as progress, and only while still awaiting its headers.
+              if (options.window) {
+                for (const next of this.jobs) {
+                  if (next.first === job.limit && !next.headers && !next.abort.signal.aborted) next.pending?.();
+                }
+              }
+              this.cache.set(job.first++, job.delta4 ? restoreIndexBlock(block) : block);
               if (this.cache.size > this.cap) this.cache.delete(this.cache.keys().next().value);
               this.advance();
               block = new Uint8Array(Math.min(BLOCK, length - count));
@@ -255,11 +388,11 @@
             break;
           }
         }
-        if (count !== length) throw Error('truncated');
-        const rate = count * 1000 / Math.max(1, performance.now() - began);
+        if (count !== length) throw new ReaderError('invalid-range');
+        const rate = count * 1000 / Math.max(1, performance.now() - job.began);
         this.rate = this.rate ? this.rate * 0.65 + rate * 0.35 : rate;
       } catch (error) {
-        if (!job.abort.signal.aborted || job.timeout) {
+        if (!this.closed && (!job.abort.signal.aborted || job.timeout)) {
           job.abort.abort();
           // The helper is speculative. If the proxy is busy before it sends
           // any bytes, keep the already authorized response feeding playback.
@@ -271,6 +404,17 @@
             primary.limit = Math.ceil(this.size / BLOCK);
             return;
           }
+          // One stalled cold seek must not discard the decoder and force a
+          // second download of the MP4 index. Retry the same offset once
+          // with a bounded, independently authorized range. Never retry a
+          // response, a speculative request, or a seek the worker dropped.
+          if (canRescue && job.timeout && !job.headers && !this.retried && this.jobs.size === 1 &&
+              [...this.streams].some(s => s.index === first)) {
+            this.retried = true;
+            void this.start(first, Math.min(limit, first + 8), {rescue: true});
+            return;
+          }
+          this.report(job.timeout ? (probe && count < BLOCK ? 'probe-timeout' : 'range-timeout') : reason(error));
           this.dispose(probe ? 'probe-unavailable' : 'range-failed');
         }
       } finally {
@@ -292,26 +436,95 @@
       return 0;
     }
 
+    // Both reads target an index that the browser is already consuming.
+    // Never start a second lane for small headers or a fast response.
+    readIndex(wanted) {
+      const remaining = this.indexEnd - wanted;
+      if (wanted < 8 || this.cache.size !== wanted || this.cache.has(wanted) || this.streams.size !== 1 ||
+          remaining < 20 || !(this.solo > 0 && this.solo < remaining * BLOCK)) return false;
+      // Chrome also reads the first samples immediately after the index.
+      // Stop the helper within 128 KiB of it, even if the first lane stalls.
+      const stop = Math.min(Math.ceil(this.size / BLOCK), this.indexEnd + 4);
+      if (this.proxyStream) {
+        const [primary] = this.jobs;
+        if (this.jobs.size !== 1 || !primary.continuous || primary.abort.signal.aborted ||
+            primary.first !== wanted || primary.firstPacket == null ||
+            !this.single || performance.now() - this.single.now < 400) return false;
+        const delay = this.solo * (primary.firstPacket - primary.began) / (1000 * BLOCK);
+        const second = Math.min(64, Math.floor((remaining - delay) / 2));
+        if (second < 12) return false;
+        primary.index = primary.prefix = true;
+        primary.continuous = false;
+        primary.limit = this.indexEnd - second;
+        void this.start(primary.limit, stop, {primary, opening: true, index: true});
+      } else {
+        if (this.jobs.size) return false;
+        const middle = wanted + Math.min(32, Math.floor(remaining / 2));
+        void this.start(wanted, middle, {index: true});
+        void this.start(middle, Math.min(stop, middle + 32), {index: true});
+      }
+      this.indexEnd = 0;
+      return true;
+    }
+
+    // Cancelling an HTTP/2 stream can't remove media already queued ahead
+    // of the next seek or a clock response. Keep at most two finite ranges.
+    // Start the next one early enough to cover proxy assembly and one RTT.
+    readWindow(wanted, stop) {
+      if (this.jobs.size >= 2) return;
+      const available = i => this.cache.has(i) ||
+        [...this.jobs].some(j => j.first <= i && i < j.limit);
+      let i = wanted;
+      while (i < stop && i - wanted <= 24 && available(i)) ++i;
+      if (i === stop || i - wanted > 24) return;
+      const runway = this.runway();
+      if (i > wanted && (this.video.paused || !this.video.readyState || runway >= 12 ||
+          wanted * BLOCK < (this.metrics.indexBytes || 0))) return;
+      // A slow in-order response can keep a speculative header
+      // behind its tail for more than the 8 second stall limit.
+      // Don't prefetch more than five seconds of measured progress.
+      if (i > wanted) {
+        const prior = [...this.jobs].find(j => j.limit === i && j.firstPacket);
+        if (prior && (i - prior.first) * (performance.now() - prior.firstPacket) >
+            5000 * (prior.first - prior.start)) return;
+      }
+      const first = i++;
+      const width = runway >= 4 && this.rate > MiB ? 64 : 32;
+      // End on a 128 KiB boundary, even after an unaligned cold seek.
+      const limit = Math.min(stop, first + width - first % 4);
+      while (i < limit && !available(i)) ++i;
+      void this.start(first, i, {window: true});
+    }
+
     // Bias short, cold seeks toward the requested keyframe. Use a second
     // reader for low runway or slow transfers; release it as the buffer fills.
     plan(cursor, end, cold) {
       const {duration, playbackRate, seeking, paused, readyState} = this.video;
+      // A worker-served page may only have a network timing once the
+      // original index has completed or the demuxer switches to a new offset.
+      if (this.h2 === null && cold && cursor > 0) {
+        this.h2 = !!sameOriginH2();
+        if (this.h2) this.parallel = 'shared';
+      }
       const demand = duration > 0 ? this.size / duration * (playbackRate || 1) : 0;
+      if (this.indexEnd && !readyState && !paused && !seeking && end === this.size &&
+          this.parallel === 'testing' && this.readIndex(cursor / BLOCK)) return;
       if (this.proxyStream && end === this.size && (!this.split || this.parallel === 'shared')) {
         const wanted = Math.floor(cursor / BLOCK);
         const stop = Math.ceil(end / BLOCK);
         // Reuse the open probe as soon as the demuxer accepts this resource.
         // A different offset (tail index or seek) starts at its own block.
         for (const job of this.jobs) {
-          if (job.abort.signal.aborted || !job.prefix || job.continuous) continue;
+          if (job.abort.signal.aborted || !job.prefix || job.continuous || job.index) continue;
           if (job.first >= wanted && job.first <= wanted + 8) {
             job.continuous = true;
             job.limit = stop;
           }
         }
-        if (this.cache.has(wanted)) return;
         const feeding = [...this.jobs].find(job => !job.abort.signal.aborted &&
           job.first <= wanted && wanted - job.first <= 8 && wanted < job.limit);
+        if (this.h2 && !feeding?.continuous) return this.readWindow(wanted, stop);
+        if (this.cache.has(wanted)) return;
         if (!feeding) {
           if (this.jobs.size < 2) void this.start(wanted, stop, {continuous: true});
           return;
@@ -319,14 +532,18 @@
         // Only test a second lane when a sustained single transfer cannot
         // cover playback. Retain the current response through the next
         // window, then let the same throughput comparison decide as below.
-        if (!feeding.continuous || this.jobs.size !== 1 || this.parallel !== 'testing' ||
+        if (!feeding.continuous || feeding.firstPacket == null || this.jobs.size !== 1 ||
+            this.parallel !== 'testing' ||
             !this.single || performance.now() - this.single.now < 800 ||
             seeking || paused || readyState < 2 || stop - wanted < 32 ||
             !(this.solo > 0 && this.solo < 0.92 * demand) || this.runway() >= 3) return;
         feeding.continuous = false;
         feeding.prefix = true;
         feeding.trial = true;
-        feeding.limit = wanted + 8;
+        // Leave time for the helper's first byte and the 200 ms overlap
+        // sample. A fixed 256 KiB split expires too early on large files.
+        const lead = this.solo * (feeding.firstPacket - feeding.began + 300) / 1000;
+        feeding.limit = wanted + Math.min(24, Math.max(8, Math.ceil(lead / BLOCK)));
         this.split = true;
         this.rate = this.solo;
       }
@@ -385,6 +602,7 @@
       let pulling = false, ready = false, wanted = false;
       const stream = {index: Math.floor(cursor / BLOCK), finish: type => {
         if (!this.streams.delete(stream)) return;
+        stream.auth?.abort();
         if (type) port.postMessage({type});
         port.close();
         if (!this.closed) this.trim();
@@ -413,8 +631,10 @@
             if (cursor === end) stream.finish('end');
             break;
           }
-        } catch { stream.finish('error'); }
-        finally { pulling = false; }
+        } catch (error) {
+          if (this.streams.has(stream)) this.report(reason(error));
+          stream.finish('error');
+        } finally { pulling = false; }
       };
       clearTimeout(this.idle);
       this.streams.add(stream);
@@ -431,8 +651,13 @@
         // The proxy checks room membership on each new HTTP request. Even
         // a rewind entirely in memory must first pass that check.
         if (this.local && this.used && (covered || before.has(stream.index) || data.method === 'HEAD')) {
-          const auth = await this.request(cursor, cursor + 1, AbortSignal.timeout(4000));
-          await auth.cancel();
+          const auth = stream.auth = new AbortController();
+          const timeout = setTimeout(() => auth.abort(), 4000);
+          try {
+            const input = await this.request(cursor, cursor + 1, auth.signal);
+            await input.cancel();
+            this.check();
+          } finally { clearTimeout(timeout); }
           if (!this.streams.has(stream)) return;
         }
         this.used = true;
@@ -440,7 +665,17 @@
         if (data.method === 'HEAD') { stream.finish('end'); return; }
         ready = true;
         await pull();
-      } catch { stream.finish('error'); }
+      } catch (error) {
+        if (!this.streams.has(stream)) return;
+        const failure = stream.auth?.signal.aborted ? 'range-timeout' : reason(error);
+        this.report(failure);
+        // A failed membership or version check applies to all pending
+        // transfers of this signed resource, including a parallel prefetch.
+        if (this.local && ['denied', 'expired', 'invalid-range', 'busy'].includes(failure)) {
+          this.dispose('range-failed');
+        }
+        stream.finish('error');
+      }
     }
 
     trim() {
@@ -469,16 +704,35 @@
 
   window.VioletReader = Object.freeze({
     status: () => [...sessions.values()].at(-1)?.stats() || {...last},
-    async open(value, format, video, signal) {
-      let reader;
+    // probeBytes affects only bounded CDN probes. onFailure receives a single
+    // opaque code, including for a later terminal read, never a cancellation.
+    async open(value, format, video, signal, options) {
+      let reader, reported = false;
+      const report = code => {
+        if (reported || signal?.aborted) return;
+        reported = true;
+        try { options?.onFailure?.(code); } catch {}
+      };
       try {
         const source = new URL(value);
-        if (!worker?.controller || !MIME.has(format) || !allowed(source) ||
-            navigator.connection?.saveData || (cooling.get(source.origin) || 0) > Date.now() ||
-            !(await supported(worker.controller)) || signal?.aborted) return null;
-        reader = new Reader(source, format, video);
+        if (!worker?.controller || !MIME.has(format) || !allowed(source) || navigator.connection?.saveData) {
+          report('unsupported');
+          return null;
+        }
+        if ((cooling.get(source.origin) || 0) > Date.now()) {
+          report('cooldown');
+          return null;
+        }
+        if (!(await supported(worker.controller)) || signal?.aborted) {
+          report('unsupported');
+          return null;
+        }
+        reader = new Reader(source, format, video, report);
         signal?.addEventListener('abort', () => reader.dispose(), {once: true});
-        void reader.start(0, 16, {probe: true});
+        const bytes = options?.probeBytes;
+        const blocks = !reader.local && Number.isFinite(bytes) && bytes > 0
+          ? Math.min(16, Math.ceil(bytes / BLOCK)) : 16;
+        void reader.start(0, blocks, {probe: true});
         while (!reader.closed && !reader.cache.has(0)) await reader.changed;
         if (reader.closed) return null;
         sessions.set(reader.id, reader);
@@ -486,6 +740,7 @@
           dispose: () => reader.dispose(), failed: () => reader.dispose('playback-error')});
       } catch {
         reader?.dispose('unavailable');
+        report('unsupported');
         return null;
       }
     },
