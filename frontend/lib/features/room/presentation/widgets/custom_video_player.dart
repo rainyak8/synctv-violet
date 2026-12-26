@@ -1456,6 +1456,37 @@ class _BufferingIndicatorState extends State<_BufferingIndicator> {
         );
 }
 
+/// Early buffering and a completed seek can leave no moving frame to prove
+/// a slow original. Only surface the existing local choices in that case.
+class _LongWaitAction extends StatefulWidget {
+  const _LongWaitAction({required super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  State<_LongWaitAction> createState() => _LongWaitActionState();
+}
+
+class _LongWaitActionState extends State<_LongWaitAction> {
+  late final Timer _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _timer = Timer(const Duration(seconds: 8), () => setState(() {}));
+  }
+
+  @override
+  void dispose() {
+    _timer.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      _timer.isActive ? const SizedBox.shrink() : widget.child;
+}
+
 enum VideoPlayerInteractionMode { mobile, desktop }
 
 class _PlayerVisualIgnorePointer extends StatelessWidget {
@@ -2046,8 +2077,31 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     widget.viewerQuality!.onSelected(ViewerQuality.smooth);
   }
 
-  Widget _buildSmoothAction(Timer stall, EdgeInsets safe) {
+  bool get _showWaitOptions {
+    final value = widget.controller.value;
+    return value.isBuffering &&
+        value.isInitialized &&
+        value.isPlaying &&
+        !value.hasError &&
+        !value.isCompleted &&
+        !widget.isLive &&
+        _stallTimer == null &&
+        !_isDragging &&
+        !_isSliderDragging &&
+        !_isVerticalDragging &&
+        _pendingUserSeek != _seekGeneration &&
+        (widget.viewerQuality != null ||
+            widget.onUseProxy != null ||
+            (widget.usingOpenListProxy && widget.onReloadPlayback != null));
+  }
+
+  Widget _buildWaitAction(EdgeInsets safe, {Timer? stall}) {
     final zh = Localizations.localeOf(context).languageCode == 'zh';
+    final label = stall != null
+        ? (zh ? '切至流畅' : 'Use 480p')
+        : widget.viewerQuality != null
+        ? (zh ? '画质' : 'Quality')
+        : (zh ? '线路' : 'Source');
     // A mouse entering the player reveals the controls. Keep this target
     // stationary on desktop while allowing more room on a small touch screen.
     final reserveControls = _showControls || _isDesktopMode;
@@ -2061,26 +2115,46 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
         ),
         child: LayoutBuilder(
           builder: (context, bounds) => Align(
-            alignment: Alignment.bottomRight,
+            alignment: _currentSubtitle.isEmpty
+                ? Alignment.bottomRight
+                : Alignment.centerRight,
             child: ConstrainedBox(
               constraints: BoxConstraints(
                 maxWidth: max(0, bounds.maxWidth / 2 - 32),
               ),
               child: FittedBox(
                 fit: BoxFit.scaleDown,
-                child: AppOverlayActionButton(
-                  key: const Key('playback_switch_smooth'),
-                  onPressed: () => _switchToSmooth(stall),
-                  label: zh ? '切至流畅' : 'Use 480p',
-                  icon: bounds.maxWidth >= 480 ? Icons.speed_rounded : null,
-                  foregroundColor: Colors.white,
-                  backgroundColor: const Color(0xe0222222),
-                  borderRadius: 5,
-                  minimumSize: const Size(98, 42),
-                  textStyle: Theme.of(context).textTheme.labelLarge?.copyWith(
-                    color: Colors.white,
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
+                child: Builder(
+                  builder: (anchor) => AppOverlayActionButton(
+                    key: stall == null
+                        ? const Key('playback_wait_options')
+                        : const Key('playback_switch_smooth'),
+                    onPressed: () {
+                      if (stall != null) {
+                        _switchToSmooth(stall);
+                      } else if (mounted &&
+                          anchor.mounted &&
+                          _showWaitOptions) {
+                        unawaited(
+                          _openOverflowMenu(anchor, const [], waiting: true),
+                        );
+                      }
+                    },
+                    label: label,
+                    icon: stall == null
+                        ? Icons.tune_rounded
+                        : bounds.maxWidth >= 480
+                        ? Icons.speed_rounded
+                        : null,
+                    foregroundColor: Colors.white,
+                    backgroundColor: const Color(0xe0222222),
+                    borderRadius: 5,
+                    minimumSize: const Size(98, 44),
+                    textStyle: Theme.of(context).textTheme.labelLarge?.copyWith(
+                      color: Colors.white,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
               ),
@@ -2624,8 +2698,9 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
         bool dismissOnSwitch,
       })
     >
-    controls,
-  ) async {
+    controls, {
+    bool waiting = false,
+  }) async {
     if (_overflowMenuFuture != null) return;
     final renderBox = anchorContext.findRenderObject() as RenderBox?;
     final overlayBox =
@@ -2653,24 +2728,36 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     final showRoute = direct || widget.usingOpenListProxy;
     final quality = widget.viewerQuality;
     final zh = Localizations.localeOf(context).languageCode == 'zh';
-    var choosingQuality = false;
-    final showSurface = _surfaceInMenu;
+    var choosingQuality = waiting && quality != null;
+    final showSurface = !waiting && _surfaceInMenu;
+    final showFree = !waiting && widget.onFreeModeChanged != null;
+    final controller = widget.controller;
+    final source = widget.playbackResourceIdentity;
     void dismissAndRun(BuildContext menu, VoidCallback? action) {
       Navigator.of(menu).pop();
+      if (!mounted ||
+          !identical(widget.controller, controller) ||
+          widget.playbackResourceIdentity != source) {
+        return;
+      }
       action?.call();
     }
 
     final contentHeight =
         (quality == null ? 0.0 : 40.0) +
+        (choosingQuality ? 40.0 * ViewerQuality.values.length : 0.0) +
         (showRoute ? 40.0 : 0.0) +
         (showSurface ? 40.0 : 0.0) +
-        (widget.onFreeModeChanged == null ? 0 : 52.0) +
+        (showFree ? 52.0 : 0.0) +
         (controls.isEmpty
             ? 0
             : controlsHeight + max(0, controls.length - 1) * 4.0);
     final menuHeight = 16.0 + contentHeight;
     final menuTop =
-        (topLeft.dy - menuHeight - 8 - (widget.isLive ? 0 : _timelineHeight))
+        (topLeft.dy -
+                menuHeight -
+                8 -
+                (widget.isLive || waiting ? 0 : _timelineHeight))
             .clamp(8.0, max(8.0, overlayBox.size.height - menuHeight - 8))
             .toDouble();
     var freeModeEnabled = widget.freeModeEnabled;
@@ -2699,15 +2786,33 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   if (choosingQuality && quality != null) ...[
-                    SizedBox(
-                      height: 40,
-                      child: _PlayerOverflowActionRow(
-                        icon: Icons.arrow_back_rounded,
-                        label: zh ? '画质 · 仅自己' : 'Quality · Only you',
-                        onPressed: () =>
-                            setMenuState(() => choosingQuality = false),
+                    if (waiting)
+                      SizedBox(
+                        height: 40,
+                        child: Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            child: Text(
+                              zh ? '画质 · 仅自己' : 'Quality · Only you',
+                              style: const TextStyle(
+                                color: Colors.white70,
+                                fontSize: 13,
+                              ),
+                            ),
+                          ),
+                        ),
+                      )
+                    else
+                      SizedBox(
+                        height: 40,
+                        child: _PlayerOverflowActionRow(
+                          icon: Icons.arrow_back_rounded,
+                          label: zh ? '画质 · 仅自己' : 'Quality · Only you',
+                          onPressed: () =>
+                              setMenuState(() => choosingQuality = false),
+                        ),
                       ),
-                    ),
                     for (final choice in ViewerQuality.values)
                       Semantics(
                         selected: choice == quality.selected,
@@ -2759,7 +2864,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                         ),
                       ),
                     ),
-                  if (!choosingQuality && showRoute)
+                  if ((!choosingQuality || waiting) && showRoute)
                     SizedBox(
                       height: 40,
                       child: _PlayerOverflowActionRow(
@@ -2786,7 +2891,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                             dismissAndRun(context, widget.onSurfaceFullScreen),
                       ),
                     ),
-                  if (!choosingQuality && widget.onFreeModeChanged != null)
+                  if (!choosingQuality && showFree)
                     _PlayerOverflowSwitchRow(
                       key: const Key('free_mode_toggle'),
                       icon: Icons.explore_rounded,
@@ -5080,7 +5185,16 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                   ),
                 ),
                 if (_offerSmooth && !_showDetailedStatistics)
-                  _buildSmoothAction(_stallTimer!, safe),
+                  _buildWaitAction(safe, stall: _stallTimer!)
+                else if (!_showDetailedStatistics && _showWaitOptions)
+                  _LongWaitAction(
+                    key: ValueKey((
+                      widget.controller,
+                      widget.playbackResourceIdentity,
+                      widget.viewerQuality?.selected,
+                    )),
+                    child: _buildWaitAction(safe),
+                  ),
                 if (temporarilyMuted)
                   Positioned(
                     top: safe.top + 6,

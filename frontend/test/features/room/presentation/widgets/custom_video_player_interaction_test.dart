@@ -918,6 +918,120 @@ void main() {
       controller.value = controller.value.copyWith(isBuffering: value);
     }
 
+    final options = find.byKey(const Key('playback_wait_options'));
+    for (final desktop in [true, false]) {
+      testWidgets(
+        'extended initial buffering opens only local choices on ${desktop ? 'desktop' : 'touch'}',
+        (tester) async {
+          await tester.binding.setSurfaceSize(
+            desktop ? const Size(1080, 608) : const Size(320, 180),
+          );
+          addTearDown(() => tester.binding.setSurfaceSize(null));
+          controller.value = controller.value.copyWith(
+            position: Duration.zero,
+            isBuffering: true,
+          );
+          await tester.pumpWidget(app(desktop: desktop, control: false));
+          await tester.pump(const Duration(milliseconds: 7999));
+          expect(options, findsNothing);
+          await tester.pump(const Duration(milliseconds: 1));
+          expect(action, findsNothing);
+          expect(options.hitTestable(), findsOneWidget);
+          expect(selected, isEmpty);
+          await tester.tap(options);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 400));
+          expect(find.byKey(const Key('free_mode_toggle')), findsNothing);
+          expect(selected, isEmpty);
+          await tester.tap(find.byKey(const Key('playback_quality_smooth')));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 400));
+          expect(selected, [ViewerQuality.smooth]);
+          expect(controller.pauseCalls, 0);
+          expect(controller.seekPositions, isEmpty);
+        },
+      );
+    }
+
+    testWidgets(
+      'a stalled scrub can expose choices once the gesture has finished',
+      (tester) async {
+        await tester.pumpWidget(app());
+        final slider = tester.widget<Slider>(
+          find.descendant(
+            of: find.byKey(const Key('playback_progress_slider')),
+            matching: find.byType(Slider),
+          ),
+        );
+        slider.onChangeStart!(slider.value);
+        buffering(true);
+        await tester.pump(const Duration(seconds: 10));
+        expect(options, findsNothing);
+        slider.onChangeEnd!(78000);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 8));
+        expect(options.hitTestable(), findsOneWidget);
+        expect(action, findsNothing);
+        buffering(false);
+        await tester.pump();
+        expect(options, findsNothing);
+        expect(selected, isEmpty);
+      },
+    );
+
+    for (final change in [
+      'recovery',
+      'pause',
+      'attachment',
+      'unavailable',
+      'live',
+    ]) {
+      testWidgets('the long wait shortcut is inert after $change', (
+        tester,
+      ) async {
+        buffering(true);
+        await tester.pumpWidget(app());
+        await tester.pump(const Duration(seconds: 8));
+        final shortcut = tester
+            .widget<AppOverlayActionButton>(options)
+            .onPressed!;
+        if (change == 'recovery') buffering(false);
+        if (change == 'pause') await controller.pause();
+        await tester.pumpWidget(
+          app(
+            entry: change == 'attachment' ? 'two' : 'one',
+            quality: change == 'unavailable' ? null : ViewerQuality.original,
+            live: change == 'live',
+          ),
+        );
+        expect(options, findsNothing);
+        shortcut();
+        await tester.pump();
+        expect(
+          find.byKey(const Key('playback_overflow_controls')),
+          findsNothing,
+        );
+        expect(selected, isEmpty);
+      });
+    }
+
+    testWidgets(
+      'an open quality menu does not select a choice for a new episode',
+      (tester) async {
+        buffering(true);
+        await tester.pumpWidget(app());
+        await tester.pump(const Duration(seconds: 8));
+        await tester.tap(options);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.pumpWidget(app(entry: 'two'));
+        await tester.tap(find.byKey(const Key('playback_quality_smooth')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(selected, isEmpty);
+      },
+    );
+
     testWidgets(
       'five seconds of continuous waiting offers a single local action at 320',
       (tester) async {
