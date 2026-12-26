@@ -153,6 +153,7 @@ class _RecordingVideoPlayerController extends VideoPlayerController {
 
   final List<Duration> seekPositions = [];
   Completer<void>? pendingSeek;
+  Completer<void>? pendingCommand;
   var playCalls = 0;
   var pauseCalls = 0;
   Object? nextPlayError;
@@ -174,12 +175,14 @@ class _RecordingVideoPlayerController extends VideoPlayerController {
       throw error;
     }
     value = value.copyWith(isPlaying: true, isCompleted: false);
+    if (pendingCommand case final gate?) await gate.future;
   }
 
   @override
   Future<void> pause() async {
     pauseCalls++;
     value = value.copyWith(isPlaying: false);
+    if (pendingCommand case final gate?) await gate.future;
   }
 
   @override
@@ -192,6 +195,7 @@ class _RecordingVideoPlayerController extends VideoPlayerController {
   Future<void> setPlaybackSpeed(double speed) async {
     playbackSpeeds.add(speed);
     value = value.copyWith(playbackSpeed: speed);
+    if (pendingCommand case final gate?) await gate.future;
   }
 }
 
@@ -1077,6 +1081,209 @@ void main() {
       });
     }
   });
+
+  // Hold the platform reply across an episode switch or permission change.
+  // A retained dialog can outlive the player that opened it as well.
+  for (final pip in [false, true]) {
+    for (final (action, change) in [
+      ('play', 'replace'),
+      ('pause', 'reuse'),
+      ('speed', 'dispose'),
+      ('speed', 'regain'),
+      ('dialog', 'replace'),
+      ('dialog', 'normal'),
+      ('replay', 'reuse'),
+      ('reverse', 'normal'),
+      if (!pip) ('hover', 'reuse'),
+      if (!pip) ('seek', 'reuse'),
+    ]) {
+      testWidgets('pending ${pip ? 'pip' : 'inline'} $action $change', (
+        tester,
+      ) async {
+        await tester.binding.setSurfaceSize(
+          pip ? const Size(360, 202) : const Size(1200, 700),
+        );
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final danmaku = DanmakuController(const _EmptyDanmakuSource());
+        addTearDown(danmaku.dispose);
+        final volume = _volumePreferences();
+        _RecordingVideoPlayerController create() {
+          final c = _RecordingVideoPlayerController(
+            VideoPlayerValue(
+              duration: const Duration(minutes: 90),
+              position: action == 'replay'
+                  ? const Duration(minutes: 90)
+                  : const Duration(minutes: 4),
+              isCompleted: action == 'replay',
+              isPlaying: action == 'pause',
+              isInitialized: true,
+              size: const Size(1920, 1080),
+            ),
+          );
+          addTearDown(c.dispose);
+          return c;
+        }
+
+        final original = create();
+        final gate = Completer<void>();
+        if (action == 'seek' || action == 'replay') {
+          original.pendingSeek = gate;
+        } else if (action != 'dialog' && action != 'hover') {
+          original.pendingCommand = gate;
+        }
+        final reports = <String>[];
+        var controller = original, episode = 'one';
+        var canControl = true, visible = true;
+        Widget root() {
+          final name = episode;
+          void state(bool playing) => reports.add('$name state=$playing');
+          void speed(double s) => reports.add('$name speed=$s');
+          final body = !visible
+              ? const SizedBox.shrink()
+              : pip
+              ? PictureInPicturePlaybackSurface(
+                  controller: controller,
+                  danmakuController: danmaku,
+                  emptyState: const SizedBox.shrink(),
+                  canControlPlayback: canControl,
+                  onPlaybackStateChanged: state,
+                  onPlaybackSpeedChanged: speed,
+                  playbackResourceIdentity: name,
+                )
+              : CustomVideoPlayer(
+                  volumePreferences: volume,
+                  subtitleSource: const _EmptySubtitleSource(),
+                  controller: controller,
+                  title: name,
+                  playbackResourceIdentity: name,
+                  interactionMode: VideoPlayerInteractionMode.desktop,
+                  canControlPlayback: canControl,
+                  onUserPlaybackStateChanged: state,
+                  onUserPlaybackSpeedChanged: speed,
+                  onUserSeek: (s) =>
+                      reports.add('$name seek=${s.inMilliseconds}'),
+                );
+          return MaterialApp(
+            builder: buildThemedTestApp,
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: body,
+          );
+        }
+
+        Future<void> transition() async {
+          if (change == 'dispose') visible = false;
+          if (change == 'replace') controller = create();
+          if (change == 'revoke' || change == 'regain') canControl = false;
+          if (change == 'replace' || change == 'reuse') episode = 'two';
+          await tester.pumpWidget(root());
+          await tester.pump();
+          if (change == 'regain') {
+            canControl = true;
+            await tester.pumpWidget(root());
+            await tester.pump();
+          }
+        }
+
+        await tester.pumpWidget(root());
+        await tester.pump();
+        if (pip) {
+          final mouse = await tester.createGesture(
+            kind: PointerDeviceKind.mouse,
+          );
+          await mouse.addPointer(location: Offset.zero);
+          await mouse.moveTo(
+            tester.getCenter(
+              find.byKey(const Key('picture_in_picture_surface')),
+            ),
+          );
+          addTearDown(mouse.removePointer);
+          await tester.pump();
+        }
+        if (action == 'hover') {
+          final pointer = await tester.createGesture(
+            kind: PointerDeviceKind.mouse,
+          );
+          await pointer.addPointer(location: Offset.zero);
+          addTearDown(pointer.removePointer);
+          await pointer.moveTo(
+            tester.getCenter(byAppTooltip('Playback speed 1.00x')),
+          );
+          await tester.pumpAndSettle();
+          final choice = find.byKey(
+            const ValueKey('playback_speed_option_1.5'),
+          );
+          expect(choice, findsOneWidget);
+          final originalMenu = tester.element(choice);
+          await transition();
+          // A control re-created under the stationary pointer after
+          // permissions return is a new menu, not a retained old one.
+          if (originalMenu.mounted) await tester.tap(choice);
+          await tester.pumpAndSettle();
+        } else if (action == 'speed' || action == 'dialog') {
+          final anchor = pip
+              ? find.byKey(
+                  const Key('picture_in_picture_playback_speed_button'),
+                )
+              : byAppTooltip('Playback speed 1.00x');
+          await tester.tap(anchor);
+          await tester.pumpAndSettle();
+          if (action == 'dialog') await transition();
+          final option = pip
+              ? find.byKey(
+                  const ValueKey('picture_in_picture_speed_option_1.5'),
+                )
+              : find.text('1.50x');
+          if (option.evaluate().isNotEmpty) await tester.tap(option);
+          await tester.pumpAndSettle();
+          if (action != 'dialog' || change == 'normal') {
+            expect(original.playbackSpeeds, [1.5]);
+          }
+        } else if (action == 'seek') {
+          await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+          await tester.pump();
+          expect(original.seekPositions, hasLength(1));
+        } else {
+          if (pip) {
+            await tester.tap(
+              find.byKey(const Key('picture_in_picture_play_pause_button')),
+            );
+          } else {
+            await tester.sendKeyEvent(LogicalKeyboardKey.space);
+          }
+          await tester.pump();
+          if (action == 'replay') {
+            expect(original.seekPositions, [Duration.zero]);
+          } else {
+            expect(original.playCalls + original.pauseCalls, 1);
+          }
+          if (action == 'reverse') {
+            original.pendingCommand = null;
+            if (pip) {
+              await tester.tap(byAppTooltip('Pause'));
+            } else {
+              await tester.sendKeyEvent(LogicalKeyboardKey.space);
+            }
+            await tester.pump();
+            expect(reports, ['one state=false']);
+          }
+        }
+        if (action != 'dialog' && action != 'hover') await transition();
+        gate.complete();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(
+          reports.length,
+          change == 'normal' || action == 'reverse' ? 1 : 0,
+        );
+        if (action == 'replay') {
+          expect(original.playCalls, change == 'normal' ? 1 : 0);
+        }
+        if (change == 'replace') expect(controller.playbackSpeeds, isEmpty);
+        expect(tester.takeException(), isNull);
+      });
+    }
+  }
 
   group('cinema controls', () {
     Future<_RecordingVideoPlayerController> mount(

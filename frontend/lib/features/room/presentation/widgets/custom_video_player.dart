@@ -775,6 +775,8 @@ class _PictureInPicturePlaybackSurfaceState
   bool _showControls = false;
   double? _pendingSeekSeconds;
   int _seekGeneration = 0;
+  int _playGeneration = 0;
+  int _speedGeneration = 0;
   late PlaybackOverlayPreferenceValues _overlayStyle;
 
   @override
@@ -819,7 +821,9 @@ class _PictureInPicturePlaybackSurfaceState
         !controller.value.isInitialized) {
       return;
     }
+    final request = ++_speedGeneration;
     await controller.setPlaybackSpeed(speed);
+    if (!mounted || request != _speedGeneration) return;
     widget.onPlaybackSpeedChanged?.call(speed);
   }
 
@@ -831,6 +835,8 @@ class _PictureInPicturePlaybackSurfaceState
         widget.isLive != oldWidget.isLive ||
         widget.canControlPlayback != oldWidget.canControlPlayback) {
       _seekGeneration++;
+      _playGeneration++;
+      _speedGeneration++;
       _pendingSeekSeconds = null;
     }
     if (widget.overlayPreferences != oldWidget.overlayPreferences) {
@@ -862,17 +868,20 @@ class _PictureInPicturePlaybackSurfaceState
         !controller.value.isInitialized) {
       return;
     }
+    final request = ++_playGeneration;
+    bool current() => mounted && request == _playGeneration;
     final nextIsPlaying = !controller.value.isPlaying;
     if (nextIsPlaying) {
       await resumeVideoPlayback(
         controller,
         isLive: widget.isLive,
         browserAutoplay: widget.browserAutoplay,
+        isCurrent: current,
       );
     } else {
       await controller.pause();
     }
-    widget.onPlaybackStateChanged?.call(nextIsPlaying);
+    if (current()) widget.onPlaybackStateChanged?.call(nextIsPlaying);
   }
 
   Future<void> _commitSeek(double seconds) async {
@@ -998,6 +1007,7 @@ class _PictureInPicturePlaybackSurfaceState
     BuildContext anchorContext,
     double currentSpeed,
   ) async {
+    final generation = _speedGeneration;
     const menuWidth = 132.0;
     const menuHeight = 148.0;
     final position = _controlMenuPosition(
@@ -1034,6 +1044,7 @@ class _PictureInPicturePlaybackSurfaceState
                     key: ValueKey('picture_in_picture_speed_option_$speed'),
                     onTap: () {
                       Navigator.of(context).pop();
+                      if (!mounted || generation != _speedGeneration) return;
                       unawaited(_setPlaybackSpeed(speed));
                     },
                     child: Padding(
@@ -1571,11 +1582,14 @@ Future<void> resumeVideoPlayback(
   VideoPlayerController controller, {
   required bool isLive,
   BrowserAutoplayController? browserAutoplay,
+  bool Function()? isCurrent,
 }) async {
   if (shouldRestartCompletedPlayback(controller.value, isLive: isLive)) {
     await controller.seekTo(Duration.zero);
+    if (isCurrent?.call() == false) return;
   }
   await browserAutoplay?.restoreForUserInteraction(controller);
+  if (isCurrent?.call() == false) return;
   await (browserAutoplay?.play(controller) ?? controller.play());
 }
 
@@ -1716,6 +1730,10 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
   double _sliderDragValue = 0.0;
   int _seekGeneration = 0;
   int? _pendingUserSeek;
+  // Local commands can finish after the room has switched episodes. A
+  // change of speed and a play/pause intent remain independent.
+  int _playGeneration = 0;
+  int _speedGeneration = 0;
   bool _playedOriginal = false;
   Timer? _stallTimer;
   bool _offerSmooth = false;
@@ -1835,6 +1853,8 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
         widget.canControlPlayback != oldWidget.canControlPlayback ||
         widget.isLive != oldWidget.isLive) {
       _seekGeneration++;
+      _playGeneration++;
+      _speedGeneration++;
       _resetStall();
       _isSliderDragging = false;
       if (_isDragging) {
@@ -2332,10 +2352,12 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
       widget.isPlaybackExpectedToBePlaying?.call() == true;
 
   Future<void> _togglePlayPause() async {
+    final request = ++_playGeneration;
+    bool current() => mounted && request == _playGeneration;
     if (!widget.canControlPlayback) {
       if (!_canResumeLocally) return;
       await _restoreAutoplayAudio();
-      if (!mounted || !_canResumeLocally) return;
+      if (!current() || !_canResumeLocally) return;
       await (widget.browserAutoplay?.play(widget.controller) ??
           widget.controller.play());
       return;
@@ -2349,8 +2371,10 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
         widget.controller,
         isLive: widget.isLive,
         browserAutoplay: widget.browserAutoplay,
+        isCurrent: current,
       );
     }
+    if (!current()) return;
     widget.onUserPlaybackStateChanged?.call(nextIsPlaying);
     if (mounted) {
       setState(() => _showControls = true);
@@ -2397,12 +2421,18 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     if (current()) widget.onUserSeek?.call(clamped);
   }
 
-  Future<void> _setPlaybackSpeedFromUser(double speed) async {
+  Future<void> _setPlaybackSpeedFromUser(
+    double speed, {
+    VoidCallback? onChanged,
+  }) async {
     if (!widget.canControlPlayback) return;
+    final request = ++_speedGeneration;
     await widget.controller.setPlaybackSpeed(speed);
+    if (!mounted || request != _speedGeneration) return;
     widget.onUserPlaybackSpeedChanged?.call(speed);
     _startHideTimer();
     if (mounted) setState(() {});
+    onChanged?.call();
   }
 
   List<_PlaybackSpeedOption> _playbackSpeedOptions() {
@@ -2417,6 +2447,8 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
   }
 
   Future<void> _showOverflowPlaybackSpeed() async {
+    final generation = _speedGeneration;
+    final currentSpeed = widget.controller.value.playbackSpeed;
     final speed = await showDialog<double>(
       context: context,
       builder: (dialogContext) => SimpleDialog(
@@ -2429,7 +2461,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                 children: [
                   SizedBox(
                     width: 32,
-                    child: widget.controller.value.playbackSpeed == option.speed
+                    child: currentSpeed == option.speed
                         ? const Icon(Icons.check_rounded)
                         : null,
                   ),
@@ -2440,7 +2472,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
         ],
       ),
     );
-    if (!mounted || speed == null) return;
+    if (!mounted || generation != _speedGeneration || speed == null) return;
     await _setPlaybackSpeedFromUser(speed);
   }
 
@@ -2460,6 +2492,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     VoidCallback? onChanged,
     Key? key,
   }) {
+    final generation = _speedGeneration;
     return _PlaybackSpeedMenuButton(
       key: key,
       currentSpeed: value.playbackSpeed,
@@ -2469,8 +2502,8 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
       onMenuVisibilityChanged: _handlePlaybackSpeedMenuVisibilityChanged,
       onOpenDialog: _showOverflowPlaybackSpeed,
       onSelected: (speed) async {
-        await _setPlaybackSpeedFromUser(speed);
-        onChanged?.call();
+        if (!mounted || generation != _speedGeneration) return;
+        await _setPlaybackSpeedFromUser(speed, onChanged: onChanged);
       },
     );
   }
@@ -5355,6 +5388,7 @@ class _PlaybackSpeedMenuButtonState extends State<_PlaybackSpeedMenuButton> {
         .clamp(8.0, max(8.0, overlayBox.size.width - menuWidth - 8))
         .toDouble();
     final menuHeight = widget.options.length * 36.0 + 16;
+    final select = widget.onSelected;
     final top = (topLeft.dy - menuHeight)
         .clamp(8.0, max(8.0, overlayBox.size.height - menuHeight - 8))
         .toDouble();
@@ -5401,7 +5435,7 @@ class _PlaybackSpeedMenuButtonState extends State<_PlaybackSpeedMenuButton> {
                             ),
                             onTap: () {
                               _closeMenu();
-                              widget.onSelected(option.speed);
+                              select(option.speed);
                             },
                             child: Padding(
                               padding: const EdgeInsets.symmetric(
