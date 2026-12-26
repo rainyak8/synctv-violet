@@ -327,7 +327,7 @@ class _RoomCollaborationTabButton extends StatelessWidget {
 
 enum _PlaylistViewMode { compact, detailed, grid }
 
-class _RoomScreenBase extends State<RoomScreen> {
+class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
   static const _endedLiveStreamDrainTimeout = Duration(seconds: 120);
 
   /// Minimum spacing between player rebuilds triggered by an errored
@@ -490,6 +490,7 @@ class _RoomScreenBase extends State<RoomScreen> {
   // Sync state
   bool _isSyncing = false;
   bool _awaitingRoomClock = false;
+  bool _pausedBySystem = false;
   int _playbackSyncGeneration = 0;
   final _sincePlaybackSeek = Stopwatch();
   final PlaybackOperationTracker<SyncTvPlaybackStatus>
@@ -742,6 +743,7 @@ class _RoomScreenBase extends State<RoomScreen> {
     );
 
     _mediaEntryScrollController.addListener(_onMediaEntryScroll);
+    WidgetsBinding.instance.addObserver(this);
     _startDiagnosticsTimers();
     unawaited(_initializePictureInPicture());
     _joinRoom();
@@ -1025,6 +1027,52 @@ class _RoomScreenBase extends State<RoomScreen> {
     } else {
       await _pictureInPicture.exit();
     }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // A background browser tab is hidden. Only a platform pause makes
+    // video_player remember its previous play state and replay it on resume.
+    if (state == AppLifecycleState.paused) {
+      _pausedBySystem =
+          !_pictureInPicture.active.value && !_playbackModeConfig.freeModeEnabled;
+      if (_pausedBySystem && !_isDisposing) {
+        _playbackSyncGeneration++;
+        _isSyncing = false;
+        final controller = _videoPlayerController;
+        if (controller != null &&
+            controller.value.isInitialized &&
+            controller.value.isPlaying &&
+            !controller.nativeFullscreenInteractionPending) {
+          // The room registers before video_player. Pause synchronously so
+          // its observer will not replay stale state on the next resume.
+          unawaited(
+            controller.pause().catchError((Object error) {
+              if (!_isDisposedVideoControllerError(error)) {
+                debugPrint('Background pause failed (${error.runtimeType})');
+              }
+            }),
+          );
+        }
+      }
+      return;
+    }
+    if (state != AppLifecycleState.resumed || !_pausedBySystem) return;
+    _pausedBySystem = false;
+    // The plugin can run its own lifecycle observer after the room.
+    scheduleMicrotask(() {
+      if (!mounted ||
+          _isDisposing ||
+          _pausedBySystem ||
+          _pictureInPicture.active.value ||
+          _playbackModeConfig.freeModeEnabled ||
+          _awaitingRoomClock ||
+          _videoPlayerController?.nativeFullscreenInteractionPending == true) {
+        return;
+      }
+      final status = _currentStatus;
+      if (status?.entry != null) unawaited(_performSync(status!));
+    });
   }
 
   void _startDiagnosticsTimers() {
@@ -2232,12 +2280,17 @@ class _RoomScreenBase extends State<RoomScreen> {
 
     // WebKit can transiently pause and expose the old clock while scrubbing.
     // Gate pushes as well as timer corrections, including across awaits.
-    bool canDrivePlayer() => canDriveRoomPlayer(
-      nativeInteractionPending: controller.nativeFullscreenInteractionPending,
-      explicit: forceSeek || alignOnOpen,
-      newRoomCommand: newRoomCommand,
-      awaitingRoomClock: _awaitingRoomClock,
-    );
+    bool canDrivePlayer() =>
+        !(_pausedBySystem &&
+            status.isPlaying &&
+            !_playbackModeConfig.freeModeEnabled &&
+            !_pictureInPicture.active.value) &&
+        canDriveRoomPlayer(
+          nativeInteractionPending: controller.nativeFullscreenInteractionPending,
+          explicit: forceSeek || alignOnOpen,
+          newRoomCommand: newRoomCommand,
+          awaitingRoomClock: _awaitingRoomClock,
+        );
     if (!canDrivePlayer()) return;
     final syncGeneration = ++_playbackSyncGeneration;
     bool isCurrentSync() =>
@@ -3664,6 +3717,8 @@ class _RoomScreenBase extends State<RoomScreen> {
           _isVideoLoading = false;
           _videoError = message;
         });
+        // The fullscreen route listens to presentation changes independently.
+        _videoPresentationRevision.value++;
         AppNotifications.showError(context, message);
       }
     } finally {
@@ -4069,6 +4124,7 @@ class _RoomScreenBase extends State<RoomScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _subtitleSelection.dispose();
     _viewerQuality.clear();
     _directSession.dispose();
@@ -4899,9 +4955,41 @@ class _RoomScreenBase extends State<RoomScreen> {
           builder: (context, _, child) {
             final controller = _videoPlayerController;
             if (controller == null || !controller.value.isInitialized) {
+              void leave() {
+                if (_fullScreenRouteOpen &&
+                    ModalRoute.of(context)?.isCurrent == true) {
+                  unawaited(_exitFullScreenRoute(context));
+                }
+              }
+
               return Scaffold(
                 backgroundColor: Colors.black,
-                body: Center(child: _buildVideoEmptyState()),
+                body: SafeArea(
+                  child: CallbackShortcuts(
+                    bindings: {
+                      const SingleActivator(LogicalKeyboardKey.escape): leave,
+                    },
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        Center(child: _buildVideoEmptyState()),
+                        PositionedDirectional(
+                          top: 8,
+                          start: 8,
+                          child: AppIconButton(
+                            key: const Key('empty_playback_exit_fullscreen'),
+                            autofocus: true,
+                            showTooltip: false,
+                            icon: Icons.arrow_back_rounded,
+                            iconSize: 24,
+                            tooltip: context.l10n.exitFullscreen,
+                            onPressed: leave,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
               );
             }
             return CustomVideoPlayer(
