@@ -338,6 +338,124 @@ void main() {
     },
   );
 
+  Future<ScrollPosition> browseQuickly(WidgetTester tester) async {
+    await tester.pumpWidget(
+      home(joined: [for (var i = 1; i <= 28; i++) room(i)]),
+    );
+    await tester.pumpAndSettle();
+    final rail = find.ancestor(
+      of: find.text('Cinema 1'),
+      matching: find.byWidgetPredicate(
+        (widget) =>
+            widget is Scrollable && widget.axisDirection == AxisDirection.right,
+      ),
+    );
+    final position = tester.state<ScrollableState>(rail).position;
+    for (var page = 1; page <= 5; page++) {
+      await tester.pump(const Duration(milliseconds: 250));
+      position.jumpTo(276.0 * page * 2);
+      await tester.pump();
+    }
+    expect(checks, hasLength(6));
+    expect(active, isEmpty);
+    expect(peak, 2);
+    return position;
+  }
+
+  testWidgets('rapid browsing rechecks only the settled visible members', (
+    tester,
+  ) async {
+    await browseQuickly(tester);
+    denied.add('room_11');
+    await tester.pump(const Duration(milliseconds: 699));
+    expect(active, isEmpty);
+    await tester.pump(const Duration(milliseconds: 1));
+    await tester.pumpAndSettle();
+    expect(active, {'room_12', 'room_13'});
+    expect(opened, isNot(contains('room_11')));
+    expect(checks.skip(6), ['room_11', 'room_12', 'room_13']);
+    expect(peak, 2);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a pending preview cannot outlive the signed-in rail', (
+    tester,
+  ) async {
+    await browseQuickly(tester);
+    await tester.pumpWidget(
+      home(joined: [for (var i = 1; i <= 28; i++) room(i)], signedIn: false),
+    );
+    await tester.pump(const Duration(seconds: 1));
+    expect(checks, hasLength(6));
+    expect(active, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('the delayed preview uses a reordered list and fresh access', (
+    tester,
+  ) async {
+    await browseQuickly(tester);
+    await tester.pumpWidget(
+      home(joined: [for (var i = 28; i >= 1; i--) room(i)]),
+    );
+    denied.add('room_18');
+    await tester.pump(const Duration(milliseconds: 710));
+    await tester.pumpAndSettle();
+    expect(checks.skip(6), ['room_18', 'room_17', 'room_16']);
+    expect(active, {'room_17', 'room_16'});
+    expect(peak, 2);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a delayed preview cannot re-open a background session', (
+    tester,
+  ) async {
+    await browseQuickly(tester);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    addTearDown(() {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    });
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(checks, hasLength(6));
+    expect(active, isEmpty);
+    denied.add('room_12');
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(active, {'room_11', 'room_13'});
+    expect(checks.skip(6), ['room_11', 'room_12', 'room_13']);
+    expect(peak, 2);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+    'settled members recover after a transient outage while scrolling',
+    (tester) async {
+      final position = await browseQuickly(tester);
+      unawaited(
+        position.animateTo(
+          14 * 276,
+          duration: const Duration(milliseconds: 1200),
+          curve: Curves.linear,
+        ),
+      );
+      for (var frame = 0; frame < 14; frame++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(checks, hasLength(6));
+      offline.add('room_15');
+      await tester.pump(const Duration(milliseconds: 720));
+      await tester.pumpAndSettle();
+      expect(active, {'room_16'});
+      offline.clear();
+      await tester.pump(const Duration(seconds: 10));
+      await tester.pumpAndSettle();
+      expect(active, {'room_15', 'room_16'});
+      expect(peak, 2);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
   testWidgets('stale or mismatched member sessions never open a watch', (
     tester,
   ) async {

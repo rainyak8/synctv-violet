@@ -531,6 +531,22 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
   final _leadKey = GlobalKey();
   int _firstMember = 0;
   bool _pastLead = false;
+  int _memberMoves = 0;
+  Timer? _memberIdle;
+
+  bool get _rapidBrowsing => _memberMoves >= 3;
+
+  void _resetBrowsing() {
+    _memberIdle?.cancel();
+    _memberIdle = null;
+    _memberMoves = 0;
+  }
+
+  @override
+  void dispose() {
+    _resetBrowsing();
+    super.dispose();
+  }
 
   @override
   void didUpdateWidget(_DiscoveryBody oldWidget) {
@@ -543,7 +559,9 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
         state.spotlightSession?.server != old.spotlightSession?.server) {
       _denied.clear();
       _deferred.clear();
+      _resetBrowsing();
     }
+    if (state.joinedRooms.length != old.joinedRooms.length) _resetBrowsing();
     if (state.joinedRooms.isEmpty) _firstMember = 0;
     if (state.isLoading) _pastLead = false;
   }
@@ -559,6 +577,36 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
 
   static double _memberWidth(double width) =>
       width < 520 ? (width * 0.80).clamp(236, 292) : 264;
+
+  // Preserve normal entry and a quick round trip. Repeated wheel stops
+  // should not open an authenticated stream for every transient pair.
+  // Store only a count: build chooses and authorizes the current cards.
+  bool _memberScrolled(ScrollNotification event) {
+    if (event.depth != 0 || event.metrics.axis != Axis.horizontal) return false;
+    if (event is ScrollEndNotification) {
+      final previous = _firstMember;
+      _memberViewport(event.metrics, event.depth);
+      if (state.spotlightSession == null) return false;
+      if (_firstMember != previous) {
+        _memberMoves++;
+      } else if (!_rapidBrowsing) {
+        return false;
+      }
+    } else if (!_rapidBrowsing || event is! ScrollUpdateNotification) {
+      return false;
+    }
+    // A list can disappear mid-gesture, without sending an end event.
+    // Always leave a timer armed to avoid a permanently suspended rail.
+    _memberIdle?.cancel();
+    _memberIdle = Timer(const Duration(milliseconds: 700), () {
+      if (_rapidBrowsing) {
+        setState(_resetBrowsing);
+      } else {
+        _resetBrowsing();
+      }
+    });
+    return false;
+  }
 
   // Rotate watches only after scrolling settles. Do not open a new pair on
   // every pixel or for an offscreen item built by the list's cache extent.
@@ -679,7 +727,9 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
     final visibleCount = (railWidth / (_memberWidth(railWidth) + 12))
         .ceil()
         .clamp(1, 12);
-    final members = joinedRooms.skip(_firstMember).take(visibleCount);
+    final members = _rapidBrowsing
+        ? const <SyncTvRoom>[]
+        : joinedRooms.skip(_firstMember).take(visibleCount);
     final leads = _pastLead ? const <SyncTvRoom>[] : spotlights.values;
     final candidates = leads.followedBy(members);
     // Keep the newest deferred cards mounted when all candidates fail.
@@ -799,9 +849,8 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
                         // the offset without producing a scroll-end event.
                         NotificationListener<ScrollMetricsNotification>(
                           onNotification: _memberResized,
-                          child: NotificationListener<ScrollEndNotification>(
-                            onNotification: (event) =>
-                                _memberViewport(event.metrics, event.depth),
+                          child: NotificationListener<ScrollNotification>(
+                            onNotification: _memberScrolled,
                             child: _HorizontalRoomRail(
                               title: context.l10n.continueWatchingRooms,
                               height: _scaledRoomHeight(context, 184),
