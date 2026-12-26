@@ -103,7 +103,7 @@ async fn decode_one(prefix: &[u8], format: &str) -> Option<Bytes> {
         (jpeg.len() <= MAX_JPEG && jpeg.starts_with(b"\xff\xd8\xff") && jpeg.ends_with(b"\xff\xd9"))
             .then(|| Bytes::from(jpeg))
     };
-    let (_, jpeg) = tokio::join!(write, read);
+    let ((), jpeg) = tokio::join!(write, read);
     let jpeg = jpeg?;
     child.wait().await.ok()?.success().then_some(jpeg)
 }

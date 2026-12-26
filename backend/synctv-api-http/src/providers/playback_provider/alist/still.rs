@@ -173,7 +173,7 @@ pub(super) async fn respond(
             if check {
                 return Ok(StatusCode::CONFLICT.into_response());
             }
-            let frame = fill_once(key, extract(&state, &control, req.clone())).await;
+            let frame = Box::pin(fill_once(key, extract(&state, &control, req.clone()))).await;
             // A switch or revocation can race a slow extraction or a shared fill.
             if frame.is_ok() && key != authorize().await? {
                 return Err(ApiError::Authorization("Still unavailable".into()));
@@ -227,7 +227,8 @@ async fn extent(
         return None;
     }
     if end < prefix.bytes.len() as u64 {
-        return Some(prefix.bytes.get(start as usize..=end as usize)?.to_vec());
+        let range = usize::try_from(start).ok()?..=usize::try_from(end).ok()?;
+        return Some(prefix.bytes.get(range)?.to_vec());
     }
     let mut req = original.clone();
     req.range = Some(format!("bytes={start}-{end}"));
@@ -363,8 +364,8 @@ mod tests {
         };
         let key = [1; 32];
         let (left, right) = tokio::join!(fill_once(key, read()), fill_once(key, read()));
-        let first = left.unwrap();
-        let other = right.unwrap();
+        let first = left.expect("first fill succeeds");
+        let other = right.expect("concurrent request shares the frame");
         assert_eq!(first.jpeg, frame);
         assert_eq!(first.id, other.id);
         let response = first.clone().response(false);
@@ -376,20 +377,29 @@ mod tests {
             check.headers()["x-violet-frame"]
         );
         assert_eq!(response.headers()["x-violet-frame"].as_bytes().len(), 32);
-        let all_slots = SLOTS.try_acquire_many(2).unwrap();
-        assert_eq!(fill_once(key, read()).await.unwrap().id, first.id);
+        let all_slots = SLOTS.try_acquire_many(2).expect("both slots released");
         assert_eq!(
-            *fill_once([2; 32], read()).await.err().unwrap(),
+            fill_once(key, read()).await.expect("cache hit").id,
+            first.id
+        );
+        assert_eq!(
+            *fill_once([2; 32], read())
+                .await
+                .err()
+                .expect("no slots available"),
             FillError::Busy
         );
         assert_eq!(reads.load(Ordering::SeqCst), 1);
         drop(all_slots);
-        let next = fill_once([2; 32], read()).await.unwrap();
+        let next = fill_once([2; 32], read()).await.expect("slot available");
         assert_eq!(next.jpeg, frame);
         assert_ne!(next.id, first.id);
         assert!(fill_once([3; 32], async { None }).await.is_err());
         assert_eq!(
-            *fill_once([3; 32], read()).await.err().unwrap(),
+            *fill_once([3; 32], read())
+                .await
+                .err()
+                .expect("failure cached briefly"),
             FillError::Unavailable
         );
         assert_eq!(reads.load(Ordering::SeqCst), 2);

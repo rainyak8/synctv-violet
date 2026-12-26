@@ -12,8 +12,9 @@ use synctv_proto::playback_provider::alist::GetAlistFileStreamRequest;
 use tokio::io::AsyncReadExt;
 use tokio_util::io::{ReaderStream, StreamReader};
 
-const BLOCK: u64 = 32 * 1024;
-const MAX_INDEX: u64 = 4 * 1024 * 1024;
+const BLOCK_BYTES: usize = 32 * 1024;
+const BLOCK: u64 = BLOCK_BYTES as u64;
+const MAX_INDEX_BYTES: usize = 4 * 1024 * 1024;
 const LOOKAHEAD: u64 = 4 * BLOCK;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,7 +79,7 @@ fn prefix_length(first: &[u8], size: u64) -> Option<u64> {
     }
     let end = offset as u64 + u64::from(field(offset)?);
     let count = end.div_ceil(BLOCK) * BLOCK + LOOKAHEAD;
-    (end >= 8 * BLOCK && count <= MAX_INDEX && count < size).then_some(count)
+    (end >= 8 * BLOCK && count <= MAX_INDEX_BYTES as u64 && count < size).then_some(count)
 }
 
 // MP4 sample tables contain many consecutive four-byte entries. Group each
@@ -103,7 +104,7 @@ pub(super) async fn negotiate(response: Response, encoding: Encoding) -> Respons
     // A metadata-only first message from the provider can have an empty body.
     let first = loop {
         match source.next().await {
-            Some(Ok(chunk)) if chunk.is_empty() => continue,
+            Some(Ok(chunk)) if chunk.is_empty() => {}
             item => break item,
         }
     };
@@ -123,7 +124,7 @@ pub(super) async fn negotiate(response: Response, encoding: Encoding) -> Respons
         if left == 0 {
             return Ok(None);
         }
-        let mut block = vec![0; BLOCK as usize];
+        let mut block = vec![0; BLOCK_BYTES];
         input.read_exact(&mut block).await?;
         if encoding == Encoding::GzipDelta4 {
             let mut filtered = vec![0; block.len()];
@@ -164,7 +165,7 @@ pub(super) async fn negotiate(response: Response, encoding: Encoding) -> Respons
     );
     Response::from_parts(
         parts,
-        Body::from_stream(ReaderStream::with_capacity(gzip, BLOCK as usize)),
+        Body::from_stream(ReaderStream::with_capacity(gzip, BLOCK_BYTES)),
     )
 }
 
@@ -177,7 +178,8 @@ mod tests {
         let mut bytes: Vec<u8> = (0..32 * BLOCK).map(|i| (i % 239) as u8).collect();
         bytes[..4].copy_from_slice(&24_u32.to_be_bytes());
         bytes[4..8].copy_from_slice(b"ftyp");
-        bytes[24..28].copy_from_slice(&(9_u32 * BLOCK as u32).to_be_bytes());
+        let moov = u32::try_from(9 * BLOCK).expect("sample moov fits a 32-bit box");
+        bytes[24..28].copy_from_slice(&moov.to_be_bytes());
         bytes[28..32].copy_from_slice(b"moov");
         bytes
     }
@@ -236,7 +238,7 @@ mod tests {
     #[tokio::test]
     async fn returns_original_prefix_as_distinct_private_representation() -> anyhow::Result<()> {
         let raw = movie();
-        let split = 14 * BLOCK as usize;
+        let split = 14 * BLOCK_BYTES;
         let chunks = vec![
             Bytes::new(),
             Bytes::copy_from_slice(&raw[..4096]),
@@ -310,7 +312,7 @@ mod tests {
         for enc in [Encoding::Gzip, Encoding::GzipDelta4] {
             let r = negotiate(response(Body::from(movie()[..4096].to_vec())), enc).await;
             assert_eq!(r.status(), StatusCode::OK);
-            assert!(to_bytes(r.into_body(), MAX_INDEX as usize).await.is_err());
+            assert!(to_bytes(r.into_body(), MAX_INDEX_BYTES).await.is_err());
         }
     }
 
@@ -318,9 +320,9 @@ mod tests {
     async fn delta4_resets_on_block_boundaries_even_with_uneven_input() -> anyhow::Result<()> {
         let mut raw = movie();
         for (i, byte) in raw.iter_mut().enumerate().skip(4096) {
-            *byte = i.wrapping_mul(i / 17 + 83) as u8;
+            *byte = i.wrapping_mul(i / 17 + 83).to_le_bytes()[0];
         }
-        let end = 14 * BLOCK as usize;
+        let end = 14 * BLOCK_BYTES;
         let parts: Vec<_> = raw[..end]
             .chunks(9137)
             .map(|part| Ok::<_, std::io::Error>(Bytes::copy_from_slice(part)))
@@ -328,13 +330,15 @@ mod tests {
         let source = stream::iter(parts).chain(stream::once(async { panic!("overread") }));
         let result = negotiate(response(Body::from_stream(source)), Encoding::GzipDelta4).await;
         assert_eq!(result.headers()["x-violet-index-filter"], "delta4");
-        let compressed = to_bytes(result.into_body(), MAX_INDEX as usize).await?;
+        let compressed = to_bytes(result.into_body(), MAX_INDEX_BYTES).await?;
         let mut decoder = async_compression::tokio::bufread::GzipDecoder::new(&compressed[..]);
         let mut filtered = Vec::new();
         decoder.read_to_end(&mut filtered).await?;
         assert_eq!(filtered.len(), end);
         let mut restored = Vec::new();
-        for block in filtered.chunks_exact(BLOCK as usize) {
+        let (blocks, remainder) = filtered.as_chunks::<BLOCK_BYTES>();
+        assert!(remainder.is_empty());
+        for block in blocks {
             let mut last = [0u8; 4];
             for i in 0..block.len() {
                 let lane = i % 4;
