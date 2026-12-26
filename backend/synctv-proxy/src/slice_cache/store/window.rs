@@ -14,6 +14,25 @@ use super::{
     slice_cache_key, warn_upstream_slice_rejection,
 };
 
+// Called only after validating the extent and declared length. For early
+// commitment additionally require unambiguous framing and an explicit total.
+fn framed_range(response: &reqwest::Response) -> bool {
+    use reqwest::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG, LAST_MODIFIED};
+    let headers = response.headers();
+    headers.get_all(CONTENT_LENGTH).iter().count() == 1
+        && response.content_length().is_some()
+        && headers.get_all(CONTENT_RANGE).iter().count() == 1
+        && headers
+            .get(CONTENT_RANGE)
+            .is_some_and(|v| !v.as_bytes().contains(&b'*'))
+        && headers.get_all(ETAG).iter().count() == 1
+        && headers.get_all(LAST_MODIFIED).iter().count() <= 1
+        && headers.get_all(CONTENT_ENCODING).iter().count() <= 1
+        && headers
+            .get(CONTENT_ENCODING)
+            .is_none_or(|v| v.as_bytes().eq_ignore_ascii_case(b"identity"))
+}
+
 impl SliceCache {
     /// Stop at a hit or in-flight read. Stale entries normally require
     /// single-slice conditional validation. Paired stamps require a real
@@ -81,7 +100,7 @@ impl SliceCache {
         mut fetch: SliceFetchRequest<'_>,
         mut last: u64,
         mut version: Option<WindowVersion>,
-        output: Option<mpsc::Sender<FetchedSlice>>,
+        output: Option<mpsc::Sender<(FetchedSlice, bool)>>,
     ) -> anyhow::Result<Option<reqwest::Response>> {
         let resource = Self::meta_key(fetch.url, fetch.provider_headers);
         let meta_lock = self.resource_meta_lock(&resource);
@@ -138,7 +157,7 @@ impl SliceCache {
                             );
                         }
                         if let Some(output) = &output {
-                            output.try_send(slice)?;
+                            output.try_send((slice, false))?;
                         }
                     }
                     SliceFetchResult::Bypass(response) => return Ok(Some(response)),
@@ -215,6 +234,14 @@ impl SliceCache {
                     WindowVersion::from_headers(meta.etag.clone(), meta.last_modified.clone());
             }
             drop(metadata_guard);
+            // Only a single, length-framed 206 can authorize early delivery
+            // of a whole bounded window. A hole or lock may split this read:
+            // the next GET could still be rejected, so defer commitment.
+            let covers_window = end_index == last
+                && output.is_some()
+                && framed_range(&response)
+                && (matches!(version, Some(WindowVersion::Paired { .. }))
+                    || meta.etag.as_deref().is_some_and(strong_etag));
             // No declared length: require EOF and exact length before publishing.
             // With HTTP framing, emit each completed slice immediately and
             // discard only the unfinished tail on a seek or a connection error.
@@ -363,12 +390,9 @@ impl SliceCache {
                 }
                 drop(guard);
                 if let Some(output) = &output {
-                    output.try_send(Self::fetched_slice_from_meta(
-                        total,
-                        Some(&meta),
-                        data,
-                        CacheStatus::Miss,
-                    ))?;
+                    let slice =
+                        Self::fetched_slice_from_meta(total, Some(&meta), data, CacheStatus::Miss);
+                    output.try_send((slice, covers_window))?;
                 }
             }
             if speculative {

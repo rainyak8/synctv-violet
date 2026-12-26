@@ -91,7 +91,7 @@ pub(super) fn read_mode(
 // Keep the task attached to the response. Dropping the body during a seek
 // cancels pending network reads and releases any unfilled slice locks.
 struct Window {
-    chunks: mpsc::Receiver<FetchedSlice>,
+    chunks: mpsc::Receiver<(FetchedSlice, bool)>,
     task: AbortOnDropHandle<anyhow::Result<Option<reqwest::Response>>>,
 }
 
@@ -127,6 +127,14 @@ pub(super) async fn respond(
     let width = WINDOW_BYTES as u64 / size;
     let first_index = range_start / size;
     let last_index = range_end / size;
+    // Keep probes, other formats, partial trailing slices and multi-window
+    // requests on their normal path. A seek may start inside a slice.
+    let stream_window = context.stream_window
+        && !open_ended_seek
+        && !matches!(initial, Initial::Probe(_))
+        && last_index - first_index < width
+        && range_end % size == size - 1
+        && read_mode(cache, context.url, None) == ReadMode::Merged;
     let (first, total, version, start) = match initial {
         Initial::Cold => (None, None, None, first_index),
         Initial::Probe(first) => {
@@ -192,8 +200,8 @@ pub(super) async fn respond(
     // Launch the first window before the caller starts polling the body.
     let end = (start + width - 1 - (start - align_to) % width).min(last_index);
     let mut window = spawn(start, end, total, version);
-    let first = if let Some(first) = first {
-        first
+    let (first, covers_window) = if let Some(first) = first {
+        (first, false)
     } else {
         // No follow-up request until the first complete slice passes all
         // normal validation. A denied seek must return the original status.
@@ -221,7 +229,7 @@ pub(super) async fn respond(
     // A seek to EOF can have a short tail. Deliver its first validated
     // slice immediately, retaining the configured limit for the rest.
     let bounded = context.range_header.is_some() && length <= RANGE_EAGER_ASSEMBLY_MAX_BYTES;
-    let eager = bounded && !open_ended_seek;
+    let eager = bounded && !open_ended_seek && !(stream_window && covers_window);
     let mut next = end + 1;
     let windows = std::iter::from_fn(move || {
         if next > last_index {
@@ -265,7 +273,7 @@ pub(super) async fn respond(
                     let Some(window) = pending.front_mut() else {
                         return Ok(None);
                     };
-                    if let Some(data) = window.chunks.recv().await {
+                    if let Some((data, _)) = window.chunks.recv().await {
                         let data = crop_slice_for_range(
                             &data.slice.data,
                             index * size,

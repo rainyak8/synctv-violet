@@ -9,20 +9,36 @@ use axum::{
 };
 use futures::{StreamExt, stream};
 use synctv_proto::playback_provider::alist::GetAlistFileStreamRequest;
+use tokio::io::AsyncReadExt;
 use tokio_util::io::{ReaderStream, StreamReader};
 
 const BLOCK: u64 = 32 * 1024;
 const MAX_INDEX: u64 = 4 * 1024 * 1024;
 const LOOKAHEAD: u64 = 4 * BLOCK;
 
-pub(super) fn requested(headers: &HeaderMap, req: &GetAlistFileStreamRequest) -> bool {
-    !req.head
-        && req.mode_name == "direct"
-        && req.url_index == 0
-        && !headers.contains_key("x-violet-direct")
-        && !headers.contains_key("x-violet-still")
-        && headers.get_all("x-violet-index").iter().eq(["gzip"])
-        && headers.get_all(header::RANGE).iter().eq(["bytes=0-"])
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Encoding {
+    Gzip,
+    GzipDelta4,
+}
+
+pub(super) fn requested(headers: &HeaderMap, req: &GetAlistFileStreamRequest) -> Option<Encoding> {
+    if req.head
+        || req.mode_name != "direct"
+        || req.url_index != 0
+        || headers.contains_key("x-violet-direct")
+        || headers.contains_key("x-violet-still")
+        || headers.contains_key("x-violet-window")
+        || !headers.get_all(header::RANGE).iter().eq(["bytes=0-"])
+    {
+        return None;
+    }
+    let mut values = headers.get_all("x-violet-index").iter();
+    match (values.next()?.to_str().ok()?, values.next()) {
+        ("gzip", None) => Some(Encoding::Gzip),
+        ("gzip-delta4", None) => Some(Encoding::GzipDelta4),
+        _ => None,
+    }
 }
 
 fn full_range(response: &Response) -> Option<(u64, HeaderValue)> {
@@ -65,7 +81,20 @@ fn prefix_length(first: &[u8], size: u64) -> Option<u64> {
     (end >= 8 * BLOCK && count <= MAX_INDEX && count < size).then_some(count)
 }
 
-pub(super) async fn negotiate(response: Response) -> Response {
+// MP4 sample tables contain many consecutive four-byte entries. Group each
+// byte position separately and store the difference modulo 256. Reset at each
+// reader block, so no state is needed across blocks or across requests.
+fn delta4(input: &[u8], output: &mut [u8]) {
+    for (lane, column) in output.chunks_exact_mut(input.len() / 4).enumerate() {
+        let mut last = 0;
+        for (dest, &value) in column.iter_mut().zip(input[lane..].iter().step_by(4)) {
+            *dest = value.wrapping_sub(last);
+            last = value;
+        }
+    }
+}
+
+pub(super) async fn negotiate(response: Response, encoding: Encoding) -> Response {
     let Some((size, validator)) = full_range(&response) else {
         return response;
     };
@@ -89,22 +118,30 @@ pub(super) async fn negotiate(response: Response) -> Response {
 
     // End the upstream reader at the exact block boundary. Do not buffer the
     // whole index or fetch one more chunk after the last byte.
-    let prefix = stream::try_unfold((count, input), |(left, mut input)| async move {
+    let input = StreamReader::new(input.map(|chunk| chunk.map_err(std::io::Error::other)));
+    let prefix = stream::try_unfold((count, input), move |(left, mut input)| async move {
         if left == 0 {
             return Ok(None);
         }
-        let mut data = input
-            .next()
-            .await
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?
-            .map_err(std::io::Error::other)?;
-        data.truncate(left as usize);
-        let remaining = left - data.len() as u64;
-        Ok::<_, std::io::Error>(Some((data, (remaining, input))))
+        let mut block = vec![0; BLOCK as usize];
+        input.read_exact(&mut block).await?;
+        if encoding == Encoding::GzipDelta4 {
+            let mut filtered = vec![0; block.len()];
+            delta4(&block, &mut filtered);
+            block = filtered;
+        }
+        Ok::<_, std::io::Error>(Some((
+            axum::body::Bytes::from(block),
+            (left - BLOCK, input),
+        )))
     });
     // Browsers force Accept-Encoding: identity on byte ranges. Negotiate an
     // explicit gzip payload, leaving HTTP content coding and Range untouched.
-    let gzip = GzipEncoder::with_quality(StreamReader::new(prefix), Level::Fastest);
+    let quality = match encoding {
+        Encoding::Gzip => Level::Fastest,
+        Encoding::GzipDelta4 => Level::Precise(2),
+    };
+    let gzip = GzipEncoder::with_quality(StreamReader::new(prefix), quality);
     parts.status = StatusCode::OK;
     let h = &mut parts.headers;
     h.clear();
@@ -117,6 +154,9 @@ pub(super) async fn negotiate(response: Response) -> Response {
         HeaderValue::from_static("application/gzip"),
     );
     h.insert("x-violet-index-validator", validator);
+    if encoding == Encoding::GzipDelta4 {
+        h.insert("x-violet-index-filter", HeaderValue::from_static("delta4"));
+    }
     let range = format!("bytes 0-{}/{size}", count - 1);
     h.insert(
         "x-violet-index-range",
@@ -164,24 +204,33 @@ mod tests {
             ..Default::default()
         };
         h.insert(header::RANGE, HeaderValue::from_static("bytes=0-"));
-        assert!(!requested(&h, &req));
+        assert!(requested(&h, &req).is_none());
         h.insert("x-violet-index", HeaderValue::from_static("gzip"));
-        assert!(requested(&h, &req));
+        assert_eq!(requested(&h, &req), Some(Encoding::Gzip));
+        h.insert("x-violet-index", HeaderValue::from_static("unknown"));
+        assert!(requested(&h, &req).is_none());
+        h.insert("x-violet-index", HeaderValue::from_static("gzip-delta4"));
+        assert_eq!(requested(&h, &req), Some(Encoding::GzipDelta4));
         req.head = true;
-        assert!(!requested(&h, &req));
+        assert!(requested(&h, &req).is_none());
         req.head = false;
         for value in ["bytes=0-0", "bytes=1-", "bytes=0-5,9-"] {
             h.insert(header::RANGE, HeaderValue::from_static(value));
-            assert!(!requested(&h, &req));
+            assert!(requested(&h, &req).is_none());
         }
         h.insert(header::RANGE, HeaderValue::from_static("bytes=0-"));
-        for name in ["x-violet-direct", "x-violet-still", "x-violet-index"] {
+        for name in [
+            "x-violet-direct",
+            "x-violet-still",
+            "x-violet-index",
+            "x-violet-window",
+        ] {
             let mut invalid = h.clone();
             invalid.append(name, HeaderValue::from_static("1"));
-            assert!(!requested(&invalid, &req));
+            assert!(requested(&invalid, &req).is_none());
         }
         req.mode_name = "violet_mkv".into();
-        assert!(!requested(&h, &req));
+        assert!(requested(&h, &req).is_none());
     }
 
     #[tokio::test]
@@ -196,7 +245,7 @@ mod tests {
         let source = stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>)).chain(
             stream::once(async { panic!("read beyond requested prefix") }),
         );
-        let result = negotiate(response(Body::from_stream(source))).await;
+        let result = negotiate(response(Body::from_stream(source)), Encoding::Gzip).await;
         let h = result.headers();
         assert_eq!(result.status(), StatusCode::OK);
         assert_eq!(h["x-violet-index-validator"], "\"v1\"");
@@ -207,6 +256,7 @@ mod tests {
         assert!(!h.contains_key(header::CONTENT_ENCODING));
         assert!(!h.contains_key(header::CONTENT_LENGTH));
         assert_eq!(h[header::CONTENT_TYPE], "application/gzip");
+        assert!(!h.contains_key("x-violet-index-filter"));
         let compressed = to_bytes(result.into_body(), split).await?;
         assert!(compressed.len() < split / 2);
         let mut decoder = async_compression::tokio::bufread::GzipDecoder::new(&compressed[..]);
@@ -248,7 +298,7 @@ mod tests {
                 _ => {}
             }
             let old = (r.status(), r.headers().clone());
-            let r = negotiate(r).await;
+            let r = negotiate(r, Encoding::GzipDelta4).await;
             assert_eq!((r.status(), r.headers().clone()), old);
             assert_eq!(to_bytes(r.into_body(), raw.len()).await?, raw);
         }
@@ -257,8 +307,42 @@ mod tests {
 
     #[tokio::test]
     async fn truncated_body_is_not_a_valid_segment() {
-        let r = negotiate(response(Body::from(movie()[..4096].to_vec()))).await;
-        assert_eq!(r.status(), StatusCode::OK);
-        assert!(to_bytes(r.into_body(), MAX_INDEX as usize).await.is_err());
+        for enc in [Encoding::Gzip, Encoding::GzipDelta4] {
+            let r = negotiate(response(Body::from(movie()[..4096].to_vec())), enc).await;
+            assert_eq!(r.status(), StatusCode::OK);
+            assert!(to_bytes(r.into_body(), MAX_INDEX as usize).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn delta4_resets_on_block_boundaries_even_with_uneven_input() -> anyhow::Result<()> {
+        let mut raw = movie();
+        for (i, byte) in raw.iter_mut().enumerate().skip(4096) {
+            *byte = i.wrapping_mul(i / 17 + 83) as u8;
+        }
+        let end = 14 * BLOCK as usize;
+        let parts: Vec<_> = raw[..end]
+            .chunks(9137)
+            .map(|part| Ok::<_, std::io::Error>(Bytes::copy_from_slice(part)))
+            .collect();
+        let source = stream::iter(parts).chain(stream::once(async { panic!("overread") }));
+        let result = negotiate(response(Body::from_stream(source)), Encoding::GzipDelta4).await;
+        assert_eq!(result.headers()["x-violet-index-filter"], "delta4");
+        let compressed = to_bytes(result.into_body(), MAX_INDEX as usize).await?;
+        let mut decoder = async_compression::tokio::bufread::GzipDecoder::new(&compressed[..]);
+        let mut filtered = Vec::new();
+        decoder.read_to_end(&mut filtered).await?;
+        assert_eq!(filtered.len(), end);
+        let mut restored = Vec::new();
+        for block in filtered.chunks_exact(BLOCK as usize) {
+            let mut last = [0u8; 4];
+            for i in 0..block.len() {
+                let lane = i % 4;
+                last[lane] = last[lane].wrapping_add(block[lane * (block.len() / 4) + i / 4]);
+                restored.push(last[lane]);
+            }
+        }
+        assert_eq!(restored, raw[..end]);
+        Ok(())
     }
 }

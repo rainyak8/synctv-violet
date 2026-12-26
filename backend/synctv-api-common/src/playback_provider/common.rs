@@ -968,6 +968,28 @@ pub async fn playback_transport_action_to_chunk_stream(
     action: PlaybackTransportAction,
     head: bool,
 ) -> Result<PlaybackProviderChunkStream, ApiError> {
+    forward_playback_action(deps, action, ProxyRead::normal(head)).await
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ProxyRead {
+    Head,
+    Get,
+    StreamingWindow,
+}
+
+impl ProxyRead {
+    pub(super) fn normal(head: bool) -> Self {
+        if head { Self::Head } else { Self::Get }
+    }
+}
+
+pub(super) async fn forward_playback_action(
+    deps: PlaybackTransportExecutorDeps<'_>,
+    action: PlaybackTransportAction,
+    read: ProxyRead,
+) -> Result<PlaybackProviderChunkStream, ApiError> {
+    let head = matches!(read, ProxyRead::Head);
     match action {
         PlaybackTransportAction::FetchAndForward {
             url,
@@ -988,24 +1010,27 @@ pub async fn playback_transport_action_to_chunk_stream(
                     synctv_proxy::slice_cache::SliceCacheProxyStrategy::Stream
                 }
             };
-            let response = deps
-                .proxy_slice_cache
-                .proxy(synctv_proxy::slice_cache::SliceCacheProxyRequest {
-                    method: if head {
-                        synctv_proxy::slice_cache::SliceCacheProxyMethod::Head
-                    } else {
-                        synctv_proxy::slice_cache::SliceCacheProxyMethod::Get
-                    },
-                    strategy,
-                    cache_enabled: deps.proxy_slice_cache.config().enabled,
-                    url: &url,
-                    provider_headers: &headers,
-                    range_header: range_header.as_deref(),
-                    request_control: deps.request_control,
-                    upstream_header_timeout: Some(synctv_proxy::DEFAULT_UPSTREAM_HEADER_TIMEOUT),
-                })
-                .await
-                .map_err(|error| map_proxy_execution_error(&error))?;
+            let request = synctv_proxy::slice_cache::SliceCacheProxyRequest {
+                method: if head {
+                    synctv_proxy::slice_cache::SliceCacheProxyMethod::Head
+                } else {
+                    synctv_proxy::slice_cache::SliceCacheProxyMethod::Get
+                },
+                strategy,
+                cache_enabled: deps.proxy_slice_cache.config().enabled,
+                url: &url,
+                provider_headers: &headers,
+                range_header: range_header.as_deref(),
+                request_control: deps.request_control,
+                upstream_header_timeout: Some(synctv_proxy::DEFAULT_UPSTREAM_HEADER_TIMEOUT),
+            };
+            let response = match read {
+                ProxyRead::StreamingWindow => {
+                    deps.proxy_slice_cache.proxy_bounded_stream(request).await
+                }
+                _ => deps.proxy_slice_cache.proxy(request).await,
+            }
+            .map_err(|error| map_proxy_execution_error(&error))?;
             Ok(axum_response_to_chunk_stream(response))
         }
         PlaybackTransportAction::FetchAndForwardCandidates {

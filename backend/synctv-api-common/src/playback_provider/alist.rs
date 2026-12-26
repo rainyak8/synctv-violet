@@ -10,8 +10,9 @@ use synctv_proto::playback_provider::alist::{
 
 use super::common::{
     HasPlaybackProviderAccessFields, HlsRewriteSigning, PlaybackProviderAccessRequest,
-    PlaybackProviderApiRuntime, PlaybackTransportExecutorDeps, playback_provider_route_base,
-    playback_transport_action_to_chunk_stream, verify_playback_provider_access_with_deps,
+    PlaybackProviderApiRuntime, PlaybackTransportExecutorDeps, ProxyRead, forward_playback_action,
+    playback_provider_route_base, playback_transport_action_to_chunk_stream,
+    verify_playback_provider_access_with_deps,
 };
 use crate::impls::ApiError;
 
@@ -52,7 +53,7 @@ async fn execute_alist_action_with_auth_retry<F, Fut>(
     store: std::sync::Arc<dyn synctv_core::provider::ProviderStore>,
     version: &str,
     executor_deps: PlaybackTransportExecutorDeps<'_>,
-    head: bool,
+    read: ProxyRead,
     mut action: F,
 ) -> Result<super::common::PlaybackProviderChunkStream, ApiError>
 where
@@ -66,7 +67,7 @@ where
             let action = action(store.clone());
             async move {
                 let action = action.await?;
-                playback_transport_action_to_chunk_stream(executor_deps, action, head).await
+                forward_playback_action(executor_deps, action, read).await
             }
         },
         || {
@@ -376,13 +377,28 @@ pub async fn get_alist_file_stream(
     deps: AlistPlaybackProviderDeps<'_>,
     req: GetAlistFileStreamRequest,
 ) -> Result<AlistFileStreamResponseStream, ApiError> {
+    get_alist_file_stream_with_window(deps, req, false).await
+}
+
+/// Only the signed HTTP file reader can opt into partial delivery. The choice
+/// is local to the proxy and must never be forwarded as a provider header.
+pub async fn get_alist_file_stream_with_window(
+    deps: AlistPlaybackProviderDeps<'_>,
+    req: GetAlistFileStreamRequest,
+    stream_window: bool,
+) -> Result<AlistFileStreamResponseStream, ApiError> {
     let store = verify_alist_file_access(&deps, &req).await?;
+    let read = if stream_window && !req.head && req.mode_name == "direct" && req.url_index == 0 {
+        ProxyRead::StreamingWindow
+    } else {
+        ProxyRead::normal(req.head)
+    };
     let stream = Box::pin(execute_alist_action_with_auth_retry(
         &deps,
         store,
         &req.version,
         deps.chunk_deps(),
-        req.head,
+        read,
         |store| async {
             deps.playback_provider_service
                 .file_stream_action(
@@ -439,7 +455,7 @@ pub async fn get_alist_transcoded_hls_manifest(
         store,
         &req.version,
         deps.chunk_deps_with_hls(&segment_base, &claims, &resource),
-        false,
+        ProxyRead::Get,
         |store| async {
             deps.playback_provider_service
                 .transcoded_hls_manifest_action(
@@ -513,7 +529,7 @@ pub async fn get_alist_transcoded_hls_resource(
         store,
         &req.version,
         executor_deps,
-        head,
+        ProxyRead::normal(head),
         |store| async {
             deps.playback_provider_service
                 .transcoded_hls_resource_action(
@@ -580,7 +596,7 @@ pub async fn get_alist_subtitle(
         store,
         &req.version,
         deps.chunk_deps(),
-        false,
+        ProxyRead::Get,
         |store| async {
             deps.playback_provider_service
                 .subtitle_action(

@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "progressive/bounded_stream.rs"]
+mod bounded_stream;
 #[path = "progressive/opening.rs"]
 mod opening;
 #[path = "progressive/read_ahead.rs"]

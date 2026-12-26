@@ -183,6 +183,32 @@ fn browser_direct_probe(headers: &HeaderMap, req: &GetAlistFileStreamRequest) ->
         && headers.get_all(header::RANGE).iter().eq(["bytes=0-0"])
 }
 
+// Early response headers require a client that can recover a missing tail.
+// Keep ordinary players, probes and all other modes on the default path.
+fn streaming_window(headers: &HeaderMap, req: &GetAlistFileStreamRequest) -> bool {
+    let Some(range) = req.range.as_deref() else {
+        return false;
+    };
+    if req.head
+        || req.mode_name != "direct"
+        || req.url_index != 0
+        || ["x-violet-direct", "x-violet-still", "x-violet-index"]
+            .iter()
+            .any(|&name| headers.contains_key(name))
+        || !headers.get_all("x-violet-window").iter().eq(["stream"])
+        || !headers.get_all(header::RANGE).iter().eq([range])
+    {
+        return false;
+    }
+    let Some((first, last)) = range.strip_prefix("bytes=").and_then(|s| s.split_once('-')) else {
+        return false;
+    };
+    let (Ok(start), Ok(end)) = (first.parse::<u64>(), last.parse::<u64>()) else {
+        return false;
+    };
+    !first.starts_with('+') && !last.starts_with('+') && end >= start && end - start < 1024 * 1024
+}
+
 fn vary_direct(mut response: Response) -> Response {
     response
         .headers_mut()
@@ -193,6 +219,9 @@ fn vary_direct(mut response: Response) -> Response {
     response
         .headers_mut()
         .append(header::VARY, HeaderValue::from_static("X-Violet-Index"));
+    response
+        .headers_mut()
+        .append(header::VARY, HeaderValue::from_static("X-Violet-Window"));
     response
 }
 
@@ -253,6 +282,7 @@ async fn alist_file_stream(
         return Ok(browser_direct_response(candidate));
     }
     let accept_index = mp4_index::requested(&headers, &req);
+    let window = streaming_window(&headers, &req);
     let state_for_stream = state.clone();
     let response = stream_http_response::<AlistFileStreamResponse, _>(
         state,
@@ -261,9 +291,10 @@ async fn alist_file_stream(
         move |request_control| {
             let state = state_for_stream;
             async move {
-                synctv_api_common::playback_provider::alist::get_alist_file_stream(
+                synctv_api_common::playback_provider::alist::get_alist_file_stream_with_window(
                     alist_deps(&state, Some(&request_control)),
                     req,
+                    window,
                 )
                 .await
             }
@@ -271,8 +302,8 @@ async fn alist_file_stream(
         },
     )
     .await?;
-    Ok(vary_direct(if accept_index {
-        mp4_index::negotiate(response).await
+    Ok(vary_direct(if let Some(encoding) = accept_index {
+        mp4_index::negotiate(response, encoding).await
     } else {
         response
     }))
@@ -626,6 +657,55 @@ mod tests {
         assert!(!browser_direct_probe(&headers, &req));
         headers.remove(header::RANGE);
         assert!(!browser_direct_probe(&headers, &req));
+    }
+
+    #[test]
+    fn only_explicit_bounded_original_gets_can_stream_early() {
+        let mut req = GetAlistFileStreamRequest {
+            mode_name: "direct".into(),
+            range: Some("bytes=131072-1179647".into()),
+            ..Default::default()
+        };
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::RANGE,
+            HeaderValue::from_static("bytes=131072-1179647"),
+        );
+        assert!(!streaming_window(&h, &req));
+        h.insert("x-violet-window", HeaderValue::from_static("stream"));
+        assert!(streaming_window(&h, &req));
+        for key in [
+            "range",
+            "x-violet-window",
+            "x-violet-index",
+            "x-violet-still",
+            "x-violet-direct",
+        ] {
+            let mut mixed = h.clone();
+            mixed.append(key, HeaderValue::from_static("stream"));
+            assert!(!streaming_window(&mixed, &req));
+        }
+        req.head = true;
+        assert!(!streaming_window(&h, &req));
+        req.head = false;
+        req.mode_name = "violet_mkv".into();
+        assert!(!streaming_window(&h, &req));
+        req.mode_name = "direct".into();
+        req.url_index = 1;
+        assert!(!streaming_window(&h, &req));
+        req.url_index = 0;
+        for value in [
+            "bytes=0-",
+            "bytes=1-0",
+            "bytes=0-3,7-8",
+            "bytes=0-1048576",
+            "bytes=-2",
+            "bytes=1-18446744073709551616",
+        ] {
+            req.range = Some(value.into());
+            h.insert(header::RANGE, HeaderValue::from_static(value));
+            assert!(!streaming_window(&h, &req));
+        }
     }
 
     #[tokio::test]

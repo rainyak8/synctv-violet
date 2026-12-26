@@ -107,6 +107,7 @@ pub struct SliceCacheProxyRequest<'a> {
 #[derive(Clone, Copy)]
 struct ProxyRequestContext<'a> {
     cache_enabled: bool,
+    stream_window: bool,
     url: &'a str,
     provider_headers: &'a ProviderHeaders,
     range_header: Option<&'a str>,
@@ -120,6 +121,25 @@ impl SliceCache {
         &self,
         request: SliceCacheProxyRequest<'_>,
     ) -> Result<Response, anyhow::Error> {
+        self.proxy_impl(request, false).await
+    }
+
+    /// Opt in only for authorized clients that detect truncated responses
+    /// and can recover a missing tail. On a single, validated OpenList MP4
+    /// window this can commit a 206 before the full body has arrived.
+    /// Keep ordinary players and candidate failover on [Self::proxy].
+    pub async fn proxy_bounded_stream(
+        &self,
+        request: SliceCacheProxyRequest<'_>,
+    ) -> Result<Response, anyhow::Error> {
+        self.proxy_impl(request, true).await
+    }
+
+    async fn proxy_impl(
+        &self,
+        request: SliceCacheProxyRequest<'_>,
+        stream_window: bool,
+    ) -> Result<Response, anyhow::Error> {
         let SliceCacheProxyRequest {
             method,
             strategy,
@@ -132,6 +152,7 @@ impl SliceCache {
         } = request;
         let context = ProxyRequestContext {
             cache_enabled,
+            stream_window,
             url,
             provider_headers,
             range_header,
@@ -503,6 +524,7 @@ async fn proxy_slice_cache(
         range_header,
         request_control,
         upstream_header_timeout,
+        ..
     } = request;
     if !cache_enabled {
         return stream_through_with_status(StreamThroughRequest {
@@ -550,7 +572,7 @@ async fn proxy_slice_cache(
         && end - start >= 2 * cache.config().slice_size as u64 - 1
         && end - start < RANGE_EAGER_ASSEMBLY_MAX_BYTES
     {
-        // This response will be fully checked before commit anyway. Leave
+        // Ordinary clients get a fully checked body before commit. Leave
         // open-ended reads on one-slice probes: if Content-Length is absent,
         // they would otherwise block until the end of the whole first window.
         return progressive::respond(
@@ -568,7 +590,7 @@ async fn proxy_slice_cache(
             .map_err(proxy_error_from_client_range_error)?;
         // A previous range has already established the size and version.
         // A bounded seek can also include its first slice in the same request.
-        // Keep small explicit ranges fully validated before committing the 206.
+        // By default, validate short ranges fully before committing the 206.
         let length = end - start + 1;
         let open_ended = matches!(plan, ClientRangePlan::OpenEnded { .. });
         let merge_first = match plan {
@@ -690,6 +712,7 @@ async fn proxy_full_response_cache(
         range_header,
         request_control,
         upstream_header_timeout,
+        ..
     } = request;
     if !cache_enabled || range_header.is_some() {
         return stream_through_with_status(StreamThroughRequest {
@@ -757,6 +780,7 @@ async fn proxy_head_slice_cache(
         range_header,
         request_control,
         upstream_header_timeout,
+        ..
     } = request;
     if !cache_enabled {
         return stream_head_through_with_status(StreamThroughRequest {
