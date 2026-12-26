@@ -96,6 +96,10 @@ async function fromFile(file,demuxer,signal,probe,args) {
     if (req.method==='HEAD') return res.end();
     const closed=new AbortController();
     res.once('close',()=>closed.abort());
+    // FFmpeg can hold the previous response until a seek receives headers.
+    // Send them on loopback so stale reads release their I/O slots before
+    // the requested body needs one of those slots.
+    if (file.rendition && m && start>0) res.flushHeaders();
     const connection=AbortSignal.any([jobs,closed.signal]);
     const request=pos=>{
       // MP4 often opens at byte zero, then immediately seeks to the
