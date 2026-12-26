@@ -20,6 +20,7 @@ use crate::providers::playback_provider::transport::{
     target_url,
 };
 
+mod mp4_index;
 mod still;
 mod still_decoder;
 mod still_keyframe;
@@ -96,6 +97,7 @@ impl PlaybackProviderHttpResponse for AlistThumbnailResponse {
             ("modeName" = String, Path),
             ("urlIndex" = u32, Path),
             ("X-Violet-Direct" = Option<String>, Header, description = "Set to 1 with Range bytes=0-0 to request a temporary browser playback URL"),
+            ("X-Violet-Index" = Option<String>, Header, description = "Set to gzip with Range bytes=0- to accept an MP4 prefix as application/gzip with X-Violet-Index-Range and X-Violet-Index-Validator"),
             ("X-Violet-Still" = Option<String>, Header, description = "With account bearer auth and Range bytes=0-0, use 1/check for member cards or public/public-check for discovery cards. Match X-Violet-Frame on successful revalidation."),
             ("X-Violet-Target" = Option<String>, Header, description = "Current targetHash, required only for a dynamic AList still"),
             ("Range" = Option<String>, Header),
@@ -189,6 +191,9 @@ fn vary_direct(mut response: Response) -> Response {
         .headers_mut()
         .append(header::VARY, HeaderValue::from_static("X-Violet-Still"));
     response
+        .headers_mut()
+        .append(header::VARY, HeaderValue::from_static("X-Violet-Index"));
+    response
 }
 
 fn browser_direct_response(candidate: Option<(String, String)>) -> Response {
@@ -247,8 +252,9 @@ async fn alist_file_stream(
             .map_err(crate::http::error::map_api_error)?;
         return Ok(browser_direct_response(candidate));
     }
+    let accept_index = mp4_index::requested(&headers, &req);
     let state_for_stream = state.clone();
-    stream_http_response::<AlistFileStreamResponse, _>(
+    let response = stream_http_response::<AlistFileStreamResponse, _>(
         state,
         request_meta,
         method,
@@ -264,8 +270,12 @@ async fn alist_file_stream(
             .boxed()
         },
     )
-    .await
-    .map(vary_direct)
+    .await?;
+    Ok(vary_direct(if accept_index {
+        mp4_index::negotiate(response).await
+    } else {
+        response
+    }))
 }
 
 #[cfg_attr(

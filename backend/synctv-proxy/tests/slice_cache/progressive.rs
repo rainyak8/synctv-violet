@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "progressive/opening.rs"]
+mod opening;
 #[path = "progressive/read_ahead.rs"]
 mod read_ahead;
 
@@ -103,8 +105,7 @@ async fn merged_ranges_are_single_flight_and_reusable_after_seeks() {
         );
     }
     let expected = vec![
-        (0, BLOCK - 1),
-        (BLOCK, MIB - 1),
+        (0, MIB - 1),
         (MIB, 2 * MIB - 1),
         (2 * MIB, 3 * MIB - 1),
         (3 * MIB, 4 * MIB - 1),
@@ -242,16 +243,15 @@ async fn openlist_video_ranges_use_warmed_metadata_but_no_extra_seek_probe() {
                 response.into_body().collect().await.unwrap().to_bytes(),
                 &data[seek..]
             );
-            assert_eq!(
-                requests(&server).await,
-                vec![
-                    (0, BLOCK - 1),
-                    (BLOCK, MIB - 1),
-                    (aligned, aligned + MIB - 1),
-                    (aligned + MIB, 4 * MIB + BLOCK - 1)
-                ],
-                "{ext}"
-            );
+            let mut expected = match ext {
+                "mp4" | "M4V" => vec![(0, MIB - 1)],
+                _ => vec![(0, BLOCK - 1), (BLOCK, MIB - 1)],
+            };
+            expected.extend([
+                (aligned, aligned + MIB - 1),
+                (aligned + MIB, 4 * MIB + BLOCK - 1),
+            ]);
+            assert_eq!(requests(&server).await, expected, "{ext}");
         }
     }
 }

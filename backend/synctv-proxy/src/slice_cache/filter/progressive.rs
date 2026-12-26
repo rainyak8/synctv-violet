@@ -18,8 +18,8 @@ use super::{
     CacheStatus, ClientRangePlan, FetchedSlice, ProxyRequestContext,
     RANGE_EAGER_ASSEMBLY_MAX_BYTES, RangeAssemblyError, SliceCache,
     apply_cached_slice_response_headers, check_stream_active, crop_slice_for_range,
-    format_content_range, stream_existing_response_with_status,
-    upstream_client_error_should_pass_through,
+    format_content_range, proxy_error_from_client_range_error, range_bounds_for_total,
+    stream_existing_response_with_status, upstream_client_error_should_pass_through,
 };
 use crate::slice_cache::etag::WindowVersion;
 use crate::slice_cache::types::SliceFetchRequest;
@@ -27,6 +27,7 @@ use crate::slice_cache::types::SliceFetchRequest;
 pub(super) const WINDOW_BYTES: usize = 1024 * 1024;
 
 pub(super) enum Initial {
+    Cold,
     Probe(FetchedSlice),
     Seek {
         version: WindowVersion,
@@ -126,46 +127,47 @@ pub(super) async fn respond(
     let width = WINDOW_BYTES as u64 / size;
     let first_index = range_start / size;
     let last_index = range_end / size;
-    let (first, total, version, mut next) = match initial {
+    let (first, total, version, start) = match initial {
+        Initial::Cold => (None, None, None, first_index),
         Initial::Probe(first) => {
             let total = first.slice.total_size;
             let version = WindowVersion::from_headers(
                 first.slice.etag.clone(),
                 first.slice.last_modified.clone(),
             );
-            (Some(first), total, version, first_index + 1)
+            (Some(first), Some(total), version, first_index + 1)
         }
         Initial::Seek {
             version,
             total_size,
-        } => (None, total_size, Some(version), first_index),
+        } => (None, Some(total_size), Some(version), first_index),
     };
-    let length = range_end - range_start + 1;
     let cache = cache.clone();
     let url = Arc::<str>::from(context.url);
     let headers = Arc::new(context.provider_headers.clone());
     let control = context.request_control.cloned();
     let timeout = context.upstream_header_timeout;
-    // A seek to EOF can have a short tail. Deliver its first validated
-    // slice immediately, retaining the configured limit for the rest.
-    let bounded = context.range_header.is_some() && length <= RANGE_EAGER_ASSEMBLY_MAX_BYTES;
-    let eager = bounded && !open_ended_seek;
     let concurrency = cache.config().range_fetch_concurrency.clamp(1, 2);
-    let align_to = if first.is_none() { first_index } else { 0 };
+    // Preserve the old absolute boundaries for nearby paired seeks so
+    // later windows overlap. Near a boundary, a very short opening window
+    // forces another request almost immediately. Start a full one instead.
+    let to_boundary = width - first_index % width;
+    let align_to = if first.is_some()
+        || (open_ended_seek
+            && to_boundary >= (width / 2).max(2)
+            && matches!(version, Some(WindowVersion::Paired { .. })))
+    {
+        0
+    } else {
+        first_index
+    };
     let window_control = control.clone();
-    let mut windows = std::iter::from_fn(move || {
-        if next > last_index {
-            return None;
-        }
-        let start = next;
-        let end = (start + width - 1 - (start - align_to) % width).min(last_index);
-        next = end + 1;
+    let spawn = move |start, end, total, version: Option<WindowVersion>| {
         let (tx, chunks) = mpsc::channel(WINDOW_BYTES / cache.config().slice_size);
         let cache = cache.clone();
         let url = url.clone();
         let headers = headers.clone();
         let control = window_control.clone();
-        let version = version.clone();
         let task = AbortOnDropHandle::new(tokio::spawn(async move {
             cache
                 .fetch_window(
@@ -173,24 +175,23 @@ pub(super) async fn respond(
                         url: &url,
                         provider_headers: &headers,
                         slice_index: start,
-                        known_total_size: Some(total),
+                        known_total_size: total,
                         request_control: control.as_ref(),
                         upstream_header_timeout: timeout,
                         bypass_on_non_partial: true,
                     },
                     end,
-                    version.as_ref(),
+                    version,
                     Some(tx),
                 )
                 .await
         }));
-        Some(Window { chunks, task })
-    });
+        Window { chunks, task }
+    };
 
     // Launch the first window before the caller starts polling the body.
-    let mut window = windows
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("Missing first window"))?;
+    let end = (start + width - 1 - (start - align_to) % width).min(last_index);
+    let mut window = spawn(start, end, total, version);
     let first = if let Some(first) = first {
         first
     } else {
@@ -204,6 +205,33 @@ pub(super) async fn respond(
         };
         first
     };
+    let total = first.slice.total_size;
+    let version =
+        WindowVersion::from_headers(first.slice.etag.clone(), first.slice.last_modified.clone());
+    let (_, range_end) = range_bounds_for_total(
+        ClientRangePlan::Explicit {
+            start: range_start,
+            end: range_end,
+        },
+        total,
+    )
+    .map_err(proxy_error_from_client_range_error)?;
+    let last_index = range_end / size;
+    let length = range_end - range_start + 1;
+    // A seek to EOF can have a short tail. Deliver its first validated
+    // slice immediately, retaining the configured limit for the rest.
+    let bounded = context.range_header.is_some() && length <= RANGE_EAGER_ASSEMBLY_MAX_BYTES;
+    let eager = bounded && !open_ended_seek;
+    let mut next = end + 1;
+    let windows = std::iter::from_fn(move || {
+        if next > last_index {
+            return None;
+        }
+        let start = next;
+        let end = (start + width - 1).min(last_index);
+        next = end + 1;
+        Some(spawn(start, end, Some(total), version.clone()))
+    });
     let pending = VecDeque::from([window]);
     let mut builder = Response::builder()
         .header("Content-Length", length.to_string())

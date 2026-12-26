@@ -130,7 +130,7 @@ impl SliceCache {
                     bypass_on_non_partial: true,
                 },
                 stop - 1,
-                Some(&version),
+                Some(version),
                 None,
             );
             // Any failed or abandoned fill releases its reservations. The

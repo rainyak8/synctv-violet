@@ -544,6 +544,25 @@ async fn proxy_slice_cache(
 
     let cached_meta = cache.get_resource_meta(url, provider_headers);
     let known_total_size = cached_meta.as_ref().and_then(|meta| meta.total_size);
+    if cached_meta.is_none()
+        && let ClientRangePlan::Explicit { start, end } = plan
+        && progressive::read_mode(cache, url, None) == progressive::ReadMode::Merged
+        && end - start >= 2 * cache.config().slice_size as u64 - 1
+        && end - start < RANGE_EAGER_ASSEMBLY_MAX_BYTES
+    {
+        // This response will be fully checked before commit anyway. Leave
+        // open-ended reads on one-slice probes: if Content-Length is absent,
+        // they would otherwise block until the end of the whole first window.
+        return progressive::respond(
+            cache,
+            request,
+            progressive::Initial::Cold,
+            start,
+            end,
+            false,
+        )
+        .await;
+    }
     if let Some(total_size) = known_total_size {
         let (start, end) = range_bounds_for_total(plan, total_size)
             .map_err(proxy_error_from_client_range_error)?;
@@ -567,7 +586,10 @@ async fn proxy_slice_cache(
             && meta.supports_ranges
             && meta.status == Some(StatusCode::PARTIAL_CONTENT.as_u16())
             && let Some(version) = WindowVersion::from_headers(meta.etag, meta.last_modified)
-            && version.reusable()
+            // A paired origin stamp is useful only to merge an actual
+            // progressive file request. Never speculate or resume with it.
+            && (version.reusable() || (matches!(version, WindowVersion::Paired { .. })
+                && progressive::read_mode(cache, url, None) == progressive::ReadMode::Merged))
             && progressive::read_mode(cache, url, Some((plan, length)))
                 == progressive::ReadMode::Merged
         {

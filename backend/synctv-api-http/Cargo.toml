@@ -102,6 +102,7 @@ webauthn-rs-proto.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tokio-stream.workspace = true
+async-compression.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 

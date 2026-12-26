@@ -28,6 +28,7 @@ workspace = true
 [dependencies]
 axum.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
+httpdate = "1"
 futures.workspace = true
 url.workspace = true
 percent-encoding.workspace = true

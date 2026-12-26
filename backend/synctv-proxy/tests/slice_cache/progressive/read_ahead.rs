@@ -51,7 +51,15 @@ async fn last_modified_to_etag_invalidates_old_slices_and_allows_a_clean_seek() 
         first.into_body().collect().await.unwrap().to_bytes(),
         &[2][..]
     );
-    assert_eq!(requests(&server).await.len(), 5);
+    assert_eq!(
+        requests(&server).await,
+        [
+            (0, BLOCK - 1),
+            (0, BLOCK - 1),
+            (MIB, MIB + MIB / 2 - 1),
+            (MIB, MIB + MIB / 2 - 1),
+        ]
+    );
 }
 
 #[tokio::test]

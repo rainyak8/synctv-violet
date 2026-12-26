@@ -16,6 +16,15 @@ pub(super) fn strong_etag(value: &str) -> bool {
         .is_some_and(|tag| tag.bytes().all(|b| b.is_ascii_graphic() && b != b'"'))
 }
 
+/// Some OpenList file origins send an unquoted 32-digit hex value alongside
+/// an HTTP date. Compare both strings verbatim. This is not a strong ETag.
+pub(super) fn paired_stamp(tag: &str, date: &str) -> bool {
+    tag.len() == 32
+        && tag.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && date.len() == 29
+        && httpdate::parse_http_date(date).is_ok_and(|time| httpdate::fmt_http_date(time) == date)
+}
+
 /// Pin a window to the same validator used by normal slice reads. Some
 /// OpenList providers send a Last-Modified timestamp but no ETag. Timestamps
 /// can validate a complete range of a known size, never an If-Range retry.
@@ -23,21 +32,28 @@ pub(super) fn strong_etag(value: &str) -> bool {
 pub(super) enum WindowVersion {
     Etag(String),
     Modified(String),
+    Paired { tag: String, date: String },
+    Unversioned,
 }
 
 impl WindowVersion {
     pub(super) fn from_headers(etag: Option<String>, modified: Option<String>) -> Option<Self> {
-        etag.map(Self::Etag).or_else(|| {
-            modified
-                .filter(|value| !value.trim().is_empty())
-                .map(Self::Modified)
-        })
+        match (etag, modified) {
+            (Some(tag), Some(date)) if paired_stamp(&tag, &date) => {
+                Some(Self::Paired { tag, date })
+            }
+            (Some(tag), _) => Some(Self::Etag(tag)),
+            (None, Some(date)) if !date.trim().is_empty() => Some(Self::Modified(date)),
+            (None, None) => Some(Self::Unversioned),
+            _ => None,
+        }
     }
 
     pub(super) fn reusable(&self) -> bool {
         match self {
             Self::Etag(tag) => strong_etag(tag),
             Self::Modified(_) => true,
+            Self::Paired { .. } | Self::Unversioned => false,
         }
     }
 
@@ -45,6 +61,8 @@ impl WindowVersion {
         match self {
             Self::Etag(tag) => etag == Some(tag),
             Self::Modified(date) => etag.is_none() && modified == Some(date),
+            Self::Paired { tag, date } => etag == Some(tag) && modified == Some(date),
+            Self::Unversioned => etag.is_none() && modified.is_none(),
         }
     }
 }
@@ -75,6 +93,15 @@ pub struct CachedResourceMeta {
     /// When this metadata was last accessed. Used by `cleanup_stale_meta`
     /// to evict least-recently-accessed entries first.
     pub last_accessed: SystemTime,
+}
+
+impl CachedResourceMeta {
+    pub(super) fn has_paired_stamp(&self) -> bool {
+        self.etag
+            .as_deref()
+            .zip(self.last_modified.as_deref())
+            .is_some_and(|(tag, date)| paired_stamp(tag, date))
+    }
 }
 
 /// Data stored in any cache backend. Uses `SystemTime` (not `Instant`) so that

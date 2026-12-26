@@ -29,7 +29,7 @@ use crate::{
 use super::backend::{CacheBackend, SliceCacheBackend};
 use super::bounds::{aligned_request, response_extent};
 use super::config::{CacheBackendConfig, SliceCacheConfig};
-use super::etag::{CachedResourceMeta, StoredEntry};
+use super::etag::{CachedResourceMeta, StoredEntry, paired_stamp};
 use super::head::HeadFetchContext;
 use super::keys::{resource_meta_key, slice_cache_key};
 use super::maintenance::{MetaEvictionCandidate, UpdatingKeyGuard, ratio_u64};
@@ -91,21 +91,64 @@ const META_RETENTION_TARGET_DIVISOR: usize = 2;
 /// header timeout.
 const BACKGROUND_REVALIDATION_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// HEAD may omit validators. A transition from a timestamp to a tag does
-/// not establish that the old slices belong to the newly tagged entity.
-fn validators_changed(
-    previous: &(Option<String>, Option<String>),
-    current: &(Option<String>, Option<String>),
-) -> bool {
-    match (&previous.0, &current.0) {
-        (Some(previous), Some(current)) => previous != current,
-        (None, Some(_)) => previous.1.is_some(),
-        (None, None) => match (&previous.1, &current.1) {
-            (Some(previous), Some(current)) => previous != current,
-            _ => false,
-        },
-        _ => false,
+/// The length is part of the snapshot. A HEAD may replace it while a
+/// different window is still in flight, even if the origin reuses its tag.
+#[derive(PartialEq, Eq)]
+struct ResourceValidators {
+    tag: Option<String>,
+    date: Option<String>,
+    total: Option<u64>,
+}
+
+impl ResourceValidators {
+    fn from_meta(meta: &CachedResourceMeta) -> Self {
+        Self {
+            tag: meta.etag.clone(),
+            date: meta.last_modified.clone(),
+            total: meta.total_size,
+        }
     }
+
+    fn matches_meta(&self, meta: &CachedResourceMeta) -> bool {
+        self.tag == meta.etag && self.date == meta.last_modified && self.total == meta.total_size
+    }
+
+    fn matches_headers(&self, response: &reqwest::Response) -> bool {
+        self.tag.as_deref() == response.headers().get("etag").and_then(|h| h.to_str().ok())
+            && self.date.as_deref()
+                == response
+                    .headers()
+                    .get("last-modified")
+                    .and_then(|h| h.to_str().ok())
+    }
+
+    fn changed_after_head(&self, current: &Self) -> bool {
+        if matches!((self.total, current.total), (Some(a), Some(b)) if a != b) {
+            return true;
+        }
+        // HEAD may omit validators. A new ETag cannot establish that
+        // slices previously validated by date alone belong to this tag.
+        match (&self.tag, &current.tag) {
+            (Some(old_tag), Some(new_tag)) => {
+                old_tag != new_tag
+                    || paired_date_changed(old_tag, self.date.as_deref(), current.date.as_deref())
+            }
+            (Some(old_tag), None) => self
+                .date
+                .as_deref()
+                .is_some_and(|date| paired_stamp(old_tag, date)),
+            (None, Some(_)) => true,
+            (None, None) => current.date.is_some() && self.date != current.date,
+        }
+    }
+}
+
+fn paired_date_changed(tag: &str, old: Option<&str>, new: Option<&str>) -> bool {
+    old != new
+        && [old, new]
+            .into_iter()
+            .flatten()
+            .any(|date| paired_stamp(tag, date))
 }
 
 /// Per-key Mutex to prevent thundering herd on the same slice.
@@ -119,7 +162,7 @@ struct SliceRangeRequest {
 struct SliceResponseContext<'a> {
     meta_key: &'a str,
     key: &'a str,
-    requested_validators: Option<(Option<String>, Option<String>)>,
+    requested_validators: Option<ResourceValidators>,
     slice_index: u64,
     known_total_size: Option<u64>,
     range_start: u64,
@@ -664,19 +707,17 @@ impl SliceCache {
         if result.cache_status == CacheStatus::Miss
             && let Some(previous) = previous_validators
             && let Some(current) = self.resource_validators(&meta_key)
-            && validators_changed(&previous, &current)
+            && previous.changed_after_head(&current)
         {
             self.drop_resource_slices(&meta_key).await;
         }
         Ok(result)
     }
 
-    /// The `ETag` and `Last-Modified` a conditional request for the resource
-    /// would send.
-    fn resource_validators(&self, meta_key: &str) -> Option<(Option<String>, Option<String>)> {
+    fn resource_validators(&self, meta_key: &str) -> Option<ResourceValidators> {
         self.meta
             .get(meta_key)
-            .map(|meta| (meta.etag.clone(), meta.last_modified.clone()))
+            .map(|meta| ResourceValidators::from_meta(&meta))
     }
 
     // Slice fetch
@@ -792,6 +833,9 @@ impl SliceCache {
             // Check stale window for stale-while-revalidate.
             if self.config.stale_while_revalidate
                 && entry.is_stale(self.config.stale_max_age)
+                && !cached_meta
+                    .as_ref()
+                    .is_some_and(CachedResourceMeta::has_paired_stamp)
                 && let Some(total_size) = effective_total_size
             {
                 let status = if let Some(registration) =
@@ -856,9 +900,13 @@ impl SliceCache {
         let has_entry = existing.is_some();
         drop(existing);
 
-        let validators = cached_meta
-            .as_ref()
-            .filter(|meta| has_entry && (meta.etag.is_some() || meta.last_modified.is_some()));
+        // A bare tag is not a valid If-None-Match validator. A 304 based
+        // on the timestamp alone cannot establish both fields or the size.
+        let validators = cached_meta.as_ref().filter(|meta| {
+            has_entry
+                && (meta.etag.is_some() || meta.last_modified.is_some())
+                && !meta.has_paired_stamp()
+        });
         let request =
             self.build_slice_range_request(url, provider_headers, slice_index, validators)?;
         let range_start = request.range_start;
@@ -885,9 +933,7 @@ impl SliceCache {
             if let Some(previous) = validators {
                 anyhow::ensure!(
                     self.resource_validators(meta_key)
-                        .is_some_and(|(tag, date)| {
-                            tag == previous.etag && date == previous.last_modified
-                        }),
+                        .is_some_and(|v| v.matches_meta(previous)),
                     "Resource changed while revalidating slice"
                 );
             }
@@ -928,7 +974,7 @@ impl SliceCache {
             SliceResponseContext {
                 meta_key,
                 key,
-                requested_validators: cached_meta.map(|meta| (meta.etag, meta.last_modified)),
+                requested_validators: cached_meta.as_ref().map(ResourceValidators::from_meta),
                 slice_index,
                 known_total_size: effective_total_size,
                 range_start,
@@ -972,14 +1018,9 @@ impl SliceCache {
         anyhow::ensure!(
             validators == requested_validators
                 || (requested_validators.is_none()
-                    && validators.as_ref().is_some_and(|(tag, date)| {
-                        tag.as_deref() == resp.headers().get("etag").and_then(|h| h.to_str().ok())
-                            && date.as_deref()
-                                == resp
-                                    .headers()
-                                    .get("last-modified")
-                                    .and_then(|h| h.to_str().ok())
-                    })),
+                    && validators
+                        .as_ref()
+                        .is_some_and(|v| v.matches_headers(&resp))),
             "Resource changed while awaiting slice headers"
         );
         let (total_size, expected_len, meta) = self
@@ -992,15 +1033,20 @@ impl SliceCache {
                 self.config.slice_size,
             )
             .await?;
+        if requested_validators.is_none()
+            && let Some(current) = &validators
+        {
+            anyhow::ensure!(
+                current.total.is_none_or(|size| size == total_size),
+                "Resource size changed before validating first slice"
+            );
+        }
         drop(guard);
         let data = read_exact_slice_body(resp, expected_len, request_control).await?;
         let _guard = acquire().await?;
         let current = self.resource_validators(meta_key);
         anyhow::ensure!(
-            current == validators
-                || current.as_ref().is_some_and(|(tag, date)| {
-                    tag == &meta.etag && date == &meta.last_modified
-                }),
+            current == validators || current.as_ref().is_some_and(|v| v.matches_meta(&meta)),
             "Resource changed while reading slice body"
         );
         let fetched =
@@ -1104,9 +1150,26 @@ impl SliceCache {
             }
         }
 
-        if let Some((Some(existing_etag), _)) = &existing_validators {
+        if cr.complete_length.is_none()
+            && resp_etag
+                .as_deref()
+                .zip(resp_last_modified.as_deref())
+                .is_some_and(|(tag, date)| paired_stamp(tag, date))
+        {
+            anyhow::bail!("Missing resource length for unquoted ETag");
+        }
+        if let Some((Some(existing_etag), modified)) = &existing_validators {
             match &resp_etag {
-                Some(new_etag) if new_etag == existing_etag => {}
+                Some(new_etag) if new_etag == existing_etag => {
+                    if paired_date_changed(
+                        existing_etag,
+                        modified.as_deref(),
+                        resp_last_modified.as_deref(),
+                    ) {
+                        self.invalidate_resource(meta_key).await;
+                        anyhow::bail!("Last-Modified mismatch for unquoted ETag");
+                    }
+                }
                 Some(new_etag) => {
                     self.invalidate_resource(meta_key).await;
                     return Err(anyhow::anyhow!(
@@ -1131,6 +1194,15 @@ impl SliceCache {
             return Err(anyhow::anyhow!(
                 "Last-Modified mismatch or ETag appeared between slice fetches"
             ));
+        } else if matches!(existing_validators, Some((None, None)))
+            && (resp_etag.is_some() || resp_last_modified.is_some())
+            && self.drop_resource_slices(meta_key).await
+        {
+            // A metadata-only HEAD can legitimately omit validators. If
+            // bytes were cached, never relabel them with the first new tag.
+            self.read_ahead.forget(meta_key);
+            self.meta.remove(meta_key);
+            anyhow::bail!("Validator appeared after unversioned slices");
         }
 
         Ok((
@@ -1151,11 +1223,13 @@ impl SliceCache {
     }
 
     /// Removes the cached slices of a resource and keeps its metadata.
-    async fn drop_resource_slices(&self, resource: &str) {
+    async fn drop_resource_slices(&self, resource: &str) -> bool {
         let prefix = format!("{resource}-");
-        for key in self.backend.keys_with_prefix(&prefix) {
-            self.backend.remove(&key).await;
+        let keys = self.backend.keys_with_prefix(&prefix);
+        for key in &keys {
+            self.backend.remove(key).await;
         }
+        !keys.is_empty()
     }
 
     async fn invalidate_resource(&self, resource: &str) {
