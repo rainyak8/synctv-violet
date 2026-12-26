@@ -1,3 +1,4 @@
+import 'package:synctv_app/features/room/presentation/room_form_layout.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:synctv_app/contracts/synctv_models.dart';
@@ -46,7 +47,7 @@ class _JoinRoomDialogState extends State<_JoinRoomDialog> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _focusNode.requestFocus();
+      if (_current) _focusNode.requestFocus();
     });
   }
 
@@ -93,53 +94,52 @@ class _JoinRoomDialogState extends State<_JoinRoomDialog> {
           },
         ),
       },
-      child: AppDialog(
-        constraints: const BoxConstraints(maxWidth: 560),
-        icon: const Icon(Icons.login_rounded),
-        title: Text(
-          context.l10n.joinRoom,
-          style: Theme.of(context).textTheme.titleMedium,
-        ),
-        body: AppTextField(
-          controller: _controller,
-          focusNode: _focusNode,
-          label: context.l10n.roomIdOrInviteLink,
-          labelAbove: true,
-          hintText: context.l10n.roomIdOrInviteLinkHint,
-          enabled: !_joining,
-          errorText: _errorText,
-          textInputAction: TextInputAction.done,
-          minLines: 1,
-          maxLines: 3,
-          keyboardType: TextInputType.url,
-          autocorrect: false,
-          smartDashesType: SmartDashesType.disabled,
-          smartQuotesType: SmartQuotesType.disabled,
-          onChanged: (value) => setState(() {
-            _hasInput = value.trim().isNotEmpty;
-            _errorText = null;
-          }),
-          onSubmitted: (_) => _submit(),
-        ),
-        actions: [
-          AppActionButton(
-            label: context.l10n.cancel,
-            wrapLabel: true,
-            style: AppActionButtonStyle.outlined,
-            onPressed: () {
-              if (_current) Navigator.of(context).pop();
-            },
+      child: AppDialogFrame(
+        maxWidth: 480,
+        child: RoomFormLayout(
+          icon: Icons.login_rounded,
+          title: context.l10n.joinRoom,
+          body: AppTextField(
+            controller: _controller,
+            focusNode: _focusNode,
+            label: context.l10n.roomIdOrInviteLink,
+            labelAbove: true,
+            hintText: context.l10n.roomIdOrInviteLinkHint,
+            enabled: !_joining,
+            errorText: _errorText,
+            textInputAction: TextInputAction.done,
+            minLines: 1,
+            maxLines: MediaQuery.textScalerOf(context).scale(14) > 20 ? 1 : 3,
+            keyboardType: TextInputType.url,
+            autocorrect: false,
+            smartDashesType: SmartDashesType.disabled,
+            smartQuotesType: SmartQuotesType.disabled,
+            onChanged: (value) => setState(() {
+              _hasInput = value.trim().isNotEmpty;
+              _errorText = null;
+            }),
+            onSubmitted: (_) => _submit(),
           ),
-          AppActionButton(
-            label: _joining
-                ? context.l10n.searching
-                : context.l10n.continueAction,
-            icon: Icons.arrow_forward_rounded,
-            wrapLabel: true,
-            loading: _joining,
-            onPressed: _hasInput && !_joining ? _submit : null,
-          ),
-        ],
+          actions: [
+            AppActionButton(
+              label: context.l10n.cancel,
+              wrapLabel: true,
+              style: AppActionButtonStyle.outlined,
+              onPressed: () {
+                if (_current) Navigator.of(context).pop();
+              },
+            ),
+            AppActionButton(
+              label: _joining
+                  ? context.l10n.searching
+                  : context.l10n.continueAction,
+              icon: Icons.arrow_forward_rounded,
+              wrapLabel: true,
+              loading: _joining,
+              onPressed: _hasInput && !_joining ? _submit : null,
+            ),
+          ],
+        ),
       ),
     ),
   );
@@ -170,7 +170,7 @@ class _RoomPasswordDialogState extends State<_RoomPasswordDialog> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _focusNode.requestFocus();
+      if (_current) _focusNode.requestFocus();
     });
   }
 
@@ -216,55 +216,54 @@ class _RoomPasswordDialogState extends State<_RoomPasswordDialog> {
   }
 
   @override
-  Widget build(BuildContext context) => AppDialog(
-    constraints: const BoxConstraints(maxWidth: 500),
-    icon: const Icon(Icons.lock_outline_rounded),
-    title: Text(
-      context.l10n.enterRoomPassword,
-      style: Theme.of(context).textTheme.titleMedium,
-    ),
-    body: Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(widget.roomName, style: Theme.of(context).textTheme.bodyMedium),
-        const SizedBox(height: 16),
-        AppTextField(
-          controller: _controller,
-          focusNode: _focusNode,
-          label: context.l10n.roomPassword,
-          labelAbove: true,
-          hintText: context.l10n.roomPasswordJoinHint,
-          obscureText: true,
-          enabled: !_joining,
-          errorText: _errorText,
-          textInputAction: TextInputAction.done,
-          onChanged: (_) {
-            if (_errorText != null) setState(() => _errorText = null);
-          },
-          onSubmitted: (_) => _submit(),
+  Widget build(BuildContext context) => AppDialogFrame(
+    maxWidth: 480,
+    child: RoomFormLayout(
+      icon: Icons.lock_outline_rounded,
+      title: context.l10n.enterRoomPassword,
+      body: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(widget.roomName, style: Theme.of(context).textTheme.bodyMedium),
+          const SizedBox(height: 16),
+          AppTextField(
+            controller: _controller,
+            focusNode: _focusNode,
+            label: context.l10n.roomPassword,
+            labelAbove: true,
+            hintText: context.l10n.roomPasswordJoinHint,
+            obscureText: true,
+            enabled: !_joining,
+            errorText: _errorText,
+            textInputAction: TextInputAction.done,
+            onChanged: (_) {
+              if (_errorText != null) setState(() => _errorText = null);
+            },
+            onSubmitted: (_) => _submit(),
+          ),
+        ],
+      ),
+      actions: [
+        AppActionButton(
+          label: context.l10n.cancel,
+          wrapLabel: true,
+          style: AppActionButtonStyle.outlined,
+          onPressed: _joining
+              ? null
+              : () {
+                  if (_current) Navigator.of(context).pop();
+                },
+        ),
+        AppActionButton(
+          label: _joining ? context.l10n.searching : context.l10n.joinRoom,
+          icon: Icons.login_rounded,
+          wrapLabel: true,
+          loading: _joining,
+          onPressed: _joining ? null : _submit,
         ),
       ],
     ),
-    actions: [
-      AppActionButton(
-        label: context.l10n.cancel,
-        wrapLabel: true,
-        style: AppActionButtonStyle.outlined,
-        onPressed: _joining
-            ? null
-            : () {
-                if (_current) Navigator.of(context).pop();
-              },
-      ),
-      AppActionButton(
-        label: _joining ? context.l10n.searching : context.l10n.joinRoom,
-        icon: Icons.login_rounded,
-        wrapLabel: true,
-        loading: _joining,
-        onPressed: _joining ? null : _submit,
-      ),
-    ],
   );
 }
 

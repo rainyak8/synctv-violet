@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synctv_app/contracts/public_models.dart';
@@ -11,6 +13,80 @@ import 'package:synctv_app/src/generated/proto/common.pbenum.dart' as common;
 import '../../../test_app.dart';
 
 void main() {
+  testWidgets('a dismissed create cannot pop the page opened after it', (
+    tester,
+  ) async {
+    final gateway = await _pumpCreateRoomDialog(
+      tester,
+      common.RoomPasswordPolicy.ROOM_PASSWORD_POLICY_OPTIONAL,
+      surfaceSize: const Size(800, 1200),
+    );
+    final pending = gateway.pending = Completer<void>();
+    await tester.enterText(find.byType(TextField).first, 'Screen');
+    await tester.tap(find.text('Create room').last);
+    await tester.pump();
+    expect(gateway.createdIsPublic, isTrue);
+    final navigator = Navigator.of(
+      tester.element(find.byType(TextField).first),
+    );
+    navigator.pop();
+    unawaited(
+      navigator.push(
+        MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Text('Replacement screen')),
+        ),
+      ),
+    );
+    // The dialog remains mounted during the reverse animation.
+    await tester.pump();
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Replacement screen'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final (size, inset, scale) in [
+    (const Size(568, 320), 180.0, 1.0),
+    (const Size(320, 568), 260.0, 3.0),
+  ]) {
+    testWidgets('creation remains editable at $size, scale $scale', (
+      tester,
+    ) async {
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      addTearDown(tester.view.resetViewInsets);
+      final gateway = await _pumpCreateRoomDialog(
+        tester,
+        common.RoomPasswordPolicy.ROOM_PASSWORD_POLICY_REQUIRED,
+        surfaceSize: size,
+      );
+      final name = find.byType(TextField).first;
+      final editor = tester.state<EditableTextState>(
+        find.byType(EditableText).first,
+      );
+      await tester.enterText(name, 'Screen');
+      tester.view.viewInsets = FakeViewPadding(bottom: inset);
+      await tester.pumpAndSettle();
+      expect(
+        tester.state<EditableTextState>(find.byType(EditableText).first),
+        same(editor),
+      );
+      expect(editor.widget.focusNode.hasFocus, isTrue);
+      expect(name.hitTestable(), findsOneWidget);
+      expect(tester.getRect(name).bottom, lessThan(size.height - inset));
+      final create = find.text('Create room').last;
+      await tester.ensureVisible(create);
+      await tester.pumpAndSettle();
+      await tester.tap(create);
+      await tester.pumpAndSettle();
+      final password = find.byType(TextField).last;
+      expect(password.hitTestable(), findsOneWidget);
+      expect(tester.widget<TextField>(password).focusNode!.hasFocus, isTrue);
+      expect(gateway.createdIsPublic, isNull);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets('required password policy directly renders its password field', (
     tester,
   ) async {
@@ -185,6 +261,7 @@ final class _FakeRoomCreationGateway implements RoomCreationGateway {
   _FakeRoomCreationGateway(this.settings);
 
   final PublicSettingsInfo settings;
+  Completer<void>? pending;
   String? createdPassword;
   bool? createdIsPublic;
 
@@ -199,6 +276,7 @@ final class _FakeRoomCreationGateway implements RoomCreationGateway {
   }) async {
     createdPassword = password;
     createdIsPublic = isPublic;
+    if (pending != null) await pending!.future;
     return SyncTvRoom(
       roomId: 'room_created',
       roomName: name,

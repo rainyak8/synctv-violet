@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:synctv_app/l10n/l10n.dart';
@@ -6,7 +8,7 @@ import 'package:synctv_app/contracts/synctv_models.dart';
 import 'package:synctv_app/core/presentation/dependency_scope.dart';
 import 'package:synctv_app/features/room/application/room_creation_gateway.dart';
 import 'package:synctv_app/src/generated/proto/common.pbenum.dart' as common;
-import 'package:synctv_app/theme/app_responsive.dart';
+import 'package:synctv_app/features/room/presentation/room_form_layout.dart';
 import 'package:synctv_app/core/presentation/notifications/app_notifications.dart';
 import 'package:synctv_app/features/room/presentation/room_taxonomy.dart';
 import 'package:synctv_app/core/presentation/widgets/app_form_controls.dart';
@@ -56,6 +58,7 @@ class _CreateRoomDialogBodyState extends State<_CreateRoomDialogBody> {
   final _descriptionController = TextEditingController();
   final _passwordController = TextEditingController();
   final _nameFocus = FocusNode();
+  final _passwordFocus = FocusNode();
 
   PublicSettingsInfo? _settings;
   List<RoomCategoryInfo> _categories = const [];
@@ -78,9 +81,9 @@ class _CreateRoomDialogBodyState extends State<_CreateRoomDialogBody> {
     super.initState();
     _loadSettings();
     _loadTaxonomy();
-    WidgetsBinding.instance.addPostFrameCallback(
-      (_) => _nameFocus.requestFocus(),
-    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_current) _nameFocus.requestFocus();
+    });
   }
 
   @override
@@ -89,6 +92,7 @@ class _CreateRoomDialogBodyState extends State<_CreateRoomDialogBody> {
     _descriptionController.dispose();
     _passwordController.dispose();
     _nameFocus.dispose();
+    _passwordFocus.dispose();
     super.dispose();
   }
 
@@ -177,6 +181,8 @@ class _CreateRoomDialogBodyState extends State<_CreateRoomDialogBody> {
 
   bool get _needPassword => _passwordMode == _RoomPasswordMode.password;
 
+  bool get _current => mounted && ModalRoute.of(context)?.isCurrent == true;
+
   bool get _canSubmit =>
       !_creating &&
       !_loadingSettings &&
@@ -209,6 +215,7 @@ class _CreateRoomDialogBodyState extends State<_CreateRoomDialogBody> {
   }
 
   Future<void> _submit() async {
+    if (!_current) return;
     if (!_canSubmit) {
       if (_creationDisabled) {
         AppNotifications.showWarning(
@@ -225,7 +232,17 @@ class _CreateRoomDialogBodyState extends State<_CreateRoomDialogBody> {
       _nameError = nameError ?? '';
       _passwordError = passwordError ?? '';
     });
-    if (nameError != null || passwordError != null) return;
+    if (nameError != null || passwordError != null) {
+      final target = nameError != null ? _nameFocus : _passwordFocus;
+      target.requestFocus();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final field = target.context;
+        if (_current && field != null && field.mounted) {
+          unawaited(Scrollable.ensureVisible(field, alignment: 0.4));
+        }
+      });
+      return;
+    }
 
     setState(() => _creating = true);
     try {
@@ -237,7 +254,7 @@ class _CreateRoomDialogBodyState extends State<_CreateRoomDialogBody> {
         labelIds: _selectedLabelIdList,
         isPublic: _isPublic,
       );
-      if (!mounted) return;
+      if (!mounted || !_current) return;
       final pendingReview = !room.isActive;
       Navigator.pop(context);
       if (!widget.pageContext.mounted) return;
@@ -253,7 +270,7 @@ class _CreateRoomDialogBodyState extends State<_CreateRoomDialogBody> {
         debugPrint('Post-create room action failed: $error');
       }
     } catch (error) {
-      if (mounted) {
+      if (mounted && _current) {
         AppNotifications.showError(
           context,
           context.l10n.createRoomFailed(error.toString()),
@@ -284,7 +301,10 @@ class _CreateRoomDialogBodyState extends State<_CreateRoomDialogBody> {
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     final theme = Theme.of(context);
-    final isCompact = AppBreakpoints.isCompact(context);
+    void cancel() {
+      if (_current && !_creating) Navigator.of(context).pop();
+    }
+
     return Shortcuts(
       shortcuts: const {
         SingleActivator(LogicalKeyboardKey.enter, meta: true): _SubmitIntent(),
@@ -300,146 +320,102 @@ class _CreateRoomDialogBodyState extends State<_CreateRoomDialogBody> {
             },
           ),
         },
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            _CreateRoomHeader(
-              loading: _loadingSettings,
-              onClose: _creating ? null : () => Navigator.pop(context),
-            ),
-            Flexible(
-              child: AppSingleChildScrollView(
-                padding: EdgeInsets.fromLTRB(
-                  isCompact ? 18 : 24,
-                  18,
-                  isCompact ? 18 : 24,
-                  20,
-                ),
-                child: Form(
-                  key: _formKey,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      if (_settingsError != null) ...[
-                        _CreateRoomPolicyBanner(
-                          icon: Icons.cloud_off_outlined,
-                          text: l10n.createPolicyLoadFailed,
-                          tone: _PolicyTone.warning,
-                        ),
-                        const SizedBox(height: 16),
-                      ],
-                      if (_creationDisabled) ...[
-                        _CreateRoomPolicyBanner(
-                          icon: Icons.block_outlined,
-                          text: l10n.roomCreationDisabledBanner,
-                          tone: _PolicyTone.danger,
-                        ),
-                        const SizedBox(height: 16),
-                      ] else if (_settings?.roomCreationApprovalRequired ==
-                          true) ...[
-                        _CreateRoomPolicyBanner(
-                          icon: Icons.fact_check_outlined,
-                          text: l10n.roomReviewRequiredBanner,
-                          tone: _PolicyTone.info,
-                        ),
-                        const SizedBox(height: 16),
-                      ],
-                      Text(
-                        l10n.basicInformation,
-                        style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      AppTextField(
-                        controller: _nameController,
-                        focusNode: _nameFocus,
-                        label: l10n.roomName,
-                        hintText: l10n.roomNameHint,
-                        errorText: _submitted && _nameError.isNotEmpty
-                            ? _nameError
-                            : null,
-                        prefixIcon: Icons.meeting_room_outlined,
-                        enabled:
-                            !_creating &&
-                            !_creationDisabled &&
-                            _settingsError == null,
-                        textInputAction: TextInputAction.next,
-                        maxLength: 64,
-                        counterText: '',
-                        onChanged: (value) {
-                          if (!_submitted) return;
-                          setState(
-                            () => _nameError = _validateName(value) ?? '',
-                          );
-                        },
-                      ),
-                      const SizedBox(height: 12),
-                      AppTextField(
-                        controller: _descriptionController,
-                        label: l10n.roomDescription,
-                        hintText: l10n.roomDescriptionHint,
-                        prefixIcon: Icons.notes_outlined,
-                        enabled:
-                            !_creating &&
-                            !_creationDisabled &&
-                            _settingsError == null,
-                        minLines: 2,
-                        maxLines: 4,
-                        maxLength: 200,
-                      ),
-                      const SizedBox(height: 18),
-                      _buildTaxonomySection(theme),
-                      const SizedBox(height: 18),
-                      _buildAccessSection(theme),
-                    ],
+        child: RoomFormLayout(
+          title: l10n.createRoom,
+          icon: Icons.video_call_outlined,
+          onClose: _creating ? null : cancel,
+          loading: _loadingSettings,
+          summary: _footerText,
+          body: Form(
+            key: _formKey,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (_settingsError != null) ...[
+                  _CreateRoomPolicyBanner(
+                    icon: Icons.cloud_off_outlined,
+                    text: l10n.createPolicyLoadFailed,
+                    tone: _PolicyTone.warning,
                   ),
-                ),
-              ),
-            ),
-            AppPanelSurface(
-              padding: EdgeInsets.fromLTRB(
-                isCompact ? 18 : 24,
-                14,
-                isCompact ? 18 : 24,
-                18,
-              ),
-              color: theme.colorScheme.surface,
-              borderRadius: BorderRadius.zero,
-              clipBehavior: Clip.none,
-              border: Border(
-                top: BorderSide(
-                  color: theme.dividerColor.withValues(alpha: 0.55),
-                ),
-              ),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      _footerText,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 16),
-                  AppActionButton(
-                    onPressed: _creating ? null : () => Navigator.pop(context),
-                    icon: Icons.close_rounded,
-                    label: l10n.cancel,
-                    style: AppActionButtonStyle.outlined,
-                  ),
-                  const SizedBox(width: 10),
-                  AppActionButton(
-                    onPressed: _canSubmit ? _submit : null,
-                    icon: Icons.add_rounded,
-                    label: _creating ? l10n.creating : l10n.createRoom,
-                    loading: _creating,
-                  ),
+                  const SizedBox(height: 16),
                 ],
-              ),
+                if (_creationDisabled) ...[
+                  _CreateRoomPolicyBanner(
+                    icon: Icons.block_outlined,
+                    text: l10n.roomCreationDisabledBanner,
+                    tone: _PolicyTone.danger,
+                  ),
+                  const SizedBox(height: 16),
+                ] else if (_settings?.roomCreationApprovalRequired == true) ...[
+                  _CreateRoomPolicyBanner(
+                    icon: Icons.fact_check_outlined,
+                    text: l10n.roomReviewRequiredBanner,
+                    tone: _PolicyTone.info,
+                  ),
+                  const SizedBox(height: 16),
+                ],
+                Text(
+                  l10n.basicInformation,
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                AppTextField(
+                  controller: _nameController,
+                  focusNode: _nameFocus,
+                  label: l10n.roomName,
+                  hintText: l10n.roomNameHint,
+                  errorText: _submitted && _nameError.isNotEmpty
+                      ? _nameError
+                      : null,
+                  prefixIcon: Icons.meeting_room_outlined,
+                  enabled:
+                      !_creating &&
+                      !_creationDisabled &&
+                      _settingsError == null,
+                  textInputAction: TextInputAction.next,
+                  maxLength: 64,
+                  counterText: '',
+                  onChanged: (value) {
+                    if (!_submitted) return;
+                    setState(() => _nameError = _validateName(value) ?? '');
+                  },
+                ),
+                const SizedBox(height: 12),
+                AppTextField(
+                  controller: _descriptionController,
+                  label: l10n.roomDescription,
+                  hintText: l10n.roomDescriptionHint,
+                  prefixIcon: Icons.notes_outlined,
+                  enabled:
+                      !_creating &&
+                      !_creationDisabled &&
+                      _settingsError == null,
+                  minLines: 2,
+                  maxLines: 4,
+                  maxLength: 200,
+                ),
+                const SizedBox(height: 18),
+                _buildTaxonomySection(theme),
+                const SizedBox(height: 18),
+                _buildAccessSection(theme),
+              ],
+            ),
+          ),
+          actions: [
+            AppActionButton(
+              onPressed: _creating ? null : cancel,
+              label: l10n.cancel,
+              wrapLabel: true,
+              style: AppActionButtonStyle.outlined,
+            ),
+            AppActionButton(
+              onPressed: _canSubmit ? _submit : null,
+              icon: Icons.add_rounded,
+              label: _creating ? l10n.creating : l10n.createRoom,
+              wrapLabel: true,
+              loading: _creating,
             ),
           ],
         ),
@@ -520,6 +496,7 @@ class _CreateRoomDialogBodyState extends State<_CreateRoomDialogBody> {
     return AppTextField(
       key: const ValueKey('create-room-password'),
       controller: _passwordController,
+      focusNode: _passwordFocus,
       label: l10n.roomPassword,
       hintText: _passwordRequired
           ? l10n.serverRequiresPassword
@@ -670,63 +647,6 @@ class _CreateRoomDialogBodyState extends State<_CreateRoomDialogBody> {
 
 class _SubmitIntent extends Intent {
   const _SubmitIntent();
-}
-
-class _CreateRoomHeader extends StatelessWidget {
-  final bool loading;
-  final VoidCallback? onClose;
-
-  const _CreateRoomHeader({required this.loading, required this.onClose});
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return AppPanelSurface(
-      padding: const EdgeInsets.fromLTRB(24, 22, 16, 18),
-      color: theme.colorScheme.primaryContainer.withValues(alpha: 0.45),
-      borderRadius: BorderRadius.zero,
-      clipBehavior: Clip.none,
-      child: Column(
-        children: [
-          Row(
-            children: [
-              AppIconBadge(
-                icon: Icons.video_call_outlined,
-                color: theme.colorScheme.primary,
-                iconColor: theme.colorScheme.onPrimary,
-                backgroundColor: theme.colorScheme.primary,
-                size: 44,
-                borderRadius: BorderRadius.circular(12),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      context.l10n.createRoom,
-                      style: theme.textTheme.headlineSmall?.copyWith(
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              AppIconButton(
-                tooltip: context.l10n.close,
-                icon: Icons.close_rounded,
-                onPressed: onClose,
-              ),
-            ],
-          ),
-          if (loading) ...[
-            const SizedBox(height: 16),
-            const AppLinearProgress(minHeight: 2),
-          ],
-        ],
-      ),
-    );
-  }
 }
 
 class _PasswordModeSelector extends StatelessWidget {

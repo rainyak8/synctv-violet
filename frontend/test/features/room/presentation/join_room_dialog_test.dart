@@ -13,6 +13,67 @@ import '../../../test_app.dart';
 void main() {
   for (final password in [false, true]) {
     testWidgets(
+      'landscape keyboard leaves join field usable, password=$password',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(568, 320);
+        addTearDown(tester.view.reset);
+        late BuildContext page;
+        await tester.pumpWidget(
+          MaterialApp(
+            locale: const Locale('en'),
+            supportedLocales: AppLocalizations.supportedLocales,
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            home: Builder(
+              builder: (context) {
+                page = context;
+                return const Scaffold(body: Text('Room page'));
+              },
+            ),
+          ),
+        );
+        if (password) {
+          unawaited(
+            showRoomPasswordDialog(
+              context: page,
+              roomName: 'Friday Film Club',
+              onSubmitted: (_) async => const RoomJoined(),
+            ),
+          );
+        } else {
+          unawaited(
+            showJoinRoomDialog(context: page, onSubmitted: (_, _) async {}),
+          );
+        }
+        await tester.pumpAndSettle();
+        final field = find.byType(TextField);
+        await tester.enterText(field, 'text');
+        final editor = tester.state<EditableTextState>(
+          find.byType(EditableText),
+        );
+        tester.view.viewInsets = const FakeViewPadding(bottom: 180);
+        await tester.pumpAndSettle();
+        expect(
+          tester.state<EditableTextState>(find.byType(EditableText)),
+          same(editor),
+        );
+        expect(editor.widget.focusNode.hasFocus, isTrue);
+        expect(editor.widget.controller.text, 'text');
+        expect(field.hitTestable(), findsOneWidget);
+        expect(tester.getRect(field).bottom, lessThan(140));
+        final cancel = find.text('Cancel');
+        await tester.ensureVisible(cancel);
+        await tester.pumpAndSettle();
+        await tester.tap(cancel);
+        await tester.pumpAndSettle();
+        expect(find.byType(TextField), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  for (final password in [false, true]) {
+    testWidgets(
       'join lifecycle password=$password handles late duplicate and failed submission',
       (tester) async {
         final calls = <String>[];

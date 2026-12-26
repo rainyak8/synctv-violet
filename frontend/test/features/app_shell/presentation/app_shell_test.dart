@@ -668,7 +668,7 @@ void main() {
       (tester) async {
         final harness = await _pumpShell(tester);
         final field = find.descendant(
-          of: find.byType(AppDialog),
+          of: find.widgetWithText(AppTextField, 'Room ID or invite link'),
           matching: find.byType(TextField),
         );
         void open() => tester
