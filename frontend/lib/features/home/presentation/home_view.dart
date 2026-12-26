@@ -1534,6 +1534,7 @@ class _RoomSearch extends StatefulWidget {
 
 class _RoomSearchState extends State<_RoomSearch> {
   Timer? _searchDebounce;
+  bool _editing = false;
 
   HomeViewState get state => widget.state;
   HomeViewCallbacks get callbacks => widget.callbacks;
@@ -1545,6 +1546,19 @@ class _RoomSearchState extends State<_RoomSearch> {
     if (oldWidget.searchController != searchController ||
         oldWidget.state.identity != state.identity) {
       _searchDebounce?.cancel();
+    } else if (_editing &&
+        oldWidget.state.isLoading &&
+        oldWidget.state.rooms.isEmpty &&
+        !state.isLoading &&
+        !_searchInHeader(context)) {
+      // A late billboard can push the active field behind the mobile keyboard.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_editing || state.isLoading) return;
+        Scrollable.ensureVisible(
+          context,
+          alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+        );
+      });
     }
   }
 
@@ -1600,6 +1614,7 @@ class _RoomSearchState extends State<_RoomSearch> {
           child: Focus(
             canRequestFocus: false,
             onKeyEvent: _searchKey,
+            onFocusChange: (value) => _editing = value,
             child: AppSearchField(
               controller: searchController,
               hintText: context.l10n.searchRooms,

@@ -791,6 +791,48 @@ void main() {
     expect(find.text('Created by me'), findsOneWidget);
   });
 
+  testWidgets('a late first room keeps the focused search above the keyboard', (
+    tester,
+  ) async {
+    await setViewport(tester, const Size(390, 740));
+    final field = find.byType(EditableText);
+    await tester.pumpWidget(
+      HomeShowcaseApp(
+        state: homeShowcaseState(
+          rooms: const [],
+          featuredRooms: const [],
+          joinedRooms: const [],
+          isLoading: true,
+        ),
+      ),
+    );
+    await tester.tap(field);
+    await tester.pump();
+    tester.view.viewInsets = const FakeViewPadding(bottom: 320);
+    await tester.pump(const Duration(seconds: 12));
+    final editor = tester.widget<EditableText>(field);
+    expect(editor.focusNode.hasFocus, isTrue);
+    final room = homeShowcaseRooms.first;
+    await tester.pumpWidget(
+      HomeShowcaseApp(
+        state: homeShowcaseState(
+          rooms: [room],
+          featuredRooms: [room],
+          joinedRooms: const [],
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<EditableText>(field).focusNode,
+      same(editor.focusNode),
+    );
+    expect(editor.focusNode.hasFocus, isTrue);
+    expect(tester.getRect(field).bottom, lessThanOrEqualTo(420));
+    expect(field.hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('home search keeps the keyboard through a list drag', (
     tester,
   ) async {

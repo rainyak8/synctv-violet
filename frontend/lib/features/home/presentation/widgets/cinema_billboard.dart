@@ -9,6 +9,12 @@ double cinemaInset(double width) => ((width - 1480) / 2).clamp(
 bool isShortCinemaViewport(Size size) =>
     size.width >= 480 && size.width > size.height && size.height < 500;
 
+double cinemaContentWidth(double width, {required bool short}) => short
+    ? (width * 0.6).clamp(320.0, 750.0)
+    : width >= 800
+    ? (width * 0.53).clamp(360.0, 750.0)
+    : width;
+
 double shortCinemaTitleSize(Size size) =>
     (size.height * 0.096).clamp(28.0, 42.0);
 
@@ -43,10 +49,12 @@ class CinemaBillboard extends StatelessWidget {
     required this.backdrop,
     required this.child,
     this.navigationInset = 0,
+    this.credit,
   });
 
   final Widget backdrop;
   final Widget child;
+  final String? credit;
   final double navigationInset;
 
   @override
@@ -62,6 +70,13 @@ class CinemaBillboard extends StatelessWidget {
       final safe = short ? MediaQuery.paddingOf(context) : EdgeInsets.zero;
       final wide = width >= 800 || short;
       final theme = Theme.of(context);
+      // Reserve the same line before and after a late image arrives.
+      final creditHeight = MediaQuery.textScalerOf(context).scale(12) * 1.1;
+      final bottom = short
+          ? (height * 0.09).clamp(18.0, 34.0)
+          : wide
+          ? (height * 0.14).clamp(40.0, 94.0)
+          : 32.0;
       final edge = theme.brightness == Brightness.dark
           ? theme.scaffoldBackgroundColor
           : const Color(0xff0a0a0a);
@@ -123,6 +138,23 @@ class CinemaBillboard extends StatelessWidget {
               ),
             ),
           ),
+          if (credit case final source?)
+            Positioned(
+              right: inset.clamp(safe.right, double.infinity),
+              left: inset.clamp(safe.left, double.infinity),
+              bottom: safe.bottom + ((bottom - creditHeight) / 2).clamp(3, 9),
+              child: Text(
+                source,
+                textAlign: TextAlign.end,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.labelMedium?.copyWith(
+                  color: Colors.white60,
+                  fontSize: 12,
+                  height: 1.1,
+                ),
+              ),
+            ),
           Align(
             alignment: Alignment.bottomLeft,
             child: Padding(
@@ -135,19 +167,11 @@ class CinemaBillboard extends StatelessWidget {
                         ? 60
                         : height * 0.34),
                 inset.clamp(safe.right, double.infinity),
-                short
-                    ? (height * 0.09).clamp(18, 34) + safe.bottom
-                    : wide
-                    ? (height * 0.14).clamp(40, 94)
-                    : 32,
+                bottom.clamp(creditHeight + 6, double.infinity) + safe.bottom,
               ),
               child: ConstrainedBox(
                 constraints: BoxConstraints(
-                  maxWidth: short
-                      ? (width * 0.6).clamp(320.0, 750.0)
-                      : wide
-                      ? (width * 0.53).clamp(360.0, 750.0)
-                      : width,
+                  maxWidth: cinemaContentWidth(width, short: short),
                 ),
                 child: child,
               ),

@@ -159,6 +159,127 @@ void main() {
     },
   );
 
+  testWidgets(
+    'a late portrait preserves actions and loses its credit with access',
+    (tester) async {
+      final recorder = ui.PictureRecorder();
+      ui.Canvas(recorder);
+      final picture = recorder.endRecording();
+      final image = picture.toImageSync(100, 150);
+      picture.dispose();
+      addTearDown(image.dispose);
+      addTearDown(tester.view.reset);
+      const source = 'Library poster';
+      for (final (width, height, scale) in [
+        (1366.0, 768.0, 1.0),
+        (568.0, 320.0, 1.0),
+        (480.0, 320.0, 1.0),
+        (320.0, 568.0, 1.6),
+      ]) {
+        tester.view
+          ..physicalSize = Size(width, height)
+          ..devicePixelRatio = 1;
+        Widget card({bool loaded = true, bool blocked = false}) => MaterialApp(
+          locale: const Locale('en'),
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: MediaQuery(
+              data: MediaQueryData(
+                size: Size(width, height),
+                padding: width == 480
+                    ? const EdgeInsets.fromLTRB(47, 0, 47, 18)
+                    : EdgeInsets.zero,
+                textScaler: TextScaler.linear(scale),
+              ),
+              child: SingleChildScrollView(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(minHeight: height),
+                  child: CinemaRoomCard(
+                    spotlight: true,
+                    roomName: 'Friday Cinema Club',
+                    creatorName: 'Evelyn',
+                    creatorBlocked: blocked,
+                    description:
+                        'A weekly pick for people who love great films.',
+                    joined: true,
+                    onlineMemberCount: 32,
+                    onlineGuestCount: 0,
+                    artwork: loaded
+                        ? (image: image, sourceLabel: source)
+                        : null,
+                    placeholder: const ColoredBox(color: Colors.black),
+                    onTap: () {},
+                    onFavoritePressed: () {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpWidget(card(loaded: false));
+        final button = find.byType(AppOverlayActionButton);
+        final original = tester.getRect(button);
+        await tester.pumpWidget(card());
+        expect(tester.getRect(button), original);
+        expect(find.text(source), findsOneWidget);
+        expect(
+          tester.getRect(find.text(source)).top,
+          greaterThan(original.bottom),
+        );
+        final frame = find.byType(RawImage);
+        expect(tester.widget<RawImage>(frame).fit, BoxFit.contain);
+        if (width > height) {
+          final poster = tester.getRect(frame);
+          expect(poster.left, greaterThan(tester.getRect(button).right));
+          expect(poster.width / poster.height, closeTo(2 / 3, 0.01));
+          if (width == 480) expect(poster.right, lessThanOrEqualTo(433));
+        }
+        await tester.pumpWidget(card(blocked: true));
+        expect(frame, findsNothing);
+        expect(find.text(source), findsNothing);
+        expect(tester.takeException(), isNull);
+      }
+    },
+  );
+
+  testWidgets('the spotlight has just one keyboard entry for play', (
+    tester,
+  ) async {
+    var opens = 0;
+    var stars = 0;
+    var holds = 0;
+    await tester.pumpWidget(
+      _app(
+        CinemaRoomCard(
+          spotlight: true,
+          roomName: 'Cinema',
+          joined: true,
+          onlineMemberCount: 1,
+          onlineGuestCount: 0,
+          onTap: () => opens++,
+          onFavoritePressed: () => stars++,
+          onLongPress: () => holds++,
+        ),
+        height: 480,
+      ),
+    );
+    for (var i = 0; i < 2; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+    }
+    expect(opens, 1);
+    expect(stars, 1);
+    await tester.tapAt(const Offset(90, 80));
+    expect(opens, 2);
+    await tester.longPressAt(const Offset(90, 80));
+    expect(holds, 1);
+    expect(opens, 2);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('the focused card and favorite can be activated independently', (
     tester,
   ) async {

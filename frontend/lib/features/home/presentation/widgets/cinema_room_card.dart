@@ -99,12 +99,13 @@ class CinemaRoomCard extends StatelessWidget {
     );
 
     final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+    final art = !isUnavailable && !creatorBlocked ? artwork : null;
     final backdrop = _RoomCover(
       roomName: roomName,
       navigationInset: navigationInset,
       coverUrl: coverUrl.trim(),
       spotlight: spotlight,
-      artwork: !isUnavailable && !creatorBlocked ? artwork : null,
+      artwork: art,
       placeholder: placeholder,
     );
     final favorite = onFavoritePressed == null
@@ -175,8 +176,8 @@ class CinemaRoomCard extends StatelessWidget {
     Widget card(bool active) => AppInkSurface(
       color: theme.scaffoldBackgroundColor,
       borderRadius: radius,
-      onTap: onTap,
-      onLongPress: onLongPress,
+      onTap: spotlight ? null : onTap,
+      onLongPress: spotlight ? null : onLongPress,
       child: LayoutBuilder(
         builder: (context, constraints) {
           final cover = spotlight || MediaQuery.disableAnimationsOf(context)
@@ -200,16 +201,25 @@ class CinemaRoomCard extends StatelessWidget {
                           .ROOM_DISCOVERY_ACCESS_SIGN_IN
                 ? l10n.signInToJoin
                 : l10n.joinRoom;
-            return _Spotlight(
-              cover: cover,
-              room: this,
-              status: statusLabel,
-              unavailable: isUnavailable,
-              action: action,
-              favorite: favorite,
-              audience: audienceText,
-              audienceTooltip: audienceTooltip,
-              width: constraints.maxWidth,
+            // The action button is the keyboard target. Keep the full stage
+            // tappable without adding a duplicate stop before the navigation.
+            return InkWell(
+              canRequestFocus: false,
+              excludeFromSemantics: onLongPress == null,
+              onTap: onTap,
+              onLongPress: onLongPress,
+              child: _Spotlight(
+                cover: cover,
+                sourceLabel: art?.sourceLabel,
+                room: this,
+                status: statusLabel,
+                unavailable: isUnavailable,
+                action: action,
+                favorite: favorite,
+                audience: audienceText,
+                audienceTooltip: audienceTooltip,
+                width: constraints.maxWidth,
+              ),
             );
           }
           final extra = (scale - 1).clamp(0.0, double.infinity);
@@ -600,6 +610,8 @@ class _RoomCover extends StatelessWidget {
         ? placeholder ?? const CinemaStill()
         : SizedBox.expand(child: placeholder ?? CinemaBackdrop(seed: roomName));
 
+    // Manual covers are identified only after a successful frame. Automatic
+    // artwork carries its own credit in the billboard's existing lower inset.
     Widget labeled(Widget image, String source) => Stack(
       fit: StackFit.expand,
       children: [
@@ -632,51 +644,80 @@ class _RoomCover extends StatelessWidget {
       final frame = RawImage(
         image: art.image,
         fit: portrait ? BoxFit.contain : BoxFit.cover,
-        alignment: portrait && spotlight
-            ? Alignment.centerRight
-            : Alignment.center,
       );
-      if (portrait) {
+      if (!spotlight) {
         return labeled(
-          ColoredBox(color: Colors.black, child: frame),
+          portrait ? ColoredBox(color: Colors.black, child: frame) : frame,
           art.sourceLabel,
         );
       }
-      if (!spotlight) return labeled(frame, art.sourceLabel);
-      // On a tall billboard, give a widescreen still its own stage above the
-      // action row. Stretching it to the full height crops both sides away.
-      return labeled(
-        LayoutBuilder(
-          builder: (context, bounds) {
-            if (bounds.maxHeight <= bounds.maxWidth) return frame;
-            return ColoredBox(
-              color: Colors.black,
-              child: Align(
-                alignment: Alignment.topCenter,
-                child: AspectRatio(
-                  aspectRatio: 1,
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      frame,
-                      const DecoratedBox(
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topCenter,
-                            end: Alignment.bottomCenter,
-                            colors: [Colors.transparent, Colors.black],
-                            stops: [0.62, 1],
-                          ),
-                        ),
-                      ),
-                    ],
+      return LayoutBuilder(
+        builder: (context, bounds) {
+          final width = bounds.maxWidth;
+          if (!portrait && bounds.maxHeight <= width) return frame;
+          final ratio = portrait ? art.image.width / art.image.height : 1.0;
+          final short = isShortCinemaViewport(MediaQuery.sizeOf(context));
+          if (portrait && (width >= 800 || short)) {
+            // Keep the whole poster clear of the title, actions and toolbar.
+            final safe = short
+                ? MediaQuery.paddingOf(context)
+                : EdgeInsets.zero;
+            final inset = cinemaInset(width);
+            final copyWidth = cinemaContentWidth(width, short: short);
+            return DecoratedBox(
+              decoration: const BoxDecoration(
+                gradient: RadialGradient(
+                  center: Alignment(0.58, 0),
+                  radius: 0.84,
+                  colors: [Color(0xff59212c), Color(0xff24151f), Colors.black],
+                ),
+              ),
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  inset.clamp(safe.left, double.infinity) + copyWidth + 12,
+                  navigationInset + 12,
+                  inset.clamp(safe.right, double.infinity),
+                  24 + safe.bottom,
+                ),
+                child: Center(
+                  child: AspectRatio(
+                    aspectRatio: ratio,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(7),
+                      child: frame,
+                    ),
                   ),
                 ),
               ),
             );
-          },
-        ),
-        art.sourceLabel,
+          }
+          // Fade the exposed edge of a contained poster into its letterbox.
+          // A wide still on a tall phone keeps its own square above the actions.
+          final side = portrait && width > bounds.maxHeight * ratio;
+          return ColoredBox(
+            color: Colors.black,
+            child: Align(
+              alignment: portrait ? Alignment.topRight : Alignment.topCenter,
+              child: AspectRatio(
+                aspectRatio: ratio,
+                child: DecoratedBox(
+                  position: DecorationPosition.foreground,
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: side
+                          ? Alignment.centerLeft
+                          : Alignment.bottomCenter,
+                      end: side ? Alignment.centerRight : Alignment.topCenter,
+                      colors: const [Colors.black, Colors.transparent],
+                      stops: portrait ? const [0, 0.26] : const [0, 0.38],
+                    ),
+                  ),
+                  child: frame,
+                ),
+              ),
+            ),
+          );
+        },
       );
     }
     if (coverUrl.isEmpty) return fallback;
@@ -793,8 +834,10 @@ class _RoomFrameState extends State<_RoomFrame> {
       canRequestFocus: false,
       onFocusChange: (value) => setState(() => _focused = value),
       child: MouseRegion(
-        onEnter: (_) => setState(() => _hovered = true),
-        onExit: (_) => setState(() => _hovered = false),
+        onEnter: poster ? (_) => setState(() => _hovered = true) : null,
+        onExit: poster || _hovered
+            ? (_) => setState(() => _hovered = false)
+            : null,
         child: Listener(
           onPointerDown: poster && duration != Duration.zero
               ? (event) => setState(() => _pressedPointer = event.pointer)
@@ -833,6 +876,7 @@ class _Spotlight extends StatelessWidget {
   const _Spotlight({
     required this.room,
     required this.cover,
+    required this.sourceLabel,
     required this.favorite,
     required this.status,
     required this.unavailable,
@@ -844,6 +888,7 @@ class _Spotlight extends StatelessWidget {
 
   final CinemaRoomCard room;
   final Widget cover;
+  final String? sourceLabel;
   final Widget? favorite;
   final String status;
   final bool unavailable;
@@ -870,6 +915,7 @@ class _Spotlight extends StatelessWidget {
     return CinemaBillboard(
       backdrop: cover,
       navigationInset: room.navigationInset,
+      credit: sourceLabel,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
