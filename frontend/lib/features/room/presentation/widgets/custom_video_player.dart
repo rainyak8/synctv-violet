@@ -1411,49 +1411,67 @@ class _PictureInPicturePlaybackSurfaceState
   }
 }
 
-/// A brief seek or one delayed frame should not flash a loading spinner.
-class _BufferingIndicator extends StatefulWidget {
-  const _BufferingIndicator();
+class _PlaybackCue extends StatelessWidget {
+  const _PlaybackCue({this.label, this.icon});
+  final String? label;
+  final IconData? icon;
 
   @override
-  State<_BufferingIndicator> createState() => _BufferingIndicatorState();
-}
-
-class _BufferingIndicatorState extends State<_BufferingIndicator> {
-  Timer? _delay;
-
-  @override
-  void initState() {
-    super.initState();
-    _delay = Timer(const Duration(milliseconds: 400), () {
-      setState(() => _delay = null);
-    });
-  }
-
-  @override
-  void dispose() {
-    _delay?.cancel();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => _delay != null
-      ? const SizedBox.shrink()
-      : IgnorePointer(
-          child: DecoratedBox(
-            key: const Key('playback_buffering'),
-            decoration: const BoxDecoration(
-              shape: BoxShape.circle,
-              color: Colors.black54,
-            ),
-            child: AppLoadingIndicator(
-              centered: false,
-              padding: const EdgeInsets.all(12),
-              color: AppColors.primaryDark,
-              semanticLabel: context.l10n.loadingVideo,
-            ),
+  Widget build(BuildContext context) => IgnorePointer(
+    child: FittedBox(
+      fit: BoxFit.scaleDown,
+      child: DecoratedBox(
+        key: icon == null ? const Key('playback_buffering') : null,
+        decoration: BoxDecoration(
+          color: const Color(0xd10c0c0e),
+          borderRadius: BorderRadius.circular(label == null ? 24 : 6),
+        ),
+        child: Padding(
+          padding: label == null
+              ? const EdgeInsets.all(12)
+              : const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (icon != null)
+                Icon(icon, color: Colors.white, size: 20)
+              else
+                AppLoadingIndicator(
+                  size: label == null ? AppLoadingSize.md : AppLoadingSize.sm,
+                  centered: false,
+                  color: AppColors.primaryDark,
+                  semanticLabel: context.l10n.loadingVideo,
+                ),
+              if (label != null) ...[
+                const SizedBox(width: 8),
+                if (icon == null) ...[
+                  Text(
+                    Localizations.localeOf(context).languageCode == 'zh'
+                        ? '正在跳转'
+                        : 'Seeking',
+                    style: const TextStyle(color: Colors.white70, fontSize: 14),
+                  ),
+                  const SizedBox(width: 7),
+                ],
+                Text(
+                  label!,
+                  key: const Key('playback_seek_target'),
+                  textDirection: TextDirection.ltr,
+                  style: const TextStyle(
+                    fontSize: 16,
+                    color: Colors.white,
+                    fontWeight: FontWeight.w600,
+                    height: 1.15,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ],
+            ],
           ),
-        );
+        ),
+      ),
+    ),
+  );
 }
 
 /// Early buffering and a completed seek can leave no moving frame to prove
@@ -1761,6 +1779,11 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
   double _sliderDragValue = 0.0;
   int _seekGeneration = 0;
   int? _pendingUserSeek;
+  Duration? _seekTarget;
+  Timer? _bufferingDelay;
+
+  bool get _awaitingSeek => _pendingUserSeek == _seekGeneration;
+
   // Local commands can finish after the room has switched episodes. A
   // change of speed and a play/pause intent remain independent.
   int _playGeneration = 0;
@@ -1886,6 +1909,9 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
       _seekGeneration++;
       _playGeneration++;
       _speedGeneration++;
+      _seekTarget = null;
+      _bufferingDelay?.cancel();
+      _bufferingDelay = null;
       _resetStall();
       _isSliderDragging = false;
       if (_isDragging) {
@@ -1971,6 +1997,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
   @override
   void dispose() {
     _stallTimer?.cancel();
+    _bufferingDelay?.cancel();
     _playerFocus.dispose();
     widget.subtitleSelection?.removeListener(_restoreSubtitleSelection);
     if (widget.isFullScreen) {
@@ -2009,6 +2036,17 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
   void _videoListener() {
     if (mounted) {
       _rememberAudibleVolume();
+      final target = _seekTarget;
+      final value = widget.controller.value;
+      // The web controller publishes a new position before its waiting
+      // event. Keep the exact requested time until playback moves on.
+      if (target != null &&
+          (value.hasError ||
+              (!_awaitingSeek &&
+                  (value.isCompleted ||
+                      (value.position - target).abs().inMilliseconds > 80)))) {
+        _seekTarget = null;
+      }
       _observeStall();
       final playing = widget.controller.value.isPlaying;
       if (playing && !_wasPlaying && _showControls) _startHideTimer();
@@ -2044,7 +2082,22 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     _playedOriginal = false;
   }
 
+  // Delay the whole overlay, including the compact header substitution,
+  // so a short wait never flashes a spinner or hides the title.
+  void _observeBuffering() {
+    if (widget.controller.value.hasError ||
+        (!widget.controller.value.isBuffering && !_awaitingSeek)) {
+      _bufferingDelay?.cancel();
+      _bufferingDelay = null;
+    } else {
+      _bufferingDelay ??= Timer(const Duration(milliseconds: 400), () {
+        if (mounted) setState(() {});
+      });
+    }
+  }
+
   void _observeStall() {
+    _observeBuffering();
     if (!_playingOriginal) {
       if (_playedOriginal) _resetStall();
       return;
@@ -2105,17 +2158,21 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     // A mouse entering the player reveals the controls. Keep this target
     // stationary on desktop while allowing more room on a small touch screen.
     final reserveControls = _showControls || _isDesktopMode;
+    final mute =
+        widget.browserAutoplay?.isTemporarilyMuted(widget.controller) == true;
     return Positioned.fill(
       child: Padding(
         padding: EdgeInsets.fromLTRB(
           safe.left + 12,
-          safe.top + 46,
-          safe.right + 12,
+          safe.top + (_cueInHeader ? 0 : 46),
+          safe.right + (_cueInHeader && mute ? 58 : 12),
           (widget.isFullScreen ? safe.bottom : 0) + (reserveControls ? 90 : 12),
         ),
         child: LayoutBuilder(
           builder: (context, bounds) => Align(
-            alignment: _currentSubtitle.isEmpty
+            alignment: _cueInHeader
+                ? Alignment.topRight
+                : _currentSubtitle.isEmpty
                 ? Alignment.bottomRight
                 : Alignment.centerRight,
             child: ConstrainedBox(
@@ -2347,6 +2404,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
           widget.controller.value.isPlaying &&
           !_isDragging &&
           !_isSliderDragging &&
+          !_hasKeyboardFocus &&
           _overflowMenuFuture == null &&
           !_isDesktopMode) {
         setState(() {
@@ -2356,8 +2414,13 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     });
   }
 
+  bool get _hasKeyboardFocus =>
+      _playerFocus.hasFocus &&
+      !_playerFocus.hasPrimaryFocus &&
+      FocusManager.instance.highlightMode == FocusHighlightMode.traditional;
+
   void _showDesktopControls() {
-    if (!_isDesktopMode) return;
+    if (!_isDesktopMode && !_hasKeyboardFocus) return;
     _hideTimer?.cancel();
     if (mounted && !_showControls) {
       setState(() => _showControls = true);
@@ -2466,8 +2529,12 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
         ? duration
         : target;
     final request = ++_seekGeneration;
-    _pendingUserSeek = request;
-    if (_playedOriginal) setState(_resetStall);
+    setState(() {
+      _pendingUserSeek = request;
+      _seekTarget = clamped;
+      _observeBuffering();
+      if (_playedOriginal) _resetStall();
+    });
     bool current() => mounted && request == _seekGeneration;
     try {
       await seekVideoPlayback(
@@ -2481,13 +2548,17 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
       );
     } catch (error) {
       if (mounted && request == _seekGeneration) {
+        _seekTarget = null;
         _showSeekFailure(context, error);
       }
       return;
     } finally {
       if (current()) {
-        _pendingUserSeek = null;
-        if (_isSliderDragging) setState(() => _isSliderDragging = false);
+        setState(() {
+          _pendingUserSeek = null;
+          _isSliderDragging = false;
+          _observeBuffering();
+        });
         _showDesktopControls();
         _startHideTimer();
       }
@@ -3096,13 +3167,20 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
         liveStartedAt: widget.liveStartedAt,
       );
     }
+    if (_isDragging && _dragStartPosition != null) return _dragStartPosition!;
+    if (_awaitingSeek && _seekTarget != null) return _seekTarget!;
     if (!_isSliderDragging) return value.position;
     return Duration(milliseconds: _sliderDragValue.round());
   }
 
   // A distant prefetched segment must not make the gap look playable.
   double? _bufferedUntil(VideoPlayerValue value) {
-    if (_isSliderDragging || value.duration <= Duration.zero) return null;
+    if (_isDragging ||
+        _isSliderDragging ||
+        _awaitingSeek ||
+        value.duration <= Duration.zero) {
+      return null;
+    }
     for (final range in value.buffered) {
       if (range.start <= value.position && value.position < range.end) {
         return range.end.inMilliseconds
@@ -3137,7 +3215,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
           height: _timelineHeight,
           child: _TimelinePreview(
             canSeek: canSeek,
-            dragging: _isSliderDragging,
+            dragging: _isSliderDragging && !_awaitingSeek,
             duration: duration,
             current: value.position,
             target: position,
@@ -3228,6 +3306,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
 
   void _handleProgressChangeStart(double value) {
     _seekGeneration++;
+    _seekTarget = null;
     _resetStall();
     _hideTimer?.cancel();
     setState(() {
@@ -3236,6 +3315,22 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
       _showControls = true;
     });
   }
+
+  // After a drag wins the gesture arena, Flutter can deliver a drag end
+  // even for a pointer cancellation. Clear the preview before dispatch to
+  // the recognizers, including gestures that began over the title bar.
+  Widget _playerSurface({required Widget body}) => AppScaffold(
+    backgroundColor: Colors.black,
+    body: Listener(
+      onPointerCancel: (_) {
+        _cancelHorizontalDrag();
+        if (!_isSliderDragging || _pendingUserSeek == _seekGeneration) return;
+        setState(() => _isSliderDragging = false);
+        _startHideTimer();
+      },
+      child: body,
+    ),
+  );
 
   void _handleProgressChanged(double value) {
     if (!_isSliderDragging) return;
@@ -3321,6 +3416,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     if (_isDesktopMode) return;
     if (!widget.canControlPlayback || widget.isLive) return;
     _seekGeneration++;
+    _seekTarget = null;
     _resetStall();
     _isSliderDragging = false;
     _isDragging = true;
@@ -3346,8 +3442,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     _dragStartPosition = Duration(milliseconds: newPosMs.toInt());
 
     setState(() {
-      _dragLabel =
-          '${_formatDuration(_dragStartPosition!)} / ${_formatDuration(widget.controller.value.duration)}';
+      _dragLabel = _formatDuration(_dragStartPosition!);
       _dragIcon = details.primaryDelta! > 0
           ? Icons.fast_forward
           : Icons.fast_rewind;
@@ -4249,7 +4344,11 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
               final topEdge = max(
                 0.0,
                 inset.top +
-                    (_showControls ? (widget.isFullScreen ? 54 : 36) : 0) -
+                    (_cueInHeader && _hasCue
+                        ? (widget.isFullScreen ? 54 : 44)
+                        : _showControls
+                        ? (widget.isFullScreen ? 54 : 36)
+                        : 0) -
                     letterbox,
               );
               final preferredBottom = max(
@@ -4555,7 +4654,67 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     ).whenComplete(textController.dispose);
   }
 
+  bool get _hasCue =>
+      _isDragging ||
+      (_bufferingDelay?.isActive == false &&
+          (widget.controller.value.isBuffering || _awaitingSeek) &&
+          !widget.controller.value.hasError &&
+          !_isVerticalDragging &&
+          (!_isSliderDragging || _awaitingSeek));
+
+  // The entire band between the title and the rail may be captions on
+  // a compact frame. Keep the playback status above that band.
+  bool get _cueInHeader =>
+      (_currentSubtitle.isNotEmpty || (!_isDragging && _seekTarget != null)) &&
+      !_isDesktopMode &&
+      (!widget.isFullScreen || MediaQuery.sizeOf(context).height < 380);
+
+  Widget _buildCue(EdgeInsets safe, bool muted) {
+    return Positioned.fill(
+      child: LayoutBuilder(
+        builder: (context, bounds) {
+          final short = bounds.maxHeight < 340;
+          final cue = _isDragging
+              ? _PlaybackCue(label: _dragLabel, icon: _dragIcon)
+              : _PlaybackCue(
+                  label: _seekTarget == null
+                      ? null
+                      : _formatDuration(_seekTarget!),
+                );
+          if (_cueInHeader) {
+            return Padding(
+              padding: EdgeInsets.fromLTRB(
+                safe.left + (_showControls && widget.isFullScreen ? 60 : 12),
+                safe.top + (widget.isFullScreen ? 10 : 4),
+                safe.right + (muted ? 164 : 124),
+                0,
+              ),
+              child: Align(
+                alignment: Alignment.topLeft,
+                child: SizedBox(
+                  height: widget.isFullScreen ? 38 : 32,
+                  child: cue,
+                ),
+              ),
+            );
+          }
+          return Padding(
+            padding: EdgeInsets.fromLTRB(
+              safe.left + 12,
+              safe.top + (_showControls && short ? 38 : 8),
+              safe.right + 12,
+              (widget.isFullScreen ? safe.bottom : 0) +
+                  (_showControls && short ? 90 : 8),
+            ),
+            child: Align(child: cue),
+          );
+        },
+      ),
+    );
+  }
+
   Widget _buildPlayerHeader() {
+    final replacingTitle = _cueInHeader && _hasCue;
     final diagnostics = widget.diagnosticsBuilder?.call(context);
     return LayoutBuilder(
       builder: (context, bounds) => Row(
@@ -4565,24 +4724,27 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
               color: Colors.white,
               onPressed: widget.onToggleFullScreen,
             ),
-          Expanded(
-            child: Text(
-              widget.title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                color: Colors.white,
-                fontSize: bounds.maxWidth < 520
-                    ? 15
-                    : bounds.maxWidth < 820
-                    ? 18
-                    : 21,
-                fontWeight: FontWeight.w600,
-                shadows: const [Shadow(color: Colors.black87, blurRadius: 5)],
+          if (replacingTitle)
+            const Spacer()
+          else
+            Expanded(
+              child: Text(
+                widget.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                  color: Colors.white,
+                  fontSize: bounds.maxWidth < 520
+                      ? 15
+                      : bounds.maxWidth < 820
+                      ? 18
+                      : 21,
+                  fontWeight: FontWeight.w600,
+                  shadows: const [Shadow(color: Colors.black87, blurRadius: 5)],
+                ),
               ),
             ),
-          ),
-          if (diagnostics != null) ...[
+          if (diagnostics != null && !replacingTitle) ...[
             const SizedBox(width: 8),
             ConstrainedBox(
               constraints: BoxConstraints(
@@ -4603,14 +4765,15 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     final safe = MediaQuery.paddingOf(context);
     final temporarilyMuted =
         widget.browserAutoplay?.isTemporarilyMuted(widget.controller) == true;
-    return AppScaffold(
-      backgroundColor: Colors.black,
+    return _playerSurface(
       body: Focus(
         focusNode: _playerFocus,
         autofocus: _isDesktopMode,
+        skipTraversal: !_isDesktopMode,
         includeSemantics: false,
         onFocusChange: (focused) {
-          if (!_isDesktopMode || _playerFocus.hasPrimaryFocus) return;
+          if (_playerFocus.hasPrimaryFocus) return;
+          if (!_isDesktopMode && focused && !_hasKeyboardFocus) return;
           _navigatingControls = focused;
           if (focused) {
             _showDesktopControls();
@@ -4676,13 +4839,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                       : _togglePlayPause,
                   child: _buildVideoContent(videoValue),
                 ),
-                if (videoValue.isBuffering &&
-                    !videoValue.hasError &&
-                    !_isDragging &&
-                    !_isSliderDragging)
-                  const _BufferingIndicator(),
-
-                if (_dragLabel.isNotEmpty)
+                if (_dragLabel.isNotEmpty && !_isDragging)
                   AppPanelSurface(
                     padding: const EdgeInsets.all(16),
                     color: Colors.black54,
@@ -5184,6 +5341,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                     ],
                   ),
                 ),
+                if (_hasCue) _buildCue(safe, temporarilyMuted),
                 if (_offerSmooth && !_showDetailedStatistics)
                   _buildWaitAction(safe, stall: _stallTimer!)
                 else if (!_showDetailedStatistics && _showWaitOptions)

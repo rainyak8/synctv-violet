@@ -740,6 +740,87 @@ void main() {
       return gate;
     }
 
+    final target = find.byKey(const Key('playback_seek_target'));
+
+    testWidgets('a slow seek shows the requested time until playback resumes', (
+      tester,
+    ) async {
+      await tester.pumpWidget(app());
+      final gate = drag(tester, 121700);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 399));
+      expect(target, findsNothing);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(tester.widget<Text>(target).data, '02:01');
+      expect(find.byKey(const Key('playback_time_preview')), findsNothing);
+      expect(controller.value.position, const Duration(seconds: 25));
+      expect(reported, isEmpty);
+
+      gate.complete();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 24));
+      controller.value = controller.value.copyWith(isBuffering: true);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 6));
+      expect(tester.widget<Text>(target).data, '02:01');
+      expect(reported, [const Duration(milliseconds: 121700)]);
+
+      controller.value = controller.value.copyWith(isBuffering: false);
+      await tester.pump();
+      expect(target, findsNothing);
+      controller.value = controller.value.copyWith(
+        position: const Duration(seconds: 127),
+        isBuffering: true,
+      );
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(target, findsNothing);
+      expect(find.byKey(const Key('playback_buffering')), findsOneWidget);
+    });
+
+    testWidgets(
+      'a second seek replaces a stalled target without a stray command',
+      (tester) async {
+        await tester.pumpWidget(app());
+        final older = drag(tester, 45000);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect(tester.widget<Text>(target).data, '00:45');
+        final latest = drag(tester, 285000);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect(tester.widget<Text>(target).data, '04:45');
+        older.complete();
+        await tester.pump();
+        expect(timeline(tester).value, 285000);
+        expect(tester.widget<Text>(target).data, '04:45');
+        expect(reported, isEmpty);
+        latest.complete();
+        await tester.pump();
+        expect(reported, [const Duration(seconds: 285)]);
+        expect(target, findsNothing);
+      },
+    );
+
+    testWidgets('permission and episode changes retire pending time feedback', (
+      tester,
+    ) async {
+      await tester.pumpWidget(app());
+      for (final updated in [app(enabled: false), app(entry: 'B')]) {
+        await tester.pumpWidget(app());
+        final gate = drag(tester, 78000);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect(target, findsOneWidget);
+        await tester.pumpWidget(updated);
+        expect(target, findsNothing);
+        gate.complete();
+        await tester.pump();
+        expect(target, findsNothing);
+        expect(reported, isEmpty);
+      }
+    });
+
     testWidgets('a failed seek releases the preview and accepts another seek', (
       tester,
     ) async {
@@ -1482,6 +1563,81 @@ void main() {
       find.descendant(of: track, matching: find.byType(Slider)),
     );
 
+    testWidgets(
+      'a touch scrub moves the clock and rail before and after release',
+      (tester) async {
+        final controller = await mount(
+          tester,
+          size: const Size(320, 180),
+          playing: false,
+        );
+        final gate = controller.pendingSeek = Completer<void>();
+        final start = slider(tester).value;
+        final gesture = await tester.startGesture(const Offset(80, 64));
+        await gesture.moveBy(const Offset(30, 0));
+        await tester.pump();
+        await gesture.moveBy(const Offset(76, 0));
+        await tester.pump();
+        final target = slider(tester).value;
+        expect(target, greaterThan(start));
+        expect(slider(tester).secondaryTrackValue, isNull);
+        expect(controller.seekPositions, isEmpty);
+        final label = find.byKey(const Key('playback_seek_target'));
+        expect(
+          tester.getRect(label).bottom,
+          lessThan(tester.getRect(track).top),
+        );
+        expect(
+          tester.widget<Text>(label).data,
+          formatPlayerDuration(Duration(milliseconds: target.round())),
+        );
+        await gesture.up();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(controller.seekPositions, [
+          Duration(milliseconds: target.round()),
+        ]);
+        expect(slider(tester).value, target);
+        expect(label, findsOneWidget);
+        gate.complete();
+        await tester.pump();
+        expect(label, findsNothing);
+        expect(controller.playCalls, 0);
+        expect(controller.pauseCalls, 0);
+      },
+    );
+
+    testWidgets('compact seek and quality controls leave captions readable', (
+      tester,
+    ) async {
+      final controller = await mount(
+        tester,
+        size: const Size(320, 180),
+        captions: true,
+        quality: (selected: ViewerQuality.original, onSelected: (_) {}),
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+      final rail = slider(tester);
+      rail.onChangeStart!(rail.value);
+      rail.onChanged!(3000);
+      rail.onChangeEnd!(3000);
+      await tester.pump();
+      controller.value = controller.value.copyWith(isBuffering: true);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 9));
+      await tester.pump(const Duration(milliseconds: 240));
+      final caption = tester.getRect(find.byKey(const Key('playback_caption')));
+      final time = tester.getRect(
+        find.byKey(const Key('playback_seek_target')),
+      );
+      final quality = find.byKey(const Key('playback_wait_options'));
+      expect(quality.hitTestable(), findsOneWidget);
+      final action = tester.getRect(quality);
+      expect(time.overlaps(caption), isFalse);
+      expect(action.overlaps(caption), isFalse);
+      expect(time.overlaps(action), isFalse);
+    });
+
     testWidgets('hover previews a clamped time without seeking', (
       tester,
     ) async {
@@ -1592,6 +1748,32 @@ void main() {
         expect(fullscreenTaps, 1);
         expect(controller.pauseCalls, 0);
         expect(controller.seekPositions, isEmpty);
+      });
+    }
+
+    for (final surface in ['movie', 'title', 'slider']) {
+      testWidgets('pointer cancellation over $surface never commits a seek', (
+        tester,
+      ) async {
+        final controller = await mount(tester, size: const Size(320, 180));
+        final start = slider(tester).value;
+        final touch = await tester.startGesture(
+          surface == 'movie'
+              ? const Offset(80, 64)
+              : surface == 'title'
+              ? const Offset(50, 20)
+              : tester.getCenter(track),
+        );
+        await touch.moveBy(const Offset(30, 0));
+        await tester.pump();
+        await touch.moveBy(const Offset(60, 0));
+        await tester.pump();
+        await touch.cancel();
+        await tester.pump(const Duration(milliseconds: 100));
+        await tester.pump();
+        expect(controller.seekPositions, isEmpty);
+        expect(slider(tester).value, start);
+        expect(find.byKey(const Key('playback_seek_target')), findsNothing);
       });
     }
 
@@ -1745,6 +1927,47 @@ void main() {
       sliderControl.onChangeEnd!(4023150);
       await tester.pump();
       expect(controller.seekPositions, [const Duration(milliseconds: 4023150)]);
+    });
+
+    testWidgets('keyboard focus keeps mobile transport actions visible', (
+      tester,
+    ) async {
+      var previous = 0;
+      final controller = await mount(
+        tester,
+        size: const Size(320, 180),
+        onPrevious: () => previous++,
+      );
+      final button = find.byKey(const Key('playback_previous_button'));
+      final icon = tester.element(
+        find.descendant(of: button, matching: find.byType(Icon)),
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+      Focus.of(icon).requestFocus();
+      await tester.pump();
+      expect(Focus.of(icon).hasPrimaryFocus, isTrue);
+      await tester.pump(const Duration(seconds: 6));
+      expect(_bottomBarVisible(tester), isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      expect(previous, 1);
+      expect(controller.pauseCalls, 0);
+      expect(controller.playCalls, 0);
+    });
+
+    testWidgets('a keyboard action reveals hidden mobile controls', (
+      tester,
+    ) async {
+      await mount(tester, size: const Size(320, 180));
+      await tester.pump(const Duration(seconds: 5));
+      expect(_bottomBarVisible(tester), isFalse);
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+      await tester.pump();
+      expect(_bottomBarVisible(tester), isTrue);
+      await tester.pump(const Duration(seconds: 5));
+      expect(_bottomBarVisible(tester), isTrue);
     });
 
     testWidgets('a remote start dismisses idle controls after a long pause', (
