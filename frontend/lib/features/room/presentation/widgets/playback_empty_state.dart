@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:synctv_app/theme/app_colors.dart';
 import 'package:synctv_app/theme/violet_mark.dart';
@@ -6,6 +8,7 @@ import 'package:synctv_app/core/presentation/widgets/app_form_controls.dart';
 
 class PlaybackEmptyState extends StatelessWidget {
   final String? roomName;
+  final String? loadingTitle;
   final String? error;
   final bool loading;
   final bool hasPlayback;
@@ -16,6 +19,7 @@ class PlaybackEmptyState extends StatelessWidget {
   const PlaybackEmptyState({
     super.key,
     this.roomName,
+    this.loadingTitle,
     required this.error,
     required this.loading,
     required this.hasPlayback,
@@ -36,6 +40,16 @@ class PlaybackEmptyState extends StatelessWidget {
     final type = Theme.of(context).textTheme;
     if (waiting && roomName?.trim().isNotEmpty == true) {
       return _WaitingRoom(title: roomName!, message: message);
+    }
+    final title = loadingTitle?.trim();
+    // Some providers fall back to the original URL for a missing name.
+    if (loading &&
+        error == null &&
+        hasPlayback &&
+        title != null &&
+        title.isNotEmpty &&
+        !RegExp(r'://|[?&][^=\s]+=').hasMatch(title)) {
+      return _LoadingMedia(title: title, label: message);
     }
     final retry = error != null && !loading && onReload != null;
     return ColoredBox(
@@ -117,6 +131,111 @@ class PlaybackEmptyState extends StatelessWidget {
                       ),
                     )
                   : status,
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// Show the episode while it opens. Elapsed time is real wait time and
+/// conveys no estimate of remaining transfer or transcoding progress.
+class _LoadingMedia extends StatefulWidget {
+  const _LoadingMedia({required this.title, required this.label});
+
+  final String title;
+  final String label;
+
+  @override
+  State<_LoadingMedia> createState() => _LoadingMediaState();
+}
+
+class _LoadingMediaState extends State<_LoadingMedia> {
+  late final Timer _timer;
+  int _seconds = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (timer.tick >= 5) setState(() => _seconds = timer.tick);
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final type = Theme.of(context).textTheme;
+    return ColoredBox(
+      color: Colors.black,
+      child: LayoutBuilder(
+        builder: (context, bounds) {
+          final compact = bounds.maxHeight < 260 || bounds.maxWidth < 500;
+          final elapsed = _seconds == 0
+              ? ''
+              : '  ·  ${_seconds ~/ 60}:${(_seconds % 60).toString().padLeft(2, '0')}';
+          return Center(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(24, 8, 24, compact ? 28 : 8),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 600),
+                child: AppSingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        widget.title,
+                        textAlign: TextAlign.center,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: type.titleLarge?.copyWith(
+                          fontSize: compact ? 18 : 26,
+                          fontWeight: FontWeight.w700,
+                          color: Colors.white,
+                          height: 1.25,
+                        ),
+                      ),
+                      SizedBox(height: compact ? 14 : 18),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const ExcludeSemantics(
+                            child: AppLoadingIndicator(
+                              centered: false,
+                              size: AppLoadingSize.sm,
+                              color: AppColors.playerAccent,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Flexible(
+                            child: Semantics(
+                              liveRegion: true,
+                              child: Text(
+                                '${widget.label}$elapsed',
+                                semanticsLabel: widget.label,
+                                textAlign: TextAlign.center,
+                                style: type.bodyMedium?.copyWith(
+                                  color: Colors.white70,
+                                  fontSize: compact ? 13 : 15,
+                                  fontFeatures: const [
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             ),
           );
         },

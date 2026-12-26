@@ -4031,12 +4031,20 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     ];
   }
 
-  Widget _buildVideoEmptyState() {
+  Widget _buildVideoEmptyState({bool fullscreen = false}) {
     final entry = _currentStatus?.entry;
     final hasPlayback =
         entry?.url.isNotEmpty == true && entry?.isLiveStreamPlayable == true;
     return PlaybackEmptyState(
+      key: ValueKey(_videoPresentationRevision.value),
       roomName: widget.room.roomName,
+      loadingTitle:
+          _isVideoLoading &&
+              hasPlayback &&
+              entry?.isAvailable == true &&
+              (fullscreen || !_fullScreenRouteOpen)
+          ? entry?.name
+          : null,
       error: _roomSessionError ?? _videoError,
       loading: _isVideoLoading,
       hasPlayback: hasPlayback,
@@ -4972,7 +4980,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
                     child: Stack(
                       fit: StackFit.expand,
                       children: [
-                        Center(child: _buildVideoEmptyState()),
+                        Center(child: _buildVideoEmptyState(fullscreen: true)),
                         PositionedDirectional(
                           top: 8,
                           start: 8,
