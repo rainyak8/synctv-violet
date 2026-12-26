@@ -100,7 +100,8 @@
   }
 
   class Reader {
-    constructor(source, format, video, report) {
+    constructor(source, format, video, report, key) {
+      this.key = key;
       this.report = report;
       this.source = source;
       this.video = video;
@@ -137,7 +138,14 @@
       this.changed = new Promise(resolve => { this.notify = resolve; });
     }
 
-    dispose(reason) {
+    fail(code, mode = 'range-failed') {
+      // A failure callback may synchronously abort or replace this reader.
+      // Revoke the handle and remember the reason before notifying it.
+      this.dispose(mode, code);
+      this.report(code);
+    }
+
+    dispose(reason, code) {
       if (this.closed) return;
       this.closed = true;
       clearTimeout(this.idle);
@@ -148,8 +156,11 @@
       this.advance();
       if (reason) {
         if (cooling.size >= 16) cooling.delete(cooling.keys().next().value);
-        cooling.set(this.source.origin, Date.now() + 120000);
-        last = {mode: 'native', reason};
+        const stop = ['denied', 'expired', 'busy'].includes(code) ||
+          (this.local && code === 'invalid-range');
+        const delay = stop ? Math.max(5000, this.retryAfter || 0) : 120000;
+        cooling.set(this.key, {until: Date.now() + delay, code: stop ? code : 'cooldown'});
+        last = {mode: stop ? 'closed' : 'native', reason};
       }
     }
 
@@ -172,6 +183,11 @@
         },
       });
       const h = res.headers;
+      if ([429, 502, 503, 504].includes(res.status) && h.has('retry-after')) {
+        const value = h.get('retry-after');
+        const ms = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+        if (ms > 0) this.retryAfter = Math.min(ms, 120000);
+      }
       if ([502, 503, 504].includes(res.status) && !h.has('retry-after')) {
         res.body?.cancel().catch(() => {});
         throw new ProxyBusy('busy');
@@ -414,8 +430,8 @@
             void this.start(first, Math.min(limit, first + 8), {rescue: true});
             return;
           }
-          this.report(job.timeout ? (probe && count < BLOCK ? 'probe-timeout' : 'range-timeout') : reason(error));
-          this.dispose(probe ? 'probe-unavailable' : 'range-failed');
+          this.fail(job.timeout ? (probe && count < BLOCK ? 'probe-timeout' : 'range-timeout') : reason(error),
+            probe ? 'probe-unavailable' : 'range-failed');
         }
       } finally {
         clearTimeout(timeout);
@@ -478,7 +494,7 @@
       while (i < stop && i - wanted <= 24 && available(i)) ++i;
       if (i === stop || i - wanted > 24) return;
       const runway = this.runway();
-      if (i > wanted && (this.video.paused || !this.video.readyState || runway >= 12 ||
+      if (i > wanted && ((this.video.paused && !this.video.seeking) || !this.video.readyState || runway >= 12 ||
           wanted * BLOCK < (this.metrics.indexBytes || 0))) return;
       // A slow in-order response can keep a speculative header
       // behind its tail for more than the 8 second stall limit.
@@ -632,8 +648,7 @@
             break;
           }
         } catch (error) {
-          if (this.streams.has(stream)) this.report(reason(error));
-          stream.finish('error');
+          if (this.streams.has(stream)) this.fail(reason(error));
         } finally { pulling = false; }
       };
       clearTimeout(this.idle);
@@ -668,13 +683,9 @@
       } catch (error) {
         if (!this.streams.has(stream)) return;
         const failure = stream.auth?.signal.aborted ? 'range-timeout' : reason(error);
-        this.report(failure);
-        // A failed membership or version check applies to all pending
-        // transfers of this signed resource, including a parallel prefetch.
-        if (this.local && ['denied', 'expired', 'invalid-range', 'busy'].includes(failure)) {
-          this.dispose('range-failed');
-        }
-        stream.finish('error');
+        // A session with a failed membership check must not retain
+        // cached data or another transfer after its one terminal callback.
+        this.fail(failure);
       }
     }
 
@@ -719,15 +730,24 @@
           report('unsupported');
           return null;
         }
-        if ((cooling.get(source.origin) || 0) > Date.now()) {
-          report('cooldown');
+        if (source.origin === location.origin && Number(source.searchParams.get('exp')) * 1000 <= Date.now()) {
+          report('expired');
+          return null;
+        }
+        // A denial belongs to one grant, not a whole site. Remember only
+        // an in-memory digest so a renewed URL can be tried immediately.
+        const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(source.href));
+        const key = String.fromCharCode(...new Uint8Array(digest));
+        const previous = cooling.get(key);
+        if (previous && previous.until > Date.now()) {
+          report(previous.code);
           return null;
         }
         if (!(await supported(worker.controller)) || signal?.aborted) {
           report('unsupported');
           return null;
         }
-        reader = new Reader(source, format, video, report);
+        reader = new Reader(source, format, video, report, key);
         signal?.addEventListener('abort', () => reader.dispose(), {once: true});
         const bytes = options?.probeBytes;
         const blocks = !reader.local && Number.isFinite(bytes) && bytes > 0

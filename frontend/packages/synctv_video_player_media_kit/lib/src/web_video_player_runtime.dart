@@ -125,7 +125,7 @@ class WebVideoPlayerRuntime
   web.AbortController? _readerAbort;
   JSObject? _reader;
   String? _nativeRetry;
-  bool _readerRejected = false;
+  String? _readerFailure;
   WebPlaybackEngine? _engineKind;
   bool _mkvHls = false;
   void Function()? _onAdaptiveSeek;
@@ -270,13 +270,12 @@ class WebVideoPlayerRuntime
           ? await _openReader(resolvedUri, format, generation)
           : null;
       if (!_isCurrentMediaGeneration(generation)) return;
-      if (_readerRejected) {
-        // A rejected grant cannot be repaired by opening the same URL
-        // again in a video element. Let the room resolve its fallback.
-        reportOpenError(
-          PlatformException(code: 'media_access_denied'),
-          StackTrace.current,
-        );
+      final failure = _readerFailure;
+      if (failure != null) {
+        // An explicitly rejected request must not fall through to the same
+        // media URL in a native video element.
+        _releaseReader();
+        reportOpenError(PlatformException(code: failure), StackTrace.current);
         return;
       }
       if (local != null) _nativeRetry = '$resolvedUri$fragment';
@@ -351,6 +350,9 @@ class WebVideoPlayerRuntime
     if (api == null) return null;
     final abort = web.AbortController();
     _readerAbort = abort;
+    final isProxy = source.startsWith(
+      '${web.window.location.origin}/api/playback-providers/',
+    );
     final options = JSObject()
       ..setProperty(
         'onFailure'.toJS,
@@ -358,18 +360,35 @@ class WebVideoPlayerRuntime
           if (!_isCurrentMediaGeneration(generation) || abort.signal.aborted) {
             return;
           }
-          if (reason.toDart == 'denied' || reason.toDart == 'expired') {
-            _readerRejected = true;
-            _nativeRetry = null;
+          final code = switch (reason.toDart) {
+            'denied' || 'expired' => 'media_access_denied',
+            'busy' => 'media_reader_busy',
+            'invalid-range' when isProxy => 'media_reader_invalid_range',
+            _ => null,
+          };
+          if (code == null || _readerFailure != null) return;
+          final session = _reader;
+          if (session != null) {
+            final local = session.getProperty<JSString>('url'.toJS).toDart;
+            if (_video.src.split('#').first != local) return;
           }
+          _readerFailure = code;
+          _nativeRetry = null;
+          if (session == null) return;
+          // Chrome can keep showing an already decoded frame after the
+          // stream failed. Clear only this generation's exact session.
+          _releaseReader();
+          _playback.pause();
+          _setBuffering(false);
+          _video.removeAttribute('src');
+          _video.load();
+          reportOpenError(PlatformException(code: code), StackTrace.current);
         }).toJS,
       );
     final isProxyIndex =
         _directMonitor == null &&
         (format == 'mp4' || format == 'm4v') &&
-        source.startsWith(
-          '${web.window.location.origin}/api/playback-providers/',
-        );
+        isProxy;
     try {
       final session = await api
           .callMethodVarArgs<JSPromise<JSObject?>>('open'.toJS, [
@@ -407,7 +426,6 @@ class WebVideoPlayerRuntime
   void _releaseReader({bool failed = false}) {
     final session = _reader;
     _reader = null;
-    _readerRejected = false;
     _nativeRetry = null;
     try {
       session?.callMethod<JSAny?>((failed ? 'failed' : 'dispose').toJS);
@@ -1279,6 +1297,7 @@ class WebVideoPlayerRuntime
         _sendEvent(VideoEvent(eventType: VideoEventType.completed));
       }),
       _video.onError.listen((_) {
+        if (_readerFailure != null) return;
         _setBuffering(false);
         final error = _video.error;
         // An element error without a MediaError is MSE pipeline noise (the
@@ -1319,7 +1338,7 @@ class WebVideoPlayerRuntime
   }
 
   void _notifyInitialized(Object? _) {
-    if (_disposed || _initialized) return;
+    if (_disposed || _initialized || _readerFailure != null) return;
     if (_directMonitor != null &&
         (_video.videoWidth == 0 ||
             !_video.duration.isFinite ||
@@ -1586,6 +1605,7 @@ class WebVideoPlayerRuntime
 
   Future<void> _resetMedia() async {
     _releaseReader();
+    _readerFailure = null;
     _fullscreen.reset();
     _directMonitor?.cancel();
     _directMonitor = null;

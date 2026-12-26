@@ -38,7 +38,7 @@ function setup(t, alter = () => {}, flags = {}) {
   };
   runInNewContext(script, {
     window, navigator: {serviceWorker, connection: {saveData: flags.saveData}},
-    location: {origin}, fetch, crypto, performance: flags.clock || performance, URL, MessageChannel,
+    location: {origin}, fetch, crypto, TextEncoder, performance: flags.clock || performance, URL, MessageChannel,
     AbortController, AbortSignal, clearTimeout: flags.clearTimer || clearTimeout, Date: flags.date || Date,
     DecompressionStream: flags.index ? DecompressionStream : undefined,
     setTimeout: flags.setTimer || ((fn, ms) => setTimeout(fn,
@@ -394,7 +394,7 @@ test('failure callback reports only fixed codes once, without provider data', as
     assert.equal(await open(direct, 'mp4', undefined, options), null);
     assert.deepEqual(failures, [expected]);
     assert.equal(await open(direct, 'mp4', undefined, options), null);
-    assert.deepEqual(failures, [expected, 'cooldown']);
+    assert.deepEqual(failures, [expected, ['denied', 'busy'].includes(expected) ? expected : 'cooldown']);
     assert.equal(requests.length, 1);
   }
   for (const [url, expected] of [[signed.replace('4102444800', '1'), 'expired'], [direct + '#t=0', 'unsupported']]) {
@@ -929,4 +929,158 @@ test('a contiguous HTTP/2 prefetch survives a slowdown only while the first rang
   assert.deepEqual(result.body, movie.subarray(42 * block));
   assert(done - started > 8000);
   assert.equal(timers.size, 0);
+});
+
+test('a rejected grant does not fall through to native on reopen or cool a fresh signature', async t => {
+  for (const [status, code] of [[403, 'denied'], [429, 'busy']]) {
+    let now = 2000000000000;
+    const failures = [];
+    const {open, requests, api} = setup(t, (row, n) => {
+      if (n === 1) row.status = status;
+    }, {date: {now: () => now}});
+    const options = {onFailure: failure => failures.push(failure)};
+    assert.equal(await open(signed, 'mp4', undefined, options), null);
+    assert.equal(await open(signed, 'mp4', undefined, options), null);
+    assert.deepEqual(failures, [code, code]);
+    assert.equal(requests.length, 1);
+    assert(!JSON.stringify(api.status()).includes('sig='));
+    const renewed = await open(signed.replace('a%2Fb', 'new'), 'mp4', undefined, options);
+    assert(renewed);
+    assert.equal(requests.length, 2);
+    now += 6000;
+    assert(await open(signed, 'mp4', undefined, options));
+    assert.equal(requests.length, 3);
+  }
+});
+
+test('an abort from the failure callback cannot erase the grant denial', async t => {
+  const failures = [], abort = new AbortController();
+  const {open, read, requests} = setup(t, (row, n) => { if (n === 2) row.status = 403; });
+  const session = await open(signed, 'mp4', abort.signal, {onFailure: code => {
+    failures.push(code);
+    abort.abort();
+  }});
+  assert.equal((await read(session, 'bytes=0-2')).body.length, 3);
+  assert.equal((await read(session, 'bytes=0-2')).body.length, 0);
+  assert.equal(session.stats().cachedBlocks, 0);
+  assert.equal(await open(signed, 'mp4', undefined, {onFailure: code => failures.push(code)}), null);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(failures, ['denied', 'denied']);
+});
+
+test('signed data cannot survive expiry during a worker pull', async t => {
+  let now = 4102444799000;
+  const failures = [];
+  const {open, read, requests} = setup(t, undefined, {
+    date: {now: () => now}, advance: () => { now = 4102444800000; },
+  });
+  const session = await open(signed, 'mp4', undefined, {onFailure: code => failures.push(code)});
+  const result = await read(session, 'bytes=0-131071');
+  assert.equal(result.end, 'error');
+  assert(result.body.length < 131072);
+  assert.equal(session.stats().cachedBlocks, 0);
+  assert.equal(session.stats().mode, 'closed');
+  assert.equal((await read(session, 'bytes=0-1')).status, 410);
+  assert.deepEqual(failures, ['expired']);
+  assert.equal(requests.length, 1);
+});
+
+test('a failed membership check cannot leave an unreportable signed session', async t => {
+  for (const failure of ['network', 'range-timeout']) {
+    const failures = [];
+    const {open, read, requests} = setup(t, (row, n, signal) => {
+      if (n === 2) {
+        if (failure === 'network') throw TypeError('private');
+        return untilAborted(signal);
+      }
+      if (n > 2) row.status = 403;
+    }, {fastTimeout: true});
+    const session = await open(signed, 'mp4', undefined, {onFailure: code => failures.push(code)});
+    assert.equal((await read(session, 'bytes=1-2')).body.length, 2);
+    assert.equal((await read(session, 'bytes=1-2')).body.length, 0);
+    assert.equal(session.stats().mode, 'closed');
+    assert.equal((await read(session, 'bytes=1-2')).status, 410);
+    assert.equal(session.stats().cachedBlocks, 0);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(failures, [failure]);
+  }
+});
+
+test('direct rejections and Retry-After are scoped to one resource', async t => {
+  for (const [url, status, reason] of [
+    [direct, 403, 'denied'], [direct, 429, 'busy'], [signed, 503, 'busy'],
+  ]) {
+    let now = 2000000000000;
+    const {open, requests, api} = setup(t, (row, n) => {
+      if (n === 1) {
+        row.status = status;
+        if (reason === 'busy') row.headers['Retry-After'] = '30';
+      }
+    }, {date: {now: () => now}});
+    const failures = [];
+    const options = {onFailure: reason => failures.push(reason)};
+    assert.equal(await open(url, 'mp4', undefined, options), null);
+    now += reason === 'busy' ? 25000 : 3000;
+    assert.equal(await open(url, 'mp4', undefined, options), null);
+    assert.deepEqual(failures, [reason, reason]);
+    assert.equal(requests.length, 1);
+    assert(!/grant|viewer|sign=|sig=/.test(JSON.stringify(api.status())));
+    const renewed = url === signed ? signed.replace('a%2Fb', 'new') : direct.replace('grant', 'new');
+    assert(await open(renewed));
+    assert.equal(requests.length, 2);
+    now += 5100;
+    assert(await open(url));
+    assert.equal(requests.length, 3);
+  }
+});
+
+test('expiry takes priority over a transport cooldown', async t => {
+  let now = 4102444799000;
+  const failures = [];
+  const {open, requests} = setup(t, () => { throw TypeError('private'); }, {date: {now: () => now}});
+  const options = {onFailure: code => failures.push(code)};
+  assert.equal(await open(signed, 'mp4', undefined, options), null);
+  now += 2000;
+  assert.equal(await open(signed, 'mp4', undefined, options), null);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(failures, ['network', 'expired']);
+});
+
+test('a paused HTTP/2 seek can overlap the next range until the target is buffered', async t => {
+  for (const phase of ['seeking', 'paused', 'no-metadata', 'buffered', 'revoked']) {
+    const state = {
+      ...video, paused: true, seeking: phase !== 'paused',
+      readyState: phase === 'no-metadata' ? 0 : 1,
+      buffered: phase === 'buffered' ? {length: 1, start: () => 0, end: () => 30} : video.buffered,
+    };
+    let stream, blocks = 0, requested;
+    const failures = [];
+    const {open, read, requests} = setup(t, (row, n, signal) => {
+      if (n === 1) return indexResponse(row);
+      if (n === 2) {
+        stream = steppedInput(row.body, signal, () => { blocks++; });
+        row.body = stream.body;
+      }
+      if (n === 3) {
+        requested = blocks;
+        if (phase === 'revoked') row.status = 403;
+      }
+    }, {index: true, video: state, clock: timings(), advance: () => stream?.advance()});
+    const session = await open(signed, 'mp4', undefined, {onFailure: x => failures.push(x)});
+    const result = await read(session, 'bytes=' + 42 * block + '-');
+    const seeking = phase === 'seeking' || phase === 'revoked';
+    assert(seeking ? requested >= 6 && requested < 30 : requested === 30, phase + ':' + requested);
+    assert(session.stats().peak <= 2);
+    if (phase === 'revoked') {
+      assert.equal(result.end, 'error');
+      assert.deepEqual(failures, ['denied']);
+      assert.equal(requests.length, 3);
+      assert.equal(session.stats().cachedBlocks, 0);
+      assert(requests[1].init.signal.aborted);
+    } else {
+      assert.equal(result.end, 'end');
+      assert.deepEqual(result.body, movie.subarray(42 * block));
+      assert.deepEqual(failures, []);
+    }
+  }
 });

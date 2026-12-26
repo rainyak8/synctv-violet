@@ -61,6 +61,154 @@ void main() {
   final media = Media(url, extras: const {'formatHint': 'violet-direct-mkv'});
   final mp4 = Media(url, extras: const {'formatHint': 'violet-direct-mp4'});
 
+  for (final mode in [
+    'denied',
+    'expired',
+    'busy',
+    'invalid-range',
+    'changed-src',
+    'superseded',
+    'decode',
+  ]) {
+    test('local reader closes only its own rejected media ($mode)', () async {
+      final original = globalContext.getProperty<JSAny?>('VioletReader'.toJS);
+      final api = JSObject();
+      final runtime = WebVideoPlayerRuntime(++id);
+      final video = web.document.getElementById(
+        'synctv-video-element-$id',
+      ) as web.HTMLVideoElement;
+      final origin = web.window.location.origin;
+      final source =
+          '$origin/api/playback-providers/room/alist/ver/files/direct/0?sig=private&uid=viewer&exp=4102444800';
+      final local =
+          '$origin/__violet_stream__/abcdef0123456789abcdef0123456789';
+      var clears = 0, released = 0;
+      final errors = <PlatformException>[];
+      final sub = runtime.events.listen(
+        (_) {},
+        onError: (Object error) {
+          errors.add(error as PlatformException);
+        },
+      );
+      _set(video, 'src', '');
+      video.setProperty(
+        'removeAttribute'.toJS,
+        ((JSString key) {
+          if (key.toDart == 'src') {
+            clears++;
+            _set(video, 'src', '');
+          }
+        }).toJS,
+      );
+      JSObject? first;
+      late web.AbortSignal grant;
+      api.setProperty(
+        'open'.toJS,
+        ((
+              JSString url,
+              JSString format,
+              web.HTMLVideoElement element,
+              web.AbortSignal signal,
+              JSObject options,
+            ) {
+              if (first != null) return Future<JSObject?>.value(null).toJS;
+              first = options;
+              grant = signal;
+              final handle = JSObject()
+                ..setProperty('url'.toJS, local.toJS)
+                ..setProperty(
+                  'dispose'.toJS,
+                  (() {
+                    released++;
+                  }).toJS,
+                )
+                ..setProperty(
+                  'failed'.toJS,
+                  (() {
+                    released++;
+                  }).toJS,
+                );
+              return Future<JSObject?>.value(handle).toJS;
+            })
+            .toJS,
+      );
+      globalContext.setProperty('VioletReader'.toJS, api);
+      try {
+        await runtime.open(
+          Media(
+            source,
+            extras: const {'formatHint': 'mp4', 'startSeconds': 80.3},
+          ),
+        );
+        expect(video.src, '$local#t=80.300');
+        void fail(String code) =>
+            first!.callMethod<JSAny?>('onFailure'.toJS, code.toJS);
+        void decodeError() {
+          _set(video, 'error', {'code': 3, 'message': 'decoder failed'});
+          video.dispatchEvent(web.Event('error'));
+        }
+
+        if (mode == 'decode') {
+          decodeError();
+          await Future<void>.delayed(Duration.zero);
+          expect(video.src, '$source#t=80.300');
+          expect(grant.aborted, isTrue);
+          expect(released, 1);
+          fail('denied');
+          expect(video.src, '$source#t=80.300');
+          expect(errors, isEmpty);
+          return;
+        }
+        if (mode == 'changed-src' || mode == 'superseded') {
+          final next = '$local-new';
+          if (mode == 'superseded') {
+            await runtime.open(
+              Media(next, extras: const {'formatHint': 'mp4'}),
+            );
+          } else {
+            _set(video, 'src', next);
+          }
+          final before = clears;
+          fail('denied');
+          await Future<void>.delayed(Duration.zero);
+          expect(video.src, next);
+          expect(clears, before);
+          expect(errors, isEmpty);
+          return;
+        }
+        if (mode == 'denied' || mode == 'expired') {
+          _set(video, 'readyState', 4);
+          _set(video, 'videoWidth', 1280);
+          _set(video, 'duration', 120.0);
+          video.dispatchEvent(web.Event('loadedmetadata'));
+        }
+        final before = clears;
+        fail(mode);
+        fail(mode);
+        decodeError();
+        await Future<void>.delayed(Duration.zero);
+        expect(video.src, isEmpty);
+        expect(clears, before + 1);
+        expect(grant.aborted, isTrue);
+        expect(released, 1);
+        expect(errors.single.code, switch (mode) {
+          'busy' => 'media_reader_busy',
+          'invalid-range' => 'media_reader_invalid_range',
+          _ => 'media_access_denied',
+        });
+        expect(errors.single.toString(), isNot(contains('private')));
+        await runtime.open(
+          Media('$local-new', extras: const {'formatHint': 'mp4'}),
+        );
+        expect(video.src, '$local-new');
+      } finally {
+        globalContext.setProperty('VioletReader'.toJS, original);
+        await sub.cancel();
+        await runtime.dispose();
+      }
+    });
+  }
+
   for (final accept in [true, false]) {
     test(
       'file reader passes the room clock and releases the session, accepted=$accept',
@@ -129,8 +277,14 @@ void main() {
     );
   }
 
-  for (final reason in ['denied', 'expired', 'range-hidden', 'network']) {
-    test('reader failure $reason only blocks a rejected grant', () async {
+  for (final reason in [
+    'denied',
+    'expired',
+    'busy',
+    'range-hidden',
+    'network',
+  ]) {
+    test('reader failure $reason does not retry a refused URL', () async {
       final api = JSObject();
       final original = globalContext.getProperty<JSAny?>('VioletReader'.toJS);
       final runtime = WebVideoPlayerRuntime(++id);
@@ -170,9 +324,12 @@ void main() {
       try {
         await runtime.open(mp4);
         await Future<void>.delayed(Duration.zero);
-        if (reason == 'denied' || reason == 'expired') {
+        if (reason == 'denied' || reason == 'expired' || reason == 'busy') {
           expect(video.src, isEmpty);
-          expect(errors.single.code, 'media_access_denied');
+          expect(
+            errors.single.code,
+            reason == 'busy' ? 'media_reader_busy' : 'media_access_denied',
+          );
           expect(errors.single.message, isNot(contains('sign=')));
         } else {
           expect(video.src, url);
