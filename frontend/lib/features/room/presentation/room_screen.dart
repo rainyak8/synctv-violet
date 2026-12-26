@@ -41,6 +41,7 @@ import 'package:synctv_app/features/room/domain/playback_resource_localizer.dart
 import 'package:synctv_app/core/network/baidu_direct.dart'
     if (dart.library.js_interop) 'package:synctv_app/core/network/baidu_direct_web.dart';
 import 'package:synctv_app/core/network/signed_open_list_file.dart';
+import 'package:synctv_app/features/media_playback/opening_index.dart';
 import 'package:synctv_app/features/media_playback/viewer_quality.dart';
 import 'package:synctv_app/features/room/domain/realtime_event_log.dart';
 import 'package:synctv_app/contracts/room_management_models.dart';
@@ -3622,20 +3623,29 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
               if (start != null) syncTvVideoStartHeader: start.toString(),
             },
           );
-    final initTimeout = kIsWeb && isMkvPlaybackUrl(url)
-        ? const Duration(seconds: 195)
-        : const Duration(seconds: 20);
+    Future<void> initialize(
+      VideoPlayerController controller, {
+      bool quality = false,
+    }) {
+      final opening = controller.initialize();
+      if (usingDirect) return opening.timeout(const Duration(seconds: 7));
+      if (quality || (kIsWeb && isMkvPlaybackUrl(url))) {
+        return opening.timeout(const Duration(seconds: 195));
+      }
+      if (progressiveProxy && !mediaIsLive && !localizedByP2p) {
+        return waitForOpeningIndex(
+          opening,
+          () => mounted && isLatest() ? controller.openingIndexBytes : 0,
+        );
+      }
+      return opening.timeout(const Duration(seconds: 20));
+    }
+
     _initializingVideoPlayerController = newController;
 
     try {
       try {
-        await newController.initialize().timeout(
-          rendition != null
-              ? const Duration(seconds: 195)
-              : usingDirect
-              ? const Duration(seconds: 7)
-              : initTimeout,
-        );
+        await initialize(newController, quality: rendition != null);
       } catch (error) {
         if (!mounted ||
             !isLatest() ||
@@ -3666,7 +3676,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
         playbackHeaders = headers;
         newController = createController(playbackUrl, playbackHeaders);
         _initializingVideoPlayerController = newController;
-        await newController.initialize().timeout(initTimeout);
+        await initialize(newController);
       }
 
       if (!mounted || !isLatest()) {

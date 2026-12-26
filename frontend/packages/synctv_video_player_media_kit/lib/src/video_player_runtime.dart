@@ -4,6 +4,10 @@ import 'package:video_player_platform_interface/video_player_platform_interface.
 
 typedef VideoPlayerRuntimeFactory = VideoPlayerRuntime Function(int textureId);
 
+abstract interface class OpeningIndexRuntime {
+  int get openingIndexBytes;
+}
+
 class AdaptiveVideoTrackInfo {
   const AdaptiveVideoTrackInfo({
     required this.id,

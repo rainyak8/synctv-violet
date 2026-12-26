@@ -26,6 +26,15 @@ const syncTvVideoFormatHeader = 'x-synctv-internal-media-format';
 const syncTvVideoLiveHeader = 'x-synctv-internal-media-live';
 const syncTvVideoStartHeader = 'x-synctv-internal-media-start-seconds';
 
+extension OpeningIndexController on VideoPlayerController {
+  int get openingIndexBytes {
+    // ignore: invalid_use_of_visible_for_testing_member
+    final runtime = CancellableMediaKitVideoPlayer._runtimeFor(playerId);
+    if (runtime is! OpeningIndexRuntime) return 0;
+    return (runtime as OpeningIndexRuntime).openingIndexBytes;
+  }
+}
+
 extension AdaptiveVideoTrackController on VideoPlayerController {
   Stream<AdaptiveVideoTrackSnapshot> get adaptiveVideoTracks {
     // The backend session uses the same identifier assigned by video_player.

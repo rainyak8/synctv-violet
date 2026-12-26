@@ -48,6 +48,7 @@ void restoreMountedWebVideoStyle(web.HTMLVideoElement video) {
 class WebVideoPlayerRuntime
     implements
         VideoPlayerRuntime,
+        OpeningIndexRuntime,
         AdaptiveAudioTrackRuntime,
         EmbeddedSubtitleRuntime,
         AdaptiveVideoTrackRuntime,
@@ -420,6 +421,29 @@ class WebVideoPlayerRuntime
     } catch (_) {
       abort.abort();
       return null;
+    }
+  }
+
+  @override
+  int get openingIndexBytes {
+    final session = _reader;
+    if (session == null || _disposed || _initialized || _readerFailure != null) {
+      return 0;
+    }
+    try {
+      final local = session.getProperty<JSString>('url'.toJS).toDart;
+      if (_video.src.split('#').first != local) return 0;
+      final stats = session.callMethod<JSObject>('stats'.toJS);
+      if (stats.getProperty<JSString>('mode'.toJS).toDart != 'ranges') {
+        return 0;
+      }
+      final size = stats.getProperty<JSNumber?>('indexBytes'.toJS)?.toDartInt;
+      if (size == null || size <= 0 || size > 4 * 1024 * 1024) return 0;
+      final delivered = stats.getProperty<JSNumber>('delivered'.toJS).toDartInt;
+      return delivered.clamp(0, size);
+    } catch (_) {
+      // Old workers and already released sessions keep the normal deadline.
+      return 0;
     }
   }
 

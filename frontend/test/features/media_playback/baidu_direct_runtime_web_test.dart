@@ -101,6 +101,9 @@ void main() {
         }).toJS,
       );
       JSObject? first;
+      final stats = JSObject()
+        ..setProperty('mode'.toJS, 'ranges'.toJS)
+        ..setProperty('delivered'.toJS, 32768.toJS);
       late web.AbortSignal grant;
       api.setProperty(
         'open'.toJS,
@@ -115,6 +118,7 @@ void main() {
               first = options;
               grant = signal;
               final handle = JSObject()
+                ..setProperty('stats'.toJS, (() => stats).toJS)
                 ..setProperty('url'.toJS, local.toJS)
                 ..setProperty(
                   'dispose'.toJS,
@@ -141,6 +145,14 @@ void main() {
           ),
         );
         expect(video.src, '$local#t=80.300');
+        expect(runtime.openingIndexBytes, 0);
+        stats.setProperty('indexBytes'.toJS, 524288.toJS);
+        expect(runtime.openingIndexBytes, 32768);
+        stats.setProperty('delivered'.toJS, 600000.toJS);
+        expect(runtime.openingIndexBytes, 524288);
+        stats.setProperty('mode'.toJS, 'closed'.toJS);
+        expect(runtime.openingIndexBytes, 0);
+        stats.setProperty('mode'.toJS, 'ranges'.toJS);
         void fail(String code) =>
             first!.callMethod<JSAny?>('onFailure'.toJS, code.toJS);
         void decodeError() {
@@ -172,6 +184,7 @@ void main() {
           fail('denied');
           await Future<void>.delayed(Duration.zero);
           expect(video.src, next);
+          expect(runtime.openingIndexBytes, 0);
           expect(clears, before);
           expect(errors, isEmpty);
           return;
@@ -188,6 +201,7 @@ void main() {
         decodeError();
         await Future<void>.delayed(Duration.zero);
         expect(video.src, isEmpty);
+        expect(runtime.openingIndexBytes, 0);
         expect(clears, before + 1);
         expect(grant.aborted, isTrue);
         expect(released, 1);

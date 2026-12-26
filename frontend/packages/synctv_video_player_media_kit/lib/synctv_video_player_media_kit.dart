@@ -12,6 +12,7 @@ export 'src/cancellable_media_kit_video_player.dart'
         CancellableMediaKitVideoPlayer,
         EmbeddedSubtitleController,
         MediaKitVideoPlayerRuntime,
+        OpeningIndexController,
         VideoSharpeningController,
         syncTvVideoFormatHeader,
         syncTvVideoLiveHeader,
