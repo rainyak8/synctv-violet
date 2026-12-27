@@ -630,6 +630,93 @@ void main() {
     }
   });
 
+  group('a delayed play command on a continuous buffer', () {
+    final paused = status(
+      isPlaying: false,
+      currentTime: 82.25,
+    ).copyWith(generatedAtMillis: 58000, version: 112);
+    final resume = status(currentTime: 82.25)
+        .copyWith(generatedAtMillis: 59510, version: 113);
+    const at = Duration(milliseconds: 82250);
+    const start = Duration(seconds: 80);
+    const end = Duration(seconds: 85);
+    bool follow({
+      SyncTvPlaybackStatus? previous,
+      SyncTvPlaybackStatus? next,
+      Duration? position = at,
+      List<(Duration, Duration)> ranges = const [(start, end)],
+      bool deferred = false,
+      bool free = false,
+      bool gesture = false,
+    }) => shouldFollowRoomSeek(
+      previous: previous ?? paused,
+      next: next ?? resume,
+      config: PlaybackModeConfig(freeModeEnabled: free),
+      deferDriftSeek: deferred,
+      nativeInteractionPending: gesture,
+      pausedPosition: position,
+      buffered: ranges,
+      now: now,
+    );
+
+    test('catch up before play once, leaving the fast viewer alone', () async {
+      final slow = _FakeSyncPlayer(position: at, isPlaying: false);
+      await run(slow, resume, forceSeek: follow());
+      expect(slow.ops, ['seek:82740', 'play']);
+      slow.position = at;
+      await run(slow, resume, forceSeek: follow(previous: resume));
+      expect(slow.ops, ['seek:82740', 'play']);
+      final prompt = resume.copyWith(generatedAtMillis: 59910);
+      final fast = _FakeSyncPlayer(position: at, isPlaying: false);
+      await run(fast, prompt, forceSeek: follow(next: prompt));
+      expect(fast.ops, ['play']);
+      final relaxed = _FakeSyncPlayer(position: at, isPlaying: false);
+      await run(
+        relaxed,
+        resume,
+        forceSeek: follow(),
+        config: const PlaybackModeConfig(manualSeekDriftThresholdSeconds: .6),
+      );
+      expect(relaxed.ops, ['play']);
+    });
+
+    test('respect the rate, gaps, current source and local controls', () {
+      final faster = resume.copyWith(playbackRate: 1.5);
+      const gap = Duration(milliseconds: 82500);
+      expect(
+        follow(
+          next: faster,
+          ranges: [(start, const Duration(milliseconds: 84485))],
+        ),
+        isTrue,
+      );
+      expect(
+        follow(
+          next: faster,
+          ranges: [(start, const Duration(milliseconds: 84484))],
+        ),
+        isFalse,
+      );
+      expect(follow(ranges: [(start, gap), (gap, end)]), isFalse);
+      expect(follow(position: null), isFalse);
+      expect(follow(deferred: true), isFalse);
+      expect(follow(gesture: true), isFalse);
+      expect(follow(free: true), isFalse);
+      expect(follow(previous: resume), isFalse);
+      expect(follow(next: resume.copyWith(playingMediaId: 'changed')), isFalse);
+      expect(follow(next: resume.copyWith(generatedAtMillis: 57900)), isFalse);
+      expect(
+        follow(next: resume.copyWith(version: 111, clientOperationId: 'late')),
+        isFalse,
+      );
+      expect(
+        follow(next: resume.copyWith(entry: status(live: true).entry)),
+        isFalse,
+      );
+      expect(follow(next: paused.copyWith(version: 113)), isFalse);
+    });
+  });
+
   group('a new room rate on a continuous buffer', () {
     final playing = status(currentTime: 20)
         .copyWith(generatedAtMillis: 57800, version: 7);

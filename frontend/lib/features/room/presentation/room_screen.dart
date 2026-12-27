@@ -3425,11 +3425,14 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       }
     } else {
       final controller = _videoPlayerController;
-      final changingSpeed =
-          previousStatus?.isPlaying == true &&
-          previousStatus?.playbackRate != status.playbackRate;
+      final startingOrChangingSpeed =
+          previousStatus != null &&
+          (!previousStatus.isPlaying ||
+              previousStatus.playbackRate != status.playbackRate);
       final alignment =
-          kIsWeb && hasRoomClock && (!status.isPlaying || changingSpeed)
+          kIsWeb &&
+              hasRoomClock &&
+              (!status.isPlaying || startingOrChangingSpeed)
           ? controller?.value
           : null;
       final roomSeek =
@@ -3444,6 +3447,14 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
                 alignment != null &&
                     alignment.isPlaying &&
                     !alignment.isBuffering
+                ? alignment.position
+                : null,
+            pausedPosition:
+                alignment != null &&
+                    !alignment.isPlaying &&
+                    !alignment.isBuffering &&
+                    !alignment.isCompleted &&
+                    !recoveredRoomClock
                 ? alignment.position
                 : null,
             buffered:

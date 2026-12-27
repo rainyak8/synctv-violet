@@ -128,6 +128,7 @@ bool shouldFollowRoomSeek({
   required bool nativeInteractionPending,
   bool recoveredRoomClock = false,
   Duration? playingPosition,
+  Duration? pausedPosition,
   Iterable<(Duration, Duration)> buffered = const [],
   DateTime? now,
 }) {
@@ -138,18 +139,22 @@ bool shouldFollowRoomSeek({
   if (recoveredRoomClock && !next.isPlaying && !nativeInteractionPending) {
     return true;
   }
-  // A pause or speed change can preserve a gap left by a cold seek.
-  // Use the manual tolerance once for the new command. For moving
-  // targets also require a full second of playback in the same buffer.
-  if (playingPosition != null &&
+  // Pauses and speed changes can preserve a gap left by a cold seek.
+  // A delayed play command can also start a buffered viewer well behind
+  // the room. Only match the player's state before this command.
+  final position = previous?.isPlaying == true
+      ? playingPosition
+      : next.isPlaying
+      ? pausedPosition
+      : null;
+  if (position != null &&
       !nativeInteractionPending &&
       previous != null &&
-      previous.isPlaying &&
       next.entry?.live == false &&
       roomPlaybackCommandChanged(previous: previous, next: next)) {
-    final rateChanged =
+    final movingCommand =
         !deferDriftSeek &&
-        previous.playbackRate != next.playbackRate &&
+        (!previous.isPlaying || previous.playbackRate != next.playbackRate) &&
         next.playbackRate.isFinite &&
         next.playbackRate > 0 &&
         next.generatedAtMillis > 0 &&
@@ -157,7 +162,7 @@ bool shouldFollowRoomSeek({
         (previous.version == null ||
             next.version == null ||
             next.version! > previous.version!);
-    if (!next.isPlaying || rateChanged) {
+    if (!next.isPlaying || movingCommand) {
       final seconds = next.isPlaying
           ? next.derivedCurrentTime(now: now ?? SyncedClock.now())
           : next.currentTime;
@@ -166,8 +171,8 @@ bool shouldFollowRoomSeek({
           target + next.playbackRate * Duration.millisecondsPerSecond;
       if (buffered.any(
         (range) =>
-            range.$1 <= playingPosition &&
-            playingPosition < range.$2 &&
+            range.$1 <= position &&
+            position < range.$2 &&
             range.$1.inMilliseconds <= target &&
             target < range.$2.inMilliseconds &&
             (!next.isPlaying || through <= range.$2.inMilliseconds),
