@@ -32,3 +32,28 @@ test('a moved block expires on time even behind a newer, unexpired block', async
   assert.equal(await read('media'),media);
   assert.equal(cache.bytes,4);
 });
+
+test('a disconnected waiter leaves immediately while a shared fill continues', async () => {
+  const cache=new Cache(4,60000);
+  const cancelled=new AbortController();
+  const active=new AbortController();
+  const gate=Promise.withResolvers();
+  let shared;
+  const first=cache.get('segment',cancelled.signal,signal=>{
+    shared=signal;
+    return gate.promise;
+  });
+  const second=cache.get('segment',active.signal,()=>assert.fail('duplicate encode'));
+  const finished=assert.rejects(first,{name:'AbortError'}).then(()=>'aborted');
+  cancelled.abort();
+  try {
+    assert.equal(await Promise.race([finished,new Promise(resolve=>setImmediate(resolve))]),'aborted');
+    assert.equal(shared.aborted,false);
+  } finally {
+    gate.resolve(Buffer.of(1));
+    await finished;
+  }
+  assert.deepEqual(await second,Buffer.of(1));
+  assert.equal(cache.bytes,1);
+  assert.equal(cache.pending.size,0);
+});

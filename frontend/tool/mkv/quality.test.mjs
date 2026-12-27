@@ -131,12 +131,14 @@ for(const [kind,path] of [['mp4',direct],['mkv',mkv]]) {
         '-g','48','-keyint_min','48','-bf','2','-c:a','aac',target]);
       const data=await readFile(target);
       let allow=true,probes=0,reads=0;
+      const opening=new Set();
       const origin=await listen(t,(req,res)=>{
         if (!allow) return res.writeHead(403).end();
         const [,a,b]=/^bytes=(\d+)-(\d+)$/.exec(req.headers.range).map(Number);
         assert(a<=b && b<data.length);
         if(!b) probes++;
         else reads++;
+        if(a>=128*1024 && b<1024*1024) opening.add([a/1024,(b+1)/1024].join('-'));
         res.writeHead(206,{'Content-Range':'bytes '+a+'-'+b+'/'+data.length,ETag:'"generated"'}).end(data.subarray(a,b+1));
       });
       const jobs=[];
@@ -185,6 +187,16 @@ for(const [kind,path] of [['mp4',direct],['mkv',mkv]]) {
       const same=await get('smooth-1.ts');
       check(same,'smooth',1);
       assert(!same.equals(one));
+      if(kind==='mp4'){
+        await t.test('a validated MP4 opening fits the four existing read slots',async t=>{
+          opening.clear();
+          const merged=await listen(t,createHandler(origin,undefined,{windows:true}));
+          const reply=await fetch(merged+prefix+'smooth-0.ts'+path);
+          assert.equal(reply.status,200);
+          assert(Buffer.from(await reply.arrayBuffer()).equals(zero));
+          assert.deepEqual([...opening].sort(),['128-256','256-512','512-768','768-1024']);
+        });
+      }
       const before={reads,probes};
       assert((await get('hd-1.ts')).equals(one));
       assert.equal(reads,before.reads);

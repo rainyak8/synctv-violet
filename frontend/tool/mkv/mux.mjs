@@ -16,7 +16,10 @@ function encode(args, header, data, signal) {
     });
     const chunks = [];
     let bytes = 0;
-    child.once('error', reject);
+    // An abort emits 'error' before the process and its pipes close.
+    // Keep the worker occupied until the child has actually gone away.
+    let subprocessError;
+    child.once('error', error => { subprocessError = error; });
     child.stdin.on('error', () => child.kill('SIGKILL'));
     child.stdout.on('data', chunk => {
       bytes += chunk.length;
@@ -24,7 +27,8 @@ function encode(args, header, data, signal) {
       else chunks.push(chunk);
     });
     child.once('close', code => {
-      if (code !== 0 || !bytes || bytes > MAX_OUTPUT) reject(Error('mux failed'));
+      if (subprocessError) reject(subprocessError);
+      else if (code !== 0 || !bytes || bytes > MAX_OUTPUT) reject(Error('mux failed'));
       else resolve(Buffer.concat(chunks));
     });
     child.stdin.write(header);

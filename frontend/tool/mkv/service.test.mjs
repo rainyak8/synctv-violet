@@ -79,6 +79,48 @@ function subtitleIndex(count) {
     el('18538067',info,tracks,cues(),el('1f43b675',el('e7',[0])))]);
 }
 
+test('an interrupted validated range resumes only its missing tail, at most once',async t=>{
+  const data=subtitleIndex(27);
+  const cut=Math.floor(data.length/3);
+  const end=data.length-1;
+  for (const [mode,status,resume] of [
+    ['recover',200,true],['changed',409,true],['denied',403,true],
+    ['wrong offset',502,true],['interrupted again',502,true],['busy',503,true],
+    ['weak tag',502,false],['modified only',502,false],['no length',502,false],
+    ['retry after',502,false],
+  ]) {
+    await t.test(mode,async t=>{
+      const reads=[];
+      const origin=await listen(t,async (req,res)=>{
+        assert.equal(req.url,path);
+        const [,a,b]=/^bytes=(\d+)-(\d+)$/.exec(req.headers.range).map(Number);
+        reads.push([a,b]);
+        if(a===cut && mode==='denied') return res.writeHead(403).end();
+        if(a===cut && mode==='busy') return res.writeHead(503).end();
+        const start=a===cut && mode==='wrong offset'?a-1:a;
+        const headers={'Content-Range':`bytes ${start}-${b}/${data.length}`};
+        if(mode==='modified only') headers['Last-Modified']='Sun, 27 Dec 2026 02:00:00 GMT';
+        else headers.ETag=mode==='weak tag'?'W/"v1"':a===cut && mode==='changed'?'"v2"':'"v1"';
+        if(mode!=='no length') headers['Content-Length']=b-a+1;
+        if(mode==='retry after') headers['Retry-After']='20';
+        res.writeHead(206,headers);
+        if(b && (!a || mode==='interrupted again')){
+          res.write(data.subarray(a,a+cut));
+          await delay(20);
+          return res.destroy();
+        }
+        res.end(data.subarray(a,b+1));
+      });
+      const host=await listen(t,createHandler(origin));
+      const reply=await fetch(host+prefix+'master.m3u8'+path);
+      assert.equal(reply.status,status);
+      const text=await reply.text();
+      if(status===200) assert.match(text,/LANGUAGE="zh",DEFAULT=YES/);
+      assert.deepEqual(reads,[[0,0],[0,end],...(resume?[[cut,end]]:[])]);
+    });
+  }
+});
+
 for (const count of [27,32,33]) {
   test(`HLS subtitle track limit: ${count} text tracks`,async t=>{
     const data=subtitleIndex(count);
@@ -239,6 +281,30 @@ test('cold 600 s seek, one worker per segment, permissions on cache hits', {skip
     assert.equal(response.status,200);
     assert.deepEqual(await response.arrayBuffer(),segment);
     assert.deepEqual(reads,[failed]);
+  });
+  await t.test('a failed segment releases stalled sibling ranges before the job deadline',async t=>{
+    const held=new Set();
+    let denied=false;
+    const upstream=await listen(t,async (req,res)=>{
+      const [,a,b]=/^bytes=(\d+)-(\d+)$/.exec(req.headers.range).map(Number);
+      if(a>=at(148) && a<at(151)){
+        held.add(res);
+        res.once('close',()=>held.delete(res));
+        // Fail only when the other three I/O slots are already occupied.
+        if(held.size===4 && !denied){
+          denied=true;
+          res.writeHead(403).end();
+        }
+        return;
+      }
+      const data=await slice(a,b+1);
+      res.writeHead(206,{'Content-Range':`bytes ${a}-${b}/${size}`}).end(data);
+    });
+    const gateway=await listen(t,createHandler(upstream,undefined,{jobMs:10000}));
+    const get=n=>fetch(gateway+prefix+'v-'+n+'.ts'+path);
+    assert.equal((await get(149)).status,403);
+    await t.waitFor(()=>assert.equal(held.size,0),{timeout:1000});
+    assert.equal((await get(12)).status,200);
   });
   await t.test('idle preload reads just the next cluster and reuses it after authorization',async t=>{
     reads.length=0;

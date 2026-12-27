@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
+import {channel} from 'node:diagnostics_channel';
 import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -13,6 +14,21 @@ const enabled=process.env.MKV_AUDIO_TEST==='1' || !!process.env.MKV_FIXTURE;
 function ff(args,input) {
   return execFileSync('ffmpeg',['-v','error','-nostdin',...args],{input,maxBuffer:8<<20,windowsHide:true});
 }
+
+test('a cancelled mux holds its worker until FFmpeg closes',{skip:!enabled},async ()=>{
+  const children=channel('child_process');
+  const controller=new AbortController();
+  const events=[];
+  const observe=({process})=>process.once('close',()=>events.push('close'));
+  children.subscribe(observe);
+  try {
+    const job=mux(Buffer.alloc(0),Buffer.alloc(1024),0,0,4,controller.signal);
+    controller.abort();
+    await assert.rejects(job,{name:'AbortError'});
+    events.push('released');
+    assert.deepEqual(events,['close','released']);
+  } finally { children.unsubscribe(observe); }
+});
 
 test('H.264 passthrough and stereo AAC from common Matroska tracks',{skip:!enabled},async t=>{
   const dir=await mkdtemp(join(tmpdir(),'violet-mkv-'));

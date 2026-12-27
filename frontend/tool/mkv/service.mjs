@@ -65,27 +65,34 @@ export class Cache {
     }
     let load = this.pending.get(key);
     if (!load) {
-      load = {controller:new AbortController(), readers:0};
+      load = {controller:new AbortController(), readers:new Set()};
       this.pending.set(key,load);
-      load.promise = this.fill(key,load,fill,weight);
+      this.fill(key,load,fill,weight).then(
+        value=>{ for (const reader of load.readers) reader.resolve(value); },
+        error=>{ for (const reader of load.readers) reader.reject(error); }
+      );
     }
-    // A seek may cancel a background reader while a foreground request
-    // already needs the same range. Only the final reader stops the work.
-    load.readers++;
-    const leave = ()=>{
-      if (--load.readers===0 && this.pending.get(key)===load) {
+    // Release a disconnected request's own slot immediately. A shared
+    // encode or upstream read continues only for its remaining readers.
+    const reader = Promise.withResolvers();
+    load.readers.add(reader);
+    const cancel = ()=>{
+      reader.reject(signal.reason);
+      load.readers.delete(reader);
+      if (!load.readers.size && this.pending.get(key)===load) {
         this.pending.delete(key);
         load.controller.abort();
       }
     };
-    signal.addEventListener('abort',leave,{once:true});
+    signal.addEventListener('abort',cancel,{once:true});
+    if (signal.aborted) cancel();
     try {
-      const value=await load.promise;
+      const value=await reader.promise;
       signal.throwIfAborted();
       return value;
     } finally {
-      signal.removeEventListener('abort',leave);
-      if (!signal.aborted) leave();
+      signal.removeEventListener('abort',cancel);
+      load.readers.delete(reader);
     }
   }
   async fill(key,load,fill,weight) {
@@ -103,6 +110,11 @@ export class Cache {
         this.bytes += bytes;
       }
       return value;
+    } catch (error) {
+      // One range can fail while its siblings still occupy I/O slots.
+      // Drop this fill's interest in them without cancelling other readers.
+      load.controller.abort();
+      throw error;
     } finally {
       if (this.pending.get(key)===load) this.pending.delete(key);
     }
@@ -150,46 +162,62 @@ function workers(slots, timeoutMs) {
 
 class SplitWindow extends Error {}
 
+const interruptedBody = new Set(['UND_ERR_SOCKET','UND_ERR_BODY_TIMEOUT','ECONNRESET','ETIMEDOUT']);
+
 async function range(url, start, end, signal, expected, windowed=false) {
   const len = end - start;
   requireThat(len > 0 && len <= 48*MiB,422,'unsupported byte window');
-  const request = () => fetch(url, {
-    headers:{Range:`bytes=${start}-${end-1}`, 'Accept-Encoding':'identity'},
-    redirect:'manual',signal
-  });
-  // A transient failure may retry the same small block or split a large
-  // window. Never split a denial, a rate limit or an invalid response.
-  let res;
+  let data, count=0;
   for (let attempt=0;attempt<2;attempt++) {
+    if (attempt) {
+      await delay(400+Math.random()*200,undefined,{signal});
+      // Preserve the small-block fallback for a failed large window.
+      // A verified partial read only needs its exact missing suffix.
+      if (!count && windowed) throw new SplitWindow();
+    }
+    const first=start+count;
+    let res;
     try {
-      res=await request();
-      if (attempt || ![502,503,504].includes(res.status) || res.headers.has('retry-after')) break;
-      await res.body?.cancel();
+      res=await fetch(url,{
+        headers:{Range:`bytes=${first}-${end-1}`, 'Accept-Encoding':'identity'},
+        redirect:'manual',signal
+      });
     } catch (error) {
       if (attempt || signal.aborted || !error.cause?.code) throw error;
+      continue;
     }
-    await delay(400+Math.random()*200,undefined,{signal});
-    if (windowed) throw new SplitWindow();
+    try {
+      if (!attempt && [502,503,504].includes(res.status) && !res.headers.has('retry-after')) continue;
+      if ([401,403,404,410,429,503].includes(res.status)) throw new Failure(res.status,'provider rejected request');
+      const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get('content-range')||'');
+      const size = Number(match?.[3]);
+      requireThat(res.status===206 && match && +match[1]===first && +match[2]===end-1 &&
+        Number.isSafeInteger(size) && size>=end && !res.headers.get('content-encoding'),
+        502,'invalid provider range');
+      const etag = res.headers.get('etag');
+      const validator = etag || res.headers.get('last-modified') || '';
+      if (expected) requireThat(expected.size===size && expected.validator===validator &&
+        (!count || etag===expected.etag),409,'source changed');
+      data??=Buffer.allocUnsafe(len);
+      try {
+        for await (const chunk of res.body) {
+          requireThat(count+chunk.length<=len,502,'oversize range');
+          data.set(chunk,count);
+          count+=chunk.length;
+        }
+      } catch (error) {
+        // An interrupted response can spend the same single retry only
+        // if it matches the strong ETag from the signed access probe.
+        if (attempt || signal.aborted || !interruptedBody.has(error.cause?.code) ||
+            !count || count>=len || len>2*MiB || res.headers.has('retry-after') ||
+            res.headers.get('content-length')!==String(len) || !etag ||
+            etag!==expected?.etag || !/^"[\x21\x23-\x7e\x80-\xff]+"$/.test(etag)) throw error;
+        continue;
+      }
+      requireThat(count===len,502,'short range');
+      return {size,validator,etag,data};
+    } finally { if (res.body && !res.body.locked) await res.body.cancel().catch(()=>{}); }
   }
-  try {
-    if ([401,403,404,410,429,503].includes(res.status)) throw new Failure(res.status,'provider rejected request');
-    const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get('content-range')||'');
-    const size = Number(match?.[3]);
-    requireThat(res.status===206 && match && +match[1]===start && +match[2]===end-1 &&
-      Number.isSafeInteger(size) && size>=end && !res.headers.get('content-encoding'),
-      502,'invalid provider range');
-    const validator = res.headers.get('etag') || res.headers.get('last-modified') || '';
-    if (expected) requireThat(expected.size===size && expected.validator===validator,409,'source changed');
-    const data = Buffer.allocUnsafe(len);
-    let count=0;
-    for await (const chunk of res.body) {
-      requireThat(count+chunk.length<=len,502,'oversize range');
-      data.set(chunk,count);
-      count+=chunk.length;
-    }
-    requireThat(count===len,502,'short range');
-    return {size,validator,data};
-  } finally { if (res.body && !res.body.locked) await res.body.cancel().catch(()=>{}); }
 }
 
 function plan(index) {
@@ -318,11 +346,17 @@ export function createHandler(origin, report=()=>{}, {
     const readParts=async (cuts,signal,background=false,merge=false,parallel=4)=>{
       const ranges=[], parts=[];
       for(let i=1;i<cuts.length;i++){
+        // FFmpeg reuses the verified 128 KiB MP4 header. The remaining
+        // 896 KiB fits in one batch of four aligned reads instead of seven
+        // small reads in two batches. Leave probes and fallback cuts alone.
+        const opening=windows && merge && variant && mode==='direct' &&
+          cuts[i-1]===rangeBytes && cuts[i]===MiB && (cooldown.get(key)??0)<=Date.now();
+        const stride=opening?2*rangeBytes:rangeBytes;
         for(let a=cuts[i-1];a<cuts[i];){
           // Stay within the same cluster cut. Align the end to a proxy
           // slice so overlapping GOPs use identical keys after a seek.
           const large=merge && cuts[i]-a>=MiB;
-          const b=Math.min(cuts[i],a+(large?2*MiB:rangeBytes)-a%rangeBytes);
+          const b=Math.min(cuts[i],a+(large?2*MiB:stride)-a%stride);
           ranges.push([a,b]);
           a=b;
         }
