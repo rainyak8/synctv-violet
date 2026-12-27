@@ -11,50 +11,40 @@ mixin _RoomChatTab on _RoomScreenBase {
         if (_pinnedMessages.isNotEmpty || _pinnedMessagesLoading)
           _buildPinnedChatMessagesBar(theme),
         Expanded(
-          child: Stack(
-            children: [
-              AppListView.builder(
-                controller: _chatScrollController,
-                padding: const EdgeInsets.fromLTRB(16, 16, 16, 56),
-                itemCount: _messages.length,
-                itemBuilder: (context, index) {
-                  final msg = _messages[index];
-                  return Column(
-                    children: [
-                      if (_startsDay(index, msg))
-                        _buildChatDateDivider(msg.timestampMillis),
-                      _buildChatMessageItem(msg),
-                    ],
-                  );
-                },
-              ),
-              if (_messages.isEmpty)
-                Positioned.fill(
-                  child: IgnorePointer(
-                    child: Center(
-                      child: Text(
-                        context.l10n.noChatMessages,
-                        textAlign: TextAlign.center,
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
-                      ),
+          child: RoomChatViewport(
+            child: Stack(
+              children: [
+                AppListView.builder(
+                  controller: _chatScrollController,
+                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 56),
+                  itemCount: _messages.length,
+                  itemBuilder: (context, index) {
+                    final msg = _messages[index];
+                    return Column(
+                      children: [
+                        if (_startsDay(index, msg))
+                          _buildChatDateDivider(msg.timestampMillis),
+                        _buildChatMessageItem(msg),
+                      ],
+                    );
+                  },
+                ),
+                if (_messages.isEmpty)
+                  const Positioned.fill(child: RoomChatEmpty()),
+                if (_showChatScrollToBottom)
+                  Positioned(
+                    right: 16,
+                    bottom: 12,
+                    child: AppFloatingActionButton(
+                      heroTag: 'desktop_chat_scroll_to_bottom',
+                      onPressed: _scrollToBottom,
+                      tooltip: context.l10n.scrollToBottom,
+                      icon: Icons.keyboard_arrow_down_rounded,
+                      small: true,
                     ),
                   ),
-                ),
-              if (_showChatScrollToBottom)
-                Positioned(
-                  right: 16,
-                  bottom: 12,
-                  child: AppFloatingActionButton(
-                    heroTag: 'desktop_chat_scroll_to_bottom',
-                    onPressed: _scrollToBottom,
-                    tooltip: context.l10n.scrollToBottom,
-                    icon: Icons.keyboard_arrow_down_rounded,
-                    small: true,
-                  ),
-                ),
-            ],
+              ],
+            ),
           ),
         ),
         if (_canSendChatMessages) ...[

@@ -17,6 +17,7 @@ class RoomShellState {
     required this.hasCurrentUser,
     required this.canManageRoom,
     this.compactChat = false,
+    this.unreadChatCount = 0,
   });
 
   final String roomName;
@@ -25,6 +26,7 @@ class RoomShellState {
   final bool hasCurrentUser;
   final bool canManageRoom;
   final bool compactChat;
+  final int unreadChatCount;
 }
 
 @immutable
@@ -33,11 +35,64 @@ class RoomShellCallbacks {
     required this.back,
     required this.stopPlayback,
     required this.openRoomSettings,
+    this.onPanelVisibilityChanged,
   });
 
   final VoidCallback back;
   final VoidCallback stopPlayback;
   final VoidCallback openRoomSettings;
+  final ValueChanged<bool>? onPanelVisibilityChanged;
+}
+
+/// Track the bottom of the message area independently of the composer. In
+/// landscape, the panel header can be on screen while every message is below it.
+class RoomChatViewport extends StatelessWidget {
+  const RoomChatViewport({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => SizeChangedLayoutNotifier(
+    key: context.findAncestorStateOfType<_RoomShellViewState>()?._messages,
+    child: child,
+  );
+}
+
+class RoomChatEmpty extends StatelessWidget {
+  const RoomChatEmpty({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final ink = theme.colorScheme.onSurfaceVariant;
+    return IgnorePointer(
+      child: LayoutBuilder(
+        builder: (context, bounds) => Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (bounds.maxHeight >=
+                  MediaQuery.textScalerOf(context).scale(132)) ...[
+                Icon(
+                  Icons.forum_outlined,
+                  color: ink.withValues(alpha: 0.54),
+                  size: 28,
+                ),
+                const SizedBox(height: 12),
+              ],
+              Flexible(
+                child: Text(
+                  context.l10n.noChatMessages,
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodyMedium?.copyWith(color: ink),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 /// The tab strip already provides direct access to the playlist. Keep
@@ -65,7 +120,9 @@ class RoomCollaborationPanel extends StatelessWidget {
     final online = members + guests;
     final compact = AppBreakpoints.isCompact(context);
     return AppInkSurface(
-      color: colors.surface,
+      color: theme.brightness == Brightness.dark
+          ? Color.alphaBlend(Colors.black26, colors.surface)
+          : colors.surface,
       borderRadius: compact ? BorderRadius.zero : BorderRadius.circular(8),
       child: Column(
         children: [
@@ -149,14 +206,99 @@ class RoomShellView extends StatefulWidget {
 
 class _RoomShellViewState extends State<RoomShellView> {
   bool _sidebarHidden = false;
-  final _scroll = ScrollController();
+  bool _panelOffstage = false;
+  bool _checkScheduled = false;
+  bool? _panelVisible;
+  late final _scroll = ScrollController()..addListener(_checkPanelAfterLayout);
+  final _viewport = GlobalKey();
+  final _messages = GlobalKey();
   final _stage = GlobalKey();
   final _panel = GlobalKey();
+  final _panelFocus = FocusScopeNode(debugLabel: 'Room collaboration');
+  final _toggleFocus = FocusNode(debugLabel: 'Room sidebar toggle');
+  FocusNode? _restoreFocus;
+
+  void _toggleSidebar() {
+    if (!_sidebarHidden) {
+      if (_panelFocus.hasFocus) {
+        _restoreFocus = FocusManager.instance.primaryFocus;
+      }
+      if (_restoreFocus != null) _toggleFocus.requestFocus();
+    } else {
+      final previous = _restoreFocus;
+      _restoreFocus = null;
+      if (previous != null && _toggleFocus.hasFocus) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted &&
+              !_sidebarHidden &&
+              previous.context != null &&
+              previous.canRequestFocus &&
+              previous.ancestors.contains(_panelFocus)) {
+            previous.requestFocus();
+          }
+        });
+      }
+    }
+    setState(() => _sidebarHidden = !_sidebarHidden);
+  }
+
+  bool _messagesOnScreen() {
+    if (_panelOffstage) return false;
+    final viewport = _viewport.currentContext?.findRenderObject();
+    final messages = (_messages.currentContext ?? _panel.currentContext)
+        ?.findRenderObject();
+    if (viewport is! RenderBox ||
+        messages is! RenderBox ||
+        !viewport.hasSize ||
+        !messages.hasSize ||
+        messages.size.isEmpty) {
+      return false;
+    }
+    final bottom = messages
+        .localToGlobal(Offset(0, messages.size.height), ancestor: viewport)
+        .dy;
+    return bottom >= math.min(48, messages.size.height) &&
+        bottom <= viewport.size.height + 0.5;
+  }
+
+  void _checkPanelAfterLayout() {
+    if (_checkScheduled) return;
+    _checkScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _checkScheduled = false;
+      if (!mounted) return;
+      final visible = _messagesOnScreen();
+      if (_panelVisible == visible) return;
+      _panelVisible = visible;
+      widget.callbacks.onPanelVisibilityChanged?.call(visible);
+    });
+  }
 
   @override
   void dispose() {
+    _toggleFocus.dispose();
+    _panelFocus.dispose();
     _scroll.dispose();
     super.dispose();
+  }
+
+  Widget _withUnread({required Widget child}) {
+    final unread = widget.state.unreadChatCount;
+    final scheme = Theme.of(context).colorScheme;
+    return Badge(
+      label: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 26, maxHeight: 16),
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(unread > 99 ? '99+' : '$unread'),
+        ),
+      ),
+      isLabelVisible: unread > 0,
+      backgroundColor: scheme.primary,
+      textColor: scheme.onPrimary,
+      offset: unread > 9 ? const Offset(-16, -2) : const Offset(-4, 1),
+      child: child,
+    );
   }
 
   Widget _landscapeNavigation() => ListenableBuilder(
@@ -171,11 +313,17 @@ class _RoomShellViewState extends State<RoomShellView> {
                     _scroll.position.maxScrollExtent,
                   ) /
                   2;
-      return AppIconButton(
+      final unread = widget.state.unreadChatCount;
+      final button = AppIconButton(
         icon: atPanel
             ? Icons.keyboard_arrow_up_rounded
             : Icons.keyboard_arrow_down_rounded,
-        tooltip: atPanel ? context.l10n.video : context.l10n.roomCollaboration,
+        tooltip: atPanel
+            ? context.l10n.video
+            : [
+                context.l10n.roomCollaboration,
+                if (unread > 0) context.l10n.unreadCount(unread),
+              ].join(' · '),
         onPressed: () {
           final target = (atPanel ? _stage : _panel).currentContext;
           if (target == null) return;
@@ -189,6 +337,7 @@ class _RoomShellViewState extends State<RoomShellView> {
           );
         },
       );
+      return atPanel ? button : _withUnread(child: button);
     },
   );
 
@@ -227,6 +376,11 @@ class _RoomShellViewState extends State<RoomShellView> {
         size.width > size.height &&
         width >= 560 + gutter + sidebarWidth;
     final hidden = split && _sidebarHidden;
+    if (!split) _restoreFocus = null;
+    final quiet = compactChrome || hidden;
+    _panelOffstage = hidden;
+    _checkPanelAfterLayout();
+    final unread = state.unreadChatCount;
     final material = MaterialLocalizations.of(context);
     final toggleLabel = hidden
         ? material.collapsedIconTapHint
@@ -249,10 +403,19 @@ class _RoomShellViewState extends State<RoomShellView> {
       canRequestFocus: false,
       includeSemantics: false,
       onKeyEvent: (_, event) {
-        if (hidden &&
-            event is KeyDownEvent &&
-            event.logicalKey == LogicalKeyboardKey.escape) {
-          setState(() => _sidebarHidden = false);
+        if (!split || event is! KeyDownEvent) return KeyEventResult.ignored;
+        final keyboard = HardwareKeyboard.instance;
+        final theater =
+            event.logicalKey == LogicalKeyboardKey.keyT &&
+            state.hasCurrentPlayback &&
+            !_panelFocus.hasFocus &&
+            !keyboard.isControlPressed &&
+            !keyboard.isMetaPressed &&
+            !keyboard.isAltPressed &&
+            !keyboard.isShiftPressed;
+        if (theater ||
+            (hidden && event.logicalKey == LogicalKeyboardKey.escape)) {
+          _toggleSidebar();
           return KeyEventResult.handled;
         }
         return KeyEventResult.ignored;
@@ -296,10 +459,17 @@ class _RoomShellViewState extends State<RoomShellView> {
               if (!stackLatency)
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 4),
-                  child: widget.latencyBadge(compactChrome),
+                  child: widget.latencyBadge(quiet),
+                ),
+              if (widget.secondary case RoomCollaborationPanel(:final onInvite)
+                  when hidden)
+                AppIconButton(
+                  icon: Icons.link_rounded,
+                  tooltip: context.l10n.copyInviteLink,
+                  onPressed: onInvite,
                 ),
               if (showStop)
-                compactChrome
+                quiet
                     ? AppIconButton(
                         onPressed: callbacks.stopPlayback,
                         icon: Icons.stop_circle_outlined,
@@ -319,7 +489,7 @@ class _RoomShellViewState extends State<RoomShellView> {
               if (state.hasCurrentUser)
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 4),
-                  child: compactChrome
+                  child: quiet
                       ? AppIconButton(
                           onPressed: callbacks.openRoomSettings,
                           icon: state.canManageRoom
@@ -342,13 +512,29 @@ class _RoomShellViewState extends State<RoomShellView> {
               if (split)
                 Semantics(
                   expanded: !hidden,
-                  child: AppIconButton(
-                    key: const Key('room_panel_toggle'),
-                    icon: hidden
-                        ? Icons.view_sidebar_outlined
-                        : Icons.view_sidebar_rounded,
-                    tooltip: '${context.l10n.roomCollaboration} · $toggleLabel',
-                    onPressed: () => setState(() => _sidebarHidden = !hidden),
+                  child: _withUnread(
+                    child: Listener(
+                      onPointerDown: (_) {
+                        if (!hidden) {
+                          _restoreFocus = _panelFocus.hasFocus
+                              ? FocusManager.instance.primaryFocus
+                              : null;
+                        }
+                      },
+                      child: AppIconButton(
+                        key: const Key('room_panel_toggle'),
+                        focusNode: _toggleFocus,
+                        icon: hidden
+                            ? Icons.view_sidebar_outlined
+                            : Icons.view_sidebar_rounded,
+                        tooltip: [
+                          context.l10n.roomCollaboration,
+                          toggleLabel,
+                          if (unread > 0) context.l10n.unreadCount(unread),
+                        ].join(' · '),
+                        onPressed: _toggleSidebar,
+                      ),
+                    ),
                   ),
                 )
               else if (shortLandscape)
@@ -400,6 +586,7 @@ class _RoomShellViewState extends State<RoomShellView> {
                 // Keep the player and chat mounted when crossing the breakpoint
                 // or scrolling the video out of view to type on a short screen.
                 return AppSingleChildScrollView(
+                  key: _viewport,
                   controller: _scroll,
                   child: SizedBox(
                     height: split
@@ -418,7 +605,19 @@ class _RoomShellViewState extends State<RoomShellView> {
                             key: _panel,
                             width: split ? sidebarWidth : null,
                             height: split ? null : panelHeight,
-                            child: widget.secondary,
+                            child:
+                                NotificationListener<
+                                  SizeChangedLayoutNotification
+                                >(
+                                  onNotification: (_) {
+                                    _checkPanelAfterLayout();
+                                    return false;
+                                  },
+                                  child: FocusScope(
+                                    node: _panelFocus,
+                                    child: widget.secondary,
+                                  ),
+                                ),
                           ),
                         ),
                       ],

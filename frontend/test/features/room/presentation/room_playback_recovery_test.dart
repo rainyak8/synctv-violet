@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synctv_app/contracts/account_models.dart';
 import 'package:synctv_app/contracts/public_models.dart';
+import 'package:synctv_app/contracts/room_media_models.dart';
 import 'package:synctv_app/contracts/synctv_models.dart';
 import 'package:synctv_app/core/network/resource_url_resolver.dart';
 import 'package:synctv_app/core/presentation/dependency_scope.dart';
@@ -35,6 +36,7 @@ import 'package:synctv_app/features/room/presentation/widgets/playback_empty_sta
 import 'package:synctv_app/features/server_settings/application/server_connection_gateway.dart';
 import 'package:synctv_app/features/voice/application/voice_chat_session.dart';
 import 'package:synctv_app/l10n/l10n.dart';
+import 'package:synctv_app/src/generated/proto/common.pbenum.dart' as common;
 import 'package:synctv_app/theme/app_theme.dart';
 import 'package:video_player_platform_interface/video_player_platform_interface.dart'
     as platform;
@@ -66,6 +68,89 @@ void main() {
     await step(t);
     expect(f.video.current, 1);
   }
+
+  testWidgets(
+    'read receipts require visible chat and count only new messages',
+    (t) async {
+      final f = _Room()..withChat = true;
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await open(t, f);
+      f.video.ready();
+      t.view.physicalSize = const Size(1280, 768);
+      await step(t);
+      const toggleKey = Key('room_panel_toggle');
+      final toggle = find.byKey(toggleKey);
+      Future<void> arrive(
+        String id, {
+        String author = 'other',
+        bool deleted = false,
+      }) async {
+        f.incoming.add(
+          RoomRealtimeMessage(
+            kind: RoomRealtimeMessageKind.chat,
+            chatId: id,
+            senderUserId: author,
+            senderUsername: author,
+            chatContent: 'message $id',
+            chatVersion: deleted ? 2 : 1,
+            chatEventKind: deleted
+                ? RoomRealtimeChatEventKind.deleted
+                : RoomRealtimeChatEventKind.created,
+          ),
+        );
+        await step(t, 400);
+      }
+
+      await t.tap(toggle);
+      await step(t);
+      await arrive('one');
+      await arrive('one');
+      await arrive('two', author: 'viewer');
+      await arrive('three');
+      expect(f.chat.read, isEmpty);
+      expect(find.widgetWithText(Badge, '2'), findsOneWidget);
+      await arrive('three', deleted: true);
+      expect(find.widgetWithText(Badge, '1'), findsOneWidget);
+      await t.tap(toggle);
+      await step(t, 400);
+      expect(f.chat.read, ['two']);
+      expect(t.widget<Badge>(find.byType(Badge)).isLabelVisible, isFalse);
+      final tabs = find.byType(RoomCollaborationTabBar);
+      final labels = t.widget<RoomCollaborationTabBar>(tabs).labels;
+      await t.tap(find.descendant(of: tabs, matching: find.text(labels[1])));
+      await step(t);
+      await arrive('four');
+      expect(f.chat.read, ['two']);
+      await t.tap(find.descendant(of: tabs, matching: find.text(labels[0])));
+      await step(t);
+      expect(f.chat.read, ['two', 'four']);
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      await arrive('five');
+      expect(f.chat.read, ['two', 'four']);
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await step(t);
+      expect(f.chat.read, ['two', 'four', 'five']);
+      await t.tap(toggle);
+      // The panel is still mounted until the next frame. A message
+      // delivered in this interval must not trigger a read receipt.
+      await arrive('six');
+      expect(f.chat.read, ['two', 'four', 'five']);
+      await t.tap(toggle);
+      await step(t, 400);
+      expect(f.chat.read.last, 'six');
+      await t.tap(find.byKey(full));
+      await step(t, 400);
+      await arrive('seven');
+      expect(f.chat.read.last, 'six');
+      await t.binding.handlePopRoute();
+      await step(t, 450);
+      expect(f.chat.read, ['two', 'four', 'five', 'six', 'seven']);
+      await t.pumpWidget(const SizedBox.shrink());
+      await step(t);
+    },
+  );
 
   for (final pending in [true, false]) {
     testWidgets('late P2P settings keep HTTP playback (pending: $pending)', (
@@ -306,6 +391,8 @@ class _Room
   final changes = StreamController<RoomRealtimeLifecycle>.broadcast();
   final commands = <List<int>>[];
   final video = _VideoPlatform();
+  final chat = _Chat();
+  bool withChat = false;
   int version = 0;
   bool free = false;
   bool offerSwarm = false;
@@ -372,7 +459,9 @@ class _Room
   @override
   String get serverBaseUrl => 'https://room.test';
   @override
-  SyncTvSessionIdentity get sessionIdentity => const AnonymousSessionIdentity();
+  SyncTvSessionIdentity get sessionIdentity => withChat
+      ? const AccountSessionIdentity()
+      : const AnonymousSessionIdentity();
   @override
   Stream<void> get authErrors => const Stream.empty();
   @override
@@ -429,10 +518,10 @@ class _Room
     await p2p.load();
     return DependencyRegistryScope(
       values: {
-        RoomChatGateway: _Chat(),
+        RoomChatGateway: chat,
         AccountGateway: _Account(),
         RoomPlaybackGateway: _Playback(),
-        RoomManagementGateway: _Manager(),
+        RoomManagementGateway: _Manager(withChat),
         MediaLibraryGateway: _Library(),
         RoomSessionGateway: this,
         RoomRealtimeProtocol: this,
@@ -461,6 +550,10 @@ class _Room
             creatorId: 'test',
             roomId: 'fixture',
             roomName: 'Screening',
+            myPermissions: withChat
+                ? RoomEffectivePermissions.viewChatHistory |
+                      RoomEffectivePermissions.browseLibrary
+                : 0,
             onlineMemberCount: 3,
           ),
           p2pMediaPreferences: p2p,
@@ -476,11 +569,46 @@ class _Empty {
       throw UnimplementedError('${i.memberName}');
 }
 
-class _Chat extends _Empty implements RoomChatGateway {}
+class _Chat extends _Empty implements RoomChatGateway {
+  final read = <String>[];
 
-class _Account extends _Empty implements AccountGateway {}
+  @override
+  Future<ChatReadStateInfo> markRead(String roomId, String messageId) async {
+    read.add(messageId);
+    return ChatReadStateInfo(
+      roomId: roomId,
+      userId: 'viewer',
+      lastReadMessageId: messageId,
+      lastReadEventId: '',
+      lastReadEventSequence: 1,
+      updatedAt: 1,
+      unreadCount: 0,
+    );
+  }
+}
 
-class _Manager extends _Empty implements RoomManagementGateway {}
+class _Account extends _Empty implements AccountGateway {
+  @override
+  Future<BlockedUsersPage> listBlockedUsers({
+    int page = 1,
+    int pageSize = 50,
+    String? search,
+  }) async => const BlockedUsersPage(users: [], total: 0);
+}
+
+class _Manager extends _Empty implements RoomManagementGateway {
+  _Manager(this.withChat);
+  final bool withChat;
+  @override
+  Future<SyncTvUser> getMe({bool refresh = false}) async {
+    if (!withChat) throw UnimplementedError();
+    return SyncTvUser(
+      id: 'viewer',
+      username: 'viewer',
+      role: AccountUserRole(common.UserRole.USER_ROLE_USER),
+    );
+  }
+}
 
 class _Library extends _Empty implements MediaLibraryGateway {}
 

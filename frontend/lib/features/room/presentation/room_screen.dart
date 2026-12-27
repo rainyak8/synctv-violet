@@ -397,6 +397,10 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
   final GlobalKey _realtimeEventLogKey = GlobalKey();
   final GlobalKey _chatTabKey = GlobalKey();
   final _chatState = RoomChatMessageState();
+  final _unreadChatIds = <String>{};
+  bool _chatPanelVisible = false;
+  bool _chatReadScheduled = false;
+  bool _roomRouteVisible = false;
   List<RoomRealtimeChatEntry> get _messages => _chatState.messages;
   List<RoomRealtimeChatEntry> get _pinnedMessages => _chatState.pinnedMessages;
   Map<String, RoomRealtimeChatEntry> get _chatMessageCache => _chatState.cache;
@@ -1046,7 +1050,17 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final current = ModalRoute.isCurrentOf(context) ?? true;
+    if (current == _roomRouteVisible) return;
+    _roomRouteVisible = current;
+    if (current) _scheduleChatRead();
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _scheduleChatRead();
     // A background browser tab is hidden. Only a platform pause makes
     // video_player remember its previous play state and replay it on resume.
     if (state == AppLifecycleState.paused) {
@@ -1265,6 +1279,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       if (mounted) {
         setState(() {
           _chatState.clear();
+          _unreadChatIds.clear();
           _chatDetailDialogs.dismissAll();
           _chatMessageKeys.clear();
           _chatReceiptCache.clear();
@@ -1327,6 +1342,9 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       if (mounted) {
         setState(() {
           _currentUser = user;
+          _unreadChatIds.removeWhere(
+            (id) => _chatMessageCache[id]?.userId == user.id,
+          );
         });
       }
     } catch (e) {
@@ -1348,9 +1366,6 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
           .where((entry) => !_blockedUserIds.contains(entry.userId))
           .toList()
           .reversed;
-      if (_canViewChatHistory && page.messages.isNotEmpty) {
-        _chatReadStateUpdater.markVisible(page.messages.first.id);
-      }
       if (mounted) {
         setState(() {
           _chatState.prependHistory(history, snapshotRevision: revision);
@@ -1657,7 +1672,11 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       if (!_chatState.accepts(chatEntry)) return;
       if (_blockedUserIds.contains(chatEntry.userId)) return;
 
-      if (message.isChatCreated &&
+      final newMessage =
+          message.isChatCreated &&
+          !chatEntry.isDeleted &&
+          !_chatMessageCache.containsKey(chatEntry.id);
+      if (newMessage &&
           _playbackOverlayPreferences.value.chatDanmakuEnabled &&
           chatDanmakuMessageTypes.contains(message.chatMessageType) &&
           _videoPlayerController != null &&
@@ -1682,6 +1701,11 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       if (mounted) {
         setState(() {
           _mergeChatMessage(chatEntry, addToTimeline: true);
+          if (newMessage &&
+              chatEntry.id.isNotEmpty &&
+              chatEntry.userId != _currentUser?.id) {
+            _unreadChatIds.add(chatEntry.id);
+          }
           if (chatEntry.isDeleted) {
             _chatReceiptCache.remove(chatEntry.id);
             _chatMessageKeys.remove(chatEntry.id);
@@ -1693,9 +1717,6 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
         });
         if (shouldAutoScroll) {
           _scrollToBottom();
-          if (message.isChatCreated && _canViewChatHistory) {
-            _chatReadStateUpdater.markVisible(chatEntry.id);
-          }
         } else if (!_showChatScrollToBottom) {
           setState(() => _showChatScrollToBottom = true);
         }
@@ -2000,6 +2021,9 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
   }
 
   void _refreshChatReferences() {
+    _unreadChatIds.removeWhere(
+      (id) => _chatMessageCache[id]?.isDeleted != false,
+    );
     _chatDetailDialogs.dismissWhere(
       (messageId, _) => _chatMessageCache[messageId]?.isDeleted == true,
     );
@@ -4234,6 +4258,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
   void _handleRoomTabChanged() {
     if (mounted) {
       setState(() => _roomTabIndex = _tabController.index);
+      if (_roomTabIndex == 0) _scheduleChatRead();
     }
     _syncMemberTabObservation();
   }
@@ -4266,9 +4291,41 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     if (show != _showChatScrollToBottom && mounted) {
       setState(() => _showChatScrollToBottom = show);
     }
-    if (!show && _canViewChatHistory && _messages.isNotEmpty) {
-      _chatReadStateUpdater.markVisible(_messages.last.id);
+    if (!show) _scheduleChatRead();
+  }
+
+  // The offstage panel stays mounted and can scroll while hidden. Only
+  // acknowledge the final visible message after layout and route changes.
+  void _scheduleChatRead() {
+    if (!mounted || _isDisposing || _chatReadScheduled || _messages.isEmpty) {
+      return;
     }
+    _chatReadScheduled = true;
+    // The shell measures visibility in its own post-frame callback.
+    // Wait for all callbacks, including a collapse on this same frame.
+    WidgetsBinding.instance.endOfFrame.then((_) {
+      _chatReadScheduled = false;
+      if (!mounted ||
+          _isDisposing ||
+          !_roomRouteVisible ||
+          !_chatPanelVisible ||
+          _roomTabIndex != 0 ||
+          !_canViewChatHistory ||
+          _messages.isEmpty ||
+          _fullScreenRouteOpen ||
+          _videoPlayerController?.nativeFullscreenInteractionPending == true ||
+          (_pictureInPicture.active.value &&
+              _pictureInPicture.usesCompactApplicationSurface) ||
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+          !_chatScrollController.hasClients ||
+          !_isChatNearBottom()) {
+        return;
+      }
+      if (_unreadChatIds.isNotEmpty) setState(_unreadChatIds.clear);
+      _chatReadStateUpdater.markVisible(_messages.last.id);
+    });
+    // A visibility callback may itself run just after this frame ended.
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   bool _isChatNearBottom() {
@@ -4278,6 +4335,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
   }
 
   void _scrollToBottom() {
+    _scheduleChatRead();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_chatScrollController.hasClients) {
         _chatScrollController.animateTo(
@@ -4358,6 +4416,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
         canControlPlayback: _canControlPlaybackState,
         hasCurrentUser: _currentUser != null,
         canManageRoom: _canManageRoom,
+        unreadChatCount: _canViewChatHistory ? _unreadChatIds.length : 0,
         // IndexedStack also lays out the offstage playlist. Allow the
         // smaller chat layout only while its toolbar fits on a single row.
         compactChat:
@@ -4370,6 +4429,10 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
             !_pinnedMessagesLoading,
       ),
       callbacks: RoomShellCallbacks(
+        onPanelVisibilityChanged: (visible) {
+          _chatPanelVisible = visible;
+          if (visible) _scheduleChatRead();
+        },
         back: () => Navigator.of(context).maybePop(),
         stopPlayback: _stopPlayback,
         openRoomSettings: _openRoomSettings,
@@ -4975,7 +5038,10 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
             realign();
           }
         },
-        onExit: realign,
+        onExit: () {
+          realign();
+          _scheduleChatRead();
+        },
       );
       if (requested) return;
     }
@@ -5150,6 +5216,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     if (!_fullScreenRouteOpen) return;
     _fullScreenRouteOpen = false;
     if (mounted) setState(() {});
+    _scheduleChatRead();
   }
 
   void _sendDanmaku(String text) {
@@ -5332,6 +5399,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     final dedupeKeys = removedEntries.map((entry) => entry.dedupeKey).toSet();
 
     _chatMessageKeys.removeWhere((id, _) => messageIds.contains(id));
+    _unreadChatIds.removeAll(messageIds);
     _chatReceiptCache.removeWhere((id, _) => messageIds.contains(id));
     for (final id in messageIds) {
       _replyPreviewLoads.invalidate(key: id);

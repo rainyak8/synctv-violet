@@ -129,6 +129,254 @@ void main() {
     },
   );
 
+  testWidgets('reopening the sidebar returns focus to the interrupted draft', (
+    tester,
+  ) async {
+    await setViewport(tester, const Size(1280, 720));
+    await tester.pumpWidget(interactiveRoom());
+    await tester.pumpAndSettle();
+    final editor = find.byType(EditableText);
+    final focus = tester.widget<EditableText>(editor).focusNode;
+    final toggle = find.byKey(const Key('room_panel_toggle'));
+    await tester.enterText(editor, 'Friday at eight');
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyT);
+    await tester.pump();
+    expect(focus.hasFocus, isTrue);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(focus.hasFocus, isFalse);
+    expect(tester.widget<AppIconButton>(toggle).focusNode!.hasFocus, isTrue);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(find.text('Friday at eight'), findsOneWidget);
+    expect(focus.hasFocus, isTrue);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'theatre shortcut keeps one invite action, settings and compact status',
+    (tester) async {
+      await setViewport(tester, const Size(1280, 720));
+      var invites = 0;
+      await tester.pumpWidget(
+        _app(
+          theme: AppTheme.dark,
+          state: const RoomShellState(
+            roomName: 'Cinema',
+            hasCurrentPlayback: true,
+            canControlPlayback: true,
+            hasCurrentUser: true,
+            canManageRoom: true,
+          ),
+          callbacks: RoomShellCallbacks(
+            back: () {},
+            stopPlayback: () {},
+            openRoomSettings: () {},
+          ),
+          secondary: RoomCollaborationPanel(
+            members: 2,
+            guests: 0,
+            onInvite: () => invites++,
+            tabs: const SizedBox(height: 40),
+            child: const RoomChatViewport(child: RoomChatEmpty()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final link = find.byIcon(Icons.link_rounded).hitTestable();
+      expect(find.byIcon(Icons.forum_outlined), findsOneWidget);
+      await tester.tap(link);
+      Focus.of(tester.element(find.byIcon(Icons.view_sidebar_rounded)))
+          .requestFocus();
+      await tester.pump();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyT);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump();
+      expect(find.text('Server 24 ms'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyT);
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.forum_outlined), findsNothing);
+      expect(find.text('24 ms'), findsOneWidget);
+      expect(byAppTooltip('Room settings').hitTestable(), findsOneWidget);
+      expect(byAppTooltip('Stop playback').hitTestable(), findsOneWidget);
+      await tester.tap(link);
+      expect(invites, 2);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyT);
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.forum_outlined), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'a sidebar badge mirrors unread messages even when another tab is open',
+    (tester) async {
+      await setViewport(tester, const Size(1280, 720));
+      final visible = <bool>[];
+      Future<void> room(int unread) async {
+        await tester.pumpWidget(
+          _app(
+            state: RoomShellState(
+              roomName: 'Cinema',
+              hasCurrentPlayback: true,
+              canControlPlayback: true,
+              hasCurrentUser: true,
+              canManageRoom: false,
+              unreadChatCount: unread,
+            ),
+            callbacks: RoomShellCallbacks(
+              back: () {},
+              stopPlayback: () {},
+              openRoomSettings: () {},
+              onPanelVisibilityChanged: visible.add,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      final toggle = find.byKey(const Key('room_panel_toggle'));
+      final badge = find.byType(Badge);
+      await room(0);
+      expect(visible, [true]);
+      expect(tester.widget<Badge>(badge).isLabelVisible, isFalse);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      await room(1);
+      await room(3);
+      expect(find.widgetWithText(Badge, '3'), findsOneWidget);
+      expect(
+        byAppTooltip('Room collaboration · Expand · 3 unread'),
+        findsOneWidget,
+      );
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(find.widgetWithText(Badge, '3'), findsOneWidget);
+      await room(4);
+      expect(find.widgetWithText(Badge, '4'), findsOneWidget);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      await room(153);
+      expect(find.widgetWithText(Badge, '99+'), findsOneWidget);
+      expect(tester.getRect(find.text('99+')).right, lessThan(1280));
+      expect(
+        byAppTooltip('Room collaboration · Collapse · 153 unread'),
+        findsOneWidget,
+      );
+      await room(0);
+      expect(tester.widget<Badge>(badge).isLabelVisible, isFalse);
+      expect(visible, [true, false, true]);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'a hidden panel reports actual visibility on rotation and reflects logout',
+    (tester) async {
+      await setViewport(tester, const Size(1280, 720));
+      final visible = <bool>[];
+      Future<void> room(int unread) async {
+        await tester.pumpWidget(
+          _app(
+            state: RoomShellState(
+              roomName: 'Cinema',
+              hasCurrentPlayback: true,
+              canControlPlayback: false,
+              hasCurrentUser: unread > 0,
+              canManageRoom: false,
+              unreadChatCount: unread,
+            ),
+            callbacks: RoomShellCallbacks(
+              back: () {},
+              stopPlayback: () {},
+              openRoomSettings: () {},
+              onPanelVisibilityChanged: visible.add,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      await room(1);
+      await tester.tap(find.byKey(const Key('room_panel_toggle')));
+      await tester.pumpAndSettle();
+      await room(2);
+      expect(find.widgetWithText(Badge, '2'), findsOneWidget);
+      await setViewport(tester, const Size(390, 844));
+      await tester.pumpAndSettle();
+      await setViewport(tester, const Size(1280, 720));
+      await tester.pumpAndSettle();
+      expect(find.widgetWithText(Badge, '2'), findsOneWidget);
+      await room(1);
+      expect(find.widgetWithText(Badge, '1'), findsOneWidget);
+      await room(0);
+      expect(tester.widget<Badge>(find.byType(Badge)).isLabelVisible, isFalse);
+      expect(visible, [true, false, true, false]);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'landscape does not read messages below the video or a clipped chat',
+    (tester) async {
+      await setViewport(tester, const Size(932, 430));
+      final visible = <bool>[];
+      Future<void> room(int unread) async {
+        await tester.pumpWidget(
+          _app(
+            state: RoomShellState(
+              roomName: 'Cinema',
+              hasCurrentPlayback: true,
+              canControlPlayback: false,
+              hasCurrentUser: true,
+              canManageRoom: false,
+              unreadChatCount: unread,
+            ),
+            callbacks: RoomShellCallbacks(
+              back: () {},
+              stopPlayback: () {},
+              openRoomSettings: () {},
+              onPanelVisibilityChanged: visible.add,
+            ),
+            secondary: const Column(
+              children: [
+                SizedBox(height: 156),
+                Expanded(child: RoomChatViewport(child: SizedBox.expand())),
+                SizedBox(height: 84),
+              ],
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      await room(0);
+      await room(1);
+      expect(visible, [false]);
+      final scroll = tester
+          .widget<AppSingleChildScrollView>(
+            find.byType(AppSingleChildScrollView),
+          )
+          .controller!;
+      scroll.jumpTo(scroll.position.maxScrollExtent - 120);
+      await tester.pumpAndSettle();
+      expect(visible, [false]);
+      scroll.jumpTo(scroll.position.maxScrollExtent - 50);
+      await tester.pumpAndSettle();
+      expect(visible, [false, true]);
+      await tester.tap(byAppTooltip('Video'));
+      await tester.pumpAndSettle();
+      await room(2);
+      expect(visible, [false, true, false]);
+      expect(find.widgetWithText(Badge, '2'), findsOneWidget);
+      await tester.tap(byAppTooltip('Room collaboration · 2 unread'));
+      await tester.pumpAndSettle();
+      expect(visible, [false, true, false, true]);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets(
     'the sidebar can be collapsed and restored using just the keyboard',
     (tester) async {
