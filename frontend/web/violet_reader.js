@@ -148,6 +148,8 @@
     dispose(reason, code) {
       if (this.closed) return;
       this.closed = true;
+      this.detach?.();
+      this.detach = null;
       clearTimeout(this.idle);
       sessions.delete(this.id);
       for (const job of this.jobs) job.abort.abort();
@@ -302,6 +304,21 @@
       const canRescue = this.proxyStream && !this.h2 && continuous && first > 0 && !this.retried &&
         this.jobs.size === 1 && this.video.duration > 0;
       try {
+        if (options.seek) {
+          job.target = this.video.currentTime;
+          const settle = (this.resumeAt || 0) - job.began;
+          this.resumeAt = 0;
+          if (settle > 0) {
+            // A superseded target can disappear before we submit its GET.
+            // Keep it cancellable and check the grant after the wait.
+            await new Promise(resolve => {
+              timeout = setTimeout(resolve, settle);
+              job.abort.signal.addEventListener('abort', resolve, {once: true});
+            });
+            if (job.abort.signal.aborted) return;
+            job.began = performance.now();
+          }
+        }
         // Share the existing header budget between this seek and one rescue.
         const probeMs = this.h2 ? 3200 : 1600;
         // A bounded request makes the Rust proxy assemble every slice before
@@ -423,6 +440,7 @@
         // starts arriving. Only its immediate successor may use that
         // spare slot. Ignore short gaps, the MP4 index and slow links.
         if (options.window) {
+          this.windowWait = job.firstPacket - job.began;
           for (const next of this.jobs) {
             if (next.start !== job.limit || next.firstPacket != null) continue;
             next.previousEnd = performance.now();
@@ -510,7 +528,7 @@
     // Cancelling an HTTP/2 stream can't remove media already queued ahead
     // of the next seek or a clock response. Keep at most two finite ranges.
     // Start the next one early enough to cover proxy assembly and one RTT.
-    readWindow(wanted, stop) {
+    readWindow(wanted, stop, reopened) {
       if (this.jobs.size >= 2) return;
       const available = i => this.cache.has(i) ||
         [...this.jobs].some(j => j.first <= i && i < j.limit);
@@ -537,11 +555,18 @@
           const elapsed = performance.now() - prior.firstPacket;
           const received = prior.first - prior.start;
           if ((i - prior.first) * elapsed > 5000 * received) return;
-          // A paused decoder can cancel and reopen a slow range when the
-          // next one competes for bandwidth. Below 2 MiB/s overlap only
-          // the final 384 KiB. Exclude header latency from the estimate.
-          if (this.video.paused && this.video.seeking && i - prior.first > 12 &&
-              received * BLOCK * 1000 < 2 * MiB * elapsed) return;
+          // Sharing a slow link too early makes a paused decoder cancel
+          // and reopen adjacent ranges. Cover the larger of the last two
+          // first-byte delays at the current body rate, capped at 384 KiB.
+          if (this.video.paused && this.video.seeking && received * BLOCK * 1000 < 2 * MiB * elapsed) {
+            let overlap = 12;
+            if (reopened && this.windowWait != null && received > 1) {
+              const wait = Math.max(this.windowWait, prior.firstPacket - prior.began);
+              // The first block may have arrived with the first packet.
+              overlap = Math.min(overlap, Math.max(2, Math.ceil(wait * (received - 1) / elapsed)));
+            }
+            if (i - prior.first > overlap) return;
+          }
         }
       }
       const first = i++;
@@ -549,12 +574,13 @@
       // End on a 128 KiB boundary, even after an unaligned cold seek.
       const limit = Math.min(stop, first + width - first % 4);
       while (i < limit && !available(i)) ++i;
-      void this.start(first, i, {window: true});
+      const seek = first === wanted && this.video.paused && this.video.seeking;
+      void this.start(first, i, {window: true, seek});
     }
 
     // Bias short, cold seeks toward the requested keyframe. Use a second
     // reader for low runway or slow transfers; release it as the buffer fills.
-    plan(cursor, end, cold) {
+    plan(cursor, end, cold, reopened) {
       const {duration, playbackRate, seeking, paused, readyState} = this.video;
       // A worker-served page may only have a network timing once the
       // original index has completed or the demuxer switches to a new offset.
@@ -579,7 +605,7 @@
         }
         const feeding = [...this.jobs].find(job => !job.abort.signal.aborted &&
           job.first <= wanted && wanted - job.first <= 8 && wanted < job.limit);
-        if (this.h2 && !feeding?.continuous) return this.readWindow(wanted, stop);
+        if (this.h2 && !feeding?.continuous) return this.readWindow(wanted, stop, reopened);
         if (this.cache.has(wanted)) return;
         if (!feeding) {
           if (this.jobs.size < 2) void this.start(wanted, stop, {continuous: true});
@@ -655,9 +681,20 @@
         'Content-Length': String(end - cursor), 'Cache-Control': 'no-store'};
       if (data.range) headers['Content-Range'] = 'bytes ' + cursor + '-' + (end - 1) + '/' + this.size;
       const before = new Set(this.cache.keys());
+      // A paused decoder can cancel after a burst of cached blocks and
+      // immediately reopen at the next byte. Tighten prefetch only on
+      // that continuation. Keep the normal margin for variable latency.
+      const target = this.h2 && this.video.seeking && this.video.paused &&
+        data.method === 'GET' && end === this.size ? this.video.currentTime : null;
+      const reopened = target != null && this.cut?.target === target && this.cut.cursor === cursor &&
+        performance.now() - this.cut.at < 500;
+      this.cut = null;
       let pulling = false, ready = false, wanted = false;
       const stream = {index: Math.floor(cursor / BLOCK), finish: type => {
         if (!this.streams.delete(stream)) return;
+        if (!type && target != null && cursor > span[0] && this.video.currentTime === target) {
+          this.cut = {target, cursor, at: performance.now()};
+        }
         stream.auth?.abort();
         if (type) port.postMessage({type});
         port.close();
@@ -671,7 +708,7 @@
           const index = Math.floor(cursor / BLOCK);
           while (this.streams.has(stream)) {
             this.check();
-            this.plan(cursor, end, cursor === span[0]);
+            this.plan(cursor, end, cursor === span[0], reopened);
             const block = this.cache.get(index);
             if (!block) { await this.changed; continue; }
             const offset = cursor % BLOCK;
@@ -734,6 +771,18 @@
         if (job.abort.signal.aborted || [...this.streams].some(s =>
           job.continuous ? Math.abs(job.first - s.index) <= 8 :
             job.first <= s.index && s.index < job.limit)) continue;
+        // A rapid change of target has just wasted a slow transfer. Coalesce
+        // only the next cold paused seek, never a decoder reopening the same
+        // target, a small correction or an in-memory rewind.
+        if (job.target != null && this.video.paused && this.video.seeking &&
+            Math.abs(job.target - this.video.currentTime) > 3 && job.firstPacket != null) {
+          const now = performance.now();
+          const elapsed = now - job.firstPacket;
+          const bytes = (job.first - job.start) * BLOCK;
+          if (now - job.began < 500 && bytes > 0 && bytes * 1000 < 2 * MiB * elapsed) {
+            this.resumeAt = now + Math.min(120, elapsed * 2 / 3);
+          }
+        }
         job.abort.abort();
         this.metrics.cancelled++;
       }
@@ -788,7 +837,11 @@
           return null;
         }
         reader = new Reader(source, format, video, report, key);
-        signal?.addEventListener('abort', () => reader.dispose(), {once: true});
+        if (signal) {
+          const abort = () => reader.dispose();
+          signal.addEventListener('abort', abort, {once: true});
+          reader.detach = () => signal.removeEventListener('abort', abort);
+        }
         const bytes = options?.probeBytes;
         const blocks = !reader.local && Number.isFinite(bytes) && bytes > 0
           ? Math.min(16, Math.ceil(bytes / BLOCK)) : 16;

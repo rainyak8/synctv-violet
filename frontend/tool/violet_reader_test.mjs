@@ -1,4 +1,5 @@
 import {strict as assert} from 'node:assert';
+import {getEventListeners} from 'node:events';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import {runInNewContext} from 'node:vm';
@@ -59,11 +60,19 @@ function setup(t, alter = () => {}, flags = {}) {
         port1.close();
         reject(Error('read timed out'));
       }, 2000);
+      const cancel = () => {
+        port1.postMessage({type: 'cancel'});
+        clearTimeout(deadline);
+        port1.close();
+        resolve({status, headers, end: 'cancel', body: Buffer.concat(chunks)});
+      };
+      flags.onStream?.(range, cancel);
       port1.onmessage = ({data}) => {
         if (data.type === 'meta') {
           ({status, headers} = data);
         } else if (data.type === 'chunk') {
           chunks.push(Buffer.from(data.bytes));
+          if (flags.cancel?.(range, chunks.length)) return cancel();
           port1.postMessage({type: 'pull'});
         } else {
           clearTimeout(deadline);
@@ -275,6 +284,19 @@ test('disposing during negotiation aborts the pending request', async t => {
     cancel.abort();
   }));
   assert.equal(await open(direct, 'webm', cancel.signal), null);
+});
+
+test('a disposed or failed reader releases its listener on a long-lived player signal', async t => {
+  const player = new AbortController();
+  const {open} = setup(t);
+  for (const release of ['dispose', 'failed']) {
+    const session = await open(signed, 'mp4', player.signal);
+    assert(session);
+    assert.equal(getEventListeners(player.signal, 'abort').length, 1);
+    session[release]();
+    assert.equal(getEventListeners(player.signal, 'abort').length, 0);
+    assert.equal(session.stats().cachedBlocks, 0);
+  }
 });
 
 test('signed MP4 cold seek streams at the aligned byte and reuses the upstream response', async t => {
@@ -1130,6 +1152,140 @@ test('a paused HTTP/2 seek can overlap the next range until the target is buffer
       assert.equal(result.end, 'end');
       assert.deepEqual(result.body, movie.subarray(42 * block));
       assert.deepEqual(failures, []);
+    }
+  }
+});
+
+test('a paused HTTP/2 seek adapts to first-byte delay only after a same-position restart', async t => {
+  for (const [priorWait, wait, expected, mode] of [
+    [120, 120, 5], [192, 120, 8], [120, 192, 8], [24, 24, 2], [480, 480, 12],
+    [120, 120, 12, 'ordinary'], [120, 120, 12, 'different offset'],
+    [120, 120, 12, 'different target'], [120, 120, 12, 'late'],
+  ]) {
+    const state = {...video, paused: true, seeking: true};
+    const old = 'bytes=' + 40 * block + '-';
+    const stopped = Promise.withResolvers();
+    const first = mode === 'different offset' ? 43 : 42;
+    let stream, now = 1, blocks = 0, requested;
+    const {open, read} = setup(t, (row, n, signal) => {
+      if (n === 1) return indexResponse(row);
+      const offset = parseInt(row.headers['Content-Range'].slice(6), 10);
+      if (offset === 106 * block) now += priorWait;
+      if (offset === 40 * block) {
+        signal.addEventListener('abort', () => stopped.resolve(), {once: true});
+        stream = steppedInput(row.body, signal, () => { now += 24; });
+        row.body = stream.body;
+      }
+      if (offset === first * block) {
+        stream = steppedInput(row.body, signal, () => {
+          now += blocks++ === 0 ? wait : 24;
+        });
+        row.body = stream.body;
+      }
+      if (offset === 72 * block) requested = blocks;
+    }, {
+      video: state, index: true, clock: {...timings(), now: () => now},
+      advance: () => stream?.advance(),
+      cancel(range, count) {
+        if (range !== old || count !== 2) return false;
+        stream = null;
+        return true;
+      },
+    });
+    const session = await open(signed);
+    const warm = await read(session, 'bytes=' + 106 * block + '-');
+    assert.deepEqual(warm.body, movie.subarray(106 * block));
+    if (mode !== 'ordinary') {
+      const partial = await read(session, old);
+      assert.equal(partial.end, 'cancel');
+      assert.deepEqual(partial.body, movie.subarray(40 * block, 42 * block));
+      await stopped.promise;
+      await new Promise(resolve => setImmediate(resolve));
+      if (mode === 'different target') state.currentTime += 0.3;
+      if (mode === 'late') now += 501;
+    }
+    const seek = await read(session, 'bytes=' + first * block + '-');
+    assert.equal(72 - first - requested, expected, mode || [priorWait, wait].join('/'));
+    assert.deepEqual(seek.body, movie.subarray(first * block));
+    assert.equal(session.stats().peak, 2);
+  }
+});
+
+test('only a superseded slow paused seek coalesces the next cold target and still checks the grant', async t => {
+  for (const mode of ['slow', 'fast', 'playing', 'nearby', 'settled', 'late',
+    'again', 'overlap', 'dispose', 'denied', 'changed', 'expired']) {
+    const state = {...video, paused: mode !== 'playing', seeking: true};
+    const old = 'bytes=' + 42 * block + '-';
+    const middle = 'bytes=' + (mode === 'overlap' ? 64 : 72) * block + '-';
+    const stopped = Promise.withResolvers(), failures = [], delays = [];
+    let session, stream, cancelPending, now = 1, expired = false;
+    const {open, read, requests} = setup(t, (row, n, signal) => {
+      if (n === 1) return indexResponse(row);
+      if (n === 2) {
+        signal.addEventListener('abort', () => stopped.resolve(), {once: true});
+        stream = steppedInput(row.body, signal, () => { now += mode === 'fast' ? 10 : mode === 'late' ? 100 : 32; });
+        row.body = stream.body;
+      }
+      if (n === 3 && mode === 'denied') row.status = 403;
+      if (n === 3 && mode === 'changed') row.headers.ETag = '"changed"';
+    }, {
+      index: true, video: state, clock: {...timings(), now: () => now},
+      date: {now: () => expired ? 4102444800000 : Date.now()},
+      advance: () => stream?.advance(),
+      onStream(range, cancel) {
+        if (range === middle) cancelPending = cancel;
+      },
+      cancel(range, count) {
+        if (range !== old || count !== 6) return false;
+        stream = null;
+        state.currentTime += mode === 'nearby' ? 0.3 : 155;
+        state.seeking = mode !== 'settled';
+        return true;
+      },
+      setTimer(fn, ms) {
+        if (ms > 120) return setTimeout(fn, ms);
+        delays.push(ms);
+        if (mode === 'again' || mode === 'overlap') {
+          state.currentTime += 60;
+          cancelPending();
+          return setTimeout(fn, ms);
+        }
+        return setTimeout(() => {
+          if (mode === 'dispose') session.dispose();
+          expired = mode === 'expired';
+          now += ms;
+          fn();
+        }, 0);
+      },
+    });
+    session = await open(signed, 'mp4', undefined, {onFailure: reason => failures.push(reason)});
+    const prior = await read(session, old);
+    assert.equal(prior.end, 'cancel');
+    await stopped.promise;
+    if (mode === 'again' || mode === 'overlap') {
+      const skipped = await read(session, middle);
+      assert.equal(skipped.end, 'cancel');
+      assert.equal(skipped.body.length, 0);
+    }
+    const final = await read(session, 'bytes=' + 108 * block + '-');
+    const immediate = ['fast', 'playing', 'nearby', 'settled', 'late'].includes(mode);
+    assert.equal(delays.length, immediate ? 0 : 1, mode);
+    // A replacement overlapping the old in-flight range still checks
+    // membership even when its full transfer never starts.
+    if (mode === 'overlap') assert.equal(requests[2].init.headers.Range, middle + 64 * block);
+    const count = {dispose: 2, expired: 2, overlap: 4}[mode] || 3;
+    assert.equal(requests.length, count,
+      mode + ': ' + requests.map(r => r.init.headers.Range).join(', '));
+    const expected = {denied: 'denied', changed: 'invalid-range', expired: 'expired'}[mode];
+    assert.deepEqual(failures, expected ? [expected] : []);
+    if (expected || mode === 'dispose') {
+      assert.equal(final.end, 'error');
+      assert.equal(final.body.length, 0);
+      assert.equal(session.stats().cachedBlocks, 0);
+    } else {
+      assert.equal(final.end, 'end');
+      assert.deepEqual(final.body, movie.subarray(108 * block));
+      assert.equal(requests.at(-1).init.headers.Range, 'bytes=' + 108 * block + '-' + (116 * block - 1));
     }
   }
 });
