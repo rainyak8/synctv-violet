@@ -533,6 +533,109 @@ void main() {
     }
   });
 
+  group('a new room rate on a continuous buffer', () {
+    final playing = status(currentTime: 20)
+        .copyWith(generatedAtMillis: 57800, version: 7);
+    final faster = status(
+      currentTime: 22,
+      playbackRate: 1.5,
+    ).copyWith(generatedAtMillis: 59800, version: 8);
+    const lagging = Duration(milliseconds: 21700);
+    const start = Duration(seconds: 16);
+    const end = Duration(seconds: 26);
+
+    bool follow({
+      SyncTvPlaybackStatus? previous,
+      SyncTvPlaybackStatus? next,
+      Duration? position = lagging,
+      List<(Duration, Duration)> ranges = const [(start, end)],
+      bool deferred = false,
+      bool free = false,
+      bool gesture = false,
+    }) => shouldFollowRoomSeek(
+      previous: previous ?? playing,
+      next: next ?? faster,
+      config: PlaybackModeConfig(freeModeEnabled: free),
+      deferDriftSeek: deferred,
+      nativeInteractionPending: gesture,
+      playingPosition: position,
+      buffered: ranges,
+      now: now,
+    );
+
+    test(
+      'speed is applied before a single alignment to the moving clock',
+      () async {
+        final player = _FakeSyncPlayer(position: lagging, isPlaying: true);
+        await run(player, faster, forceSeek: follow());
+        expect(player.ops, ['speed:1.5', 'seek:22300']);
+        player.position = lagging;
+        await run(player, faster, forceSeek: follow(previous: faster));
+        expect(player.ops, ['speed:1.5', 'seek:22300']);
+      },
+    );
+
+    test(
+      'small drift, configured tolerance and superseding actions still win',
+      () async {
+        final close = _FakeSyncPlayer(
+          position: const Duration(milliseconds: 22200),
+          isPlaying: true,
+        );
+        await run(close, faster, forceSeek: follow(position: close.position));
+        expect(close.ops, ['speed:1.5']);
+        final relaxed = _FakeSyncPlayer(position: lagging, isPlaying: true);
+        await run(
+          relaxed,
+          faster,
+          forceSeek: follow(),
+          config: const PlaybackModeConfig(
+            manualSeekDriftThresholdSeconds: 0.8,
+          ),
+        );
+        expect(relaxed.ops, ['speed:1.5']);
+        final stale = _FakeSyncPlayer(position: lagging, isPlaying: true)
+          ..staleAfterOps = 1;
+        await run(stale, faster, forceSeek: follow());
+        expect(stale.ops, ['speed:1.5']);
+      },
+    );
+
+    test(
+      'leave one wall-clock second ready beyond the extrapolated target',
+      () {
+        const gap = Duration(seconds: 22);
+        const short = Duration(milliseconds: 23799);
+        const enough = Duration(milliseconds: 23800);
+        expect(follow(ranges: [(start, gap), (gap, end)]), isFalse);
+        expect(follow(ranges: [(start, short)]), isFalse);
+        expect(follow(ranges: [(start, enough)]), isTrue);
+        expect(follow(ranges: []), isFalse);
+        expect(follow(position: null), isFalse);
+        expect(follow(deferred: true), isFalse);
+        expect(follow(gesture: true), isFalse);
+        expect(follow(free: true), isFalse);
+      },
+    );
+
+    test('reject replay, stale clocks, media changes and ordinary pushes', () {
+      expect(follow(previous: faster), isFalse);
+      expect(follow(previous: playing.copyWith(isPlaying: false)), isFalse);
+      expect(follow(next: faster.copyWith(playbackRate: 1)), isFalse);
+      expect(follow(next: faster.copyWith(playingMediaId: 'other')), isFalse);
+      expect(follow(next: faster.copyWith(version: 7)), isFalse);
+      expect(
+        follow(next: faster.copyWith(version: 6, clientOperationId: 'old')),
+        isFalse,
+      );
+      expect(follow(next: faster.copyWith(generatedAtMillis: 57000)), isFalse);
+      expect(
+        follow(next: faster.copyWith(entry: status(live: true).entry)),
+        isFalse,
+      );
+    });
+  });
+
   test('a paused room can resume or rewind without replaying a stale jump', () {
     final previous = status(isPlaying: false, currentTime: 120).copyWith(
       generatedAtMillis: 1000,

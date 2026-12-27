@@ -1,4 +1,5 @@
 import 'package:synctv_app/contracts/synctv_models.dart';
+import 'package:synctv_app/core/time/synced_clock.dart';
 import 'package:synctv_app/features/room/domain/playback_mode_config.dart';
 
 class PlaybackSyncTarget {
@@ -128,6 +129,7 @@ bool shouldFollowRoomSeek({
   bool recoveredRoomClock = false,
   Duration? playingPosition,
   Iterable<(Duration, Duration)> buffered = const [],
+  DateTime? now,
 }) {
   if (config.freeModeEnabled) return false;
   // An offline viewer may have missed a pause or a short scrub. Reconcile
@@ -136,24 +138,42 @@ bool shouldFollowRoomSeek({
   if (recoveredRoomClock && !next.isPlaying && !nativeInteractionPending) {
     return true;
   }
-  // A pause can leave two decoders on different frames even when the
-  // room clock advanced normally. Use the manual tolerance once, only
-  // when both positions are in one continuous buffered range.
+  // A pause or speed change can preserve a gap left by a cold seek.
+  // Use the manual tolerance once for the new command. For moving
+  // targets also require a full second of playback in the same buffer.
   if (playingPosition != null &&
       !nativeInteractionPending &&
-      previous?.isPlaying == true &&
-      !next.isPlaying &&
+      previous != null &&
+      previous.isPlaying &&
       next.entry?.live == false &&
       roomPlaybackCommandChanged(previous: previous, next: next)) {
-    final target = next.currentTime * Duration.millisecondsPerSecond;
-    if (buffered.any(
-      (range) =>
-          range.$1 <= playingPosition &&
-          playingPosition < range.$2 &&
-          range.$1.inMilliseconds <= target &&
-          target < range.$2.inMilliseconds,
-    )) {
-      return true;
+    final rateChanged =
+        !deferDriftSeek &&
+        previous.playbackRate != next.playbackRate &&
+        next.playbackRate.isFinite &&
+        next.playbackRate > 0 &&
+        next.generatedAtMillis > 0 &&
+        next.generatedAtMillis >= previous.generatedAtMillis &&
+        (previous.version == null ||
+            next.version == null ||
+            next.version! > previous.version!);
+    if (!next.isPlaying || rateChanged) {
+      final seconds = next.isPlaying
+          ? next.derivedCurrentTime(now: now ?? SyncedClock.now())
+          : next.currentTime;
+      final target = seconds * Duration.millisecondsPerSecond;
+      final through =
+          target + next.playbackRate * Duration.millisecondsPerSecond;
+      if (buffered.any(
+        (range) =>
+            range.$1 <= playingPosition &&
+            playingPosition < range.$2 &&
+            range.$1.inMilliseconds <= target &&
+            target < range.$2.inMilliseconds &&
+            (!next.isPlaying || through <= range.$2.inMilliseconds),
+      )) {
+        return true;
+      }
     }
   }
   // Pause and scrub can be coalesced into one update before it arrives.
