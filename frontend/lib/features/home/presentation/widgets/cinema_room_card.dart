@@ -678,7 +678,9 @@ class _RoomCover extends StatelessWidget {
         builder: (context, bounds) {
           final width = bounds.maxWidth;
           if (!portrait && bounds.maxHeight <= width) return frame;
-          final ratio = portrait ? art.image.width / art.image.height : 1.0;
+          final ratio = portrait || navigationInset > 0
+              ? (art.image.width / art.image.height).clamp(0.0, 16 / 9)
+              : 1.0;
           final short = isShortCinemaViewport(MediaQuery.sizeOf(context));
           if (portrait && (width >= 800 || short)) {
             // Keep the whole poster clear of the title, actions and toolbar.
@@ -719,28 +721,46 @@ class _RoomCover extends StatelessWidget {
               ),
             );
           }
+          // Keep a wide still visible between the navigation and the title
+          // without moving the actions when it arrives.
+          final top = portrait
+              ? 0.0
+              : (width - width / ratio).clamp(0.0, navigationInset * .7);
           // Fade the exposed edge of a contained poster into its letterbox.
-          // A wide still on a tall phone keeps its own square above the actions.
           final side = portrait && width > bounds.maxHeight * ratio;
           return ColoredBox(
             color: Colors.black,
-            child: Align(
-              alignment: portrait ? Alignment.topRight : Alignment.topCenter,
-              child: AspectRatio(
-                aspectRatio: ratio,
-                child: DecoratedBox(
-                  position: DecorationPosition.foreground,
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: side
-                          ? Alignment.centerLeft
-                          : Alignment.bottomCenter,
-                      end: side ? Alignment.centerRight : Alignment.topCenter,
-                      colors: const [Colors.black, Colors.transparent],
-                      stops: portrait ? const [0, 0.26] : const [0, 0.38],
+            child: Padding(
+              padding: EdgeInsets.only(top: top),
+              child: Align(
+                alignment: portrait ? Alignment.topRight : Alignment.topCenter,
+                child: AspectRatio(
+                  aspectRatio: ratio,
+                  child: DecoratedBox(
+                    position: DecorationPosition.foreground,
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: side
+                            ? Alignment.centerLeft
+                            : Alignment.bottomCenter,
+                        end: side ? Alignment.centerRight : Alignment.topCenter,
+                        colors: top > 0
+                            ? const [
+                                Colors.black,
+                                Colors.transparent,
+                                Colors.transparent,
+                                Colors.black,
+                              ]
+                            : const [Colors.black, Colors.transparent],
+                        stops: top > 0
+                            ? const [0, 0.38, 0.82, 1]
+                            : portrait
+                            ? const [0, 0.26]
+                            : const [0, 0.38],
+                      ),
                     ),
+                    child: frame,
                   ),
-                  child: frame,
                 ),
               ),
             ),
@@ -930,15 +950,15 @@ class _Spotlight extends StatefulWidget {
 }
 
 class _SpotlightState extends State<_Spotlight> {
+  final _title = GlobalKey();
   final _description = GlobalKey();
   final _summary = GlobalKey();
   final _scroll = ScrollController(keepScrollOffset: false);
-  bool _truncated = false;
+  IconData? _disclosure;
   double? _readingHeight;
 
   bool get _expanded => _readingHeight != null;
   bool get _canRead =>
-      widget.room.description.trim().isNotEmpty &&
       widget.room.onTap != null &&
       !widget.unavailable &&
       !widget.room.creatorBlocked;
@@ -951,7 +971,7 @@ class _SpotlightState extends State<_Spotlight> {
         widget.room.roomName != oldWidget.room.roomName ||
         widget.room.description != oldWidget.room.description) {
       _readingHeight = null;
-      _truncated = false;
+      _disclosure = null;
     }
   }
 
@@ -963,14 +983,22 @@ class _SpotlightState extends State<_Spotlight> {
 
   // Use the paragraphs Flutter already laid out. A short summary needs
   // neither an extra button nor a second text measurement.
-  void _checkOverflow(Duration _) {
-    if (!mounted || _expanded || !_canRead) return;
-    final paragraph = _description.currentContext?.findRenderObject();
-    final truncated =
-        paragraph is RenderParagraph &&
+  bool _isClipped(GlobalKey key) {
+    final paragraph = key.currentContext?.findRenderObject();
+    return paragraph is RenderParagraph &&
         paragraph.hasSize &&
         paragraph.didExceedMaxLines;
-    if (_truncated != truncated) setState(() => _truncated = truncated);
+  }
+
+  void _checkOverflow(Duration _) {
+    if (!mounted || _expanded || !_canRead) return;
+    // The existing information action reveals both paragraphs.
+    final icon = _isClipped(_description)
+        ? Icons.info_outline_rounded
+        : _isClipped(_title)
+        ? Icons.expand_more_rounded
+        : null;
+    if (_disclosure != icon) setState(() => _disclosure = icon);
   }
 
   void _toggle() {
@@ -997,6 +1025,9 @@ class _SpotlightState extends State<_Spotlight> {
     final small = width < 520;
     final viewport = MediaQuery.sizeOf(context);
     final short = isShortCinemaViewport(viewport);
+    final scaledLabel = MediaQuery.textScalerOf(context).scale(16);
+    final compactSummary =
+        _canRead && small && viewport.height < 620 && scaledLabel > 20;
     final creator = room.creatorName.trim().isEmpty
         ? context.l10n.unknownCreator
         : room.creatorName.trim();
@@ -1045,9 +1076,13 @@ class _SpotlightState extends State<_Spotlight> {
       ),
     ];
     final title = Semantics(
+      // Keep the heading separate when the summary moves into a scroll view.
+      // Changing the whole billboard's role would blur its active web button.
+      container: true,
       header: true,
       child: Text(
         room.roomName,
+        key: _title,
         maxLines: _expanded ? null : 2,
         overflow: overflow,
         style: text.headlineLarge?.copyWith(
@@ -1132,7 +1167,7 @@ class _SpotlightState extends State<_Spotlight> {
           key: _description,
           maxLines: _expanded
               ? null
-              : short
+              : short || compactSummary
               ? 1
               : small
               ? 2
@@ -1167,6 +1202,37 @@ class _SpotlightState extends State<_Spotlight> {
         ...body,
       ],
     );
+    Widget actions({
+      required Widget? primary,
+      required List<Widget> secondary,
+    }) {
+      final gap = width < 360 ? 8.0 : 12.0;
+      // Reserve the possible disclosure before the first overflow check.
+      // At very large print sizes the label needs a line of its own.
+      return LayoutBuilder(
+        builder: (context, bounds) {
+          final slots = (widget.favorite == null ? 0 : 1) + (_canRead ? 1 : 0);
+          final space = bounds.maxWidth - slots * (48 + gap);
+          final wrap = space < 148 || (width < 360 && scaledLabel > 26);
+          return Wrap(
+            spacing: gap,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (primary != null)
+                ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: wrap ? bounds.maxWidth : space,
+                  ),
+                  child: primary,
+                ),
+              ...secondary,
+            ],
+          );
+        },
+      );
+    }
+
     final billboard = CinemaBillboard(
       backdrop: widget.cover,
       navigationInset: room.navigationInset,
@@ -1205,31 +1271,30 @@ class _SpotlightState extends State<_Spotlight> {
                   ? 18
                   : 26,
             ),
-            Wrap(
-              spacing: 12,
-              runSpacing: 8,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                if (room.onTap != null)
-                  AppOverlayActionButton(
-                    icon: Icons.play_arrow_rounded,
-                    label: widget.action,
-                    onPressed: room.onTap,
-                    minimumSize: const Size(148, 48),
-                    padding: EdgeInsets.symmetric(
-                      horizontal: width < 360 ? 12 : 22,
-                      vertical: 12,
+            actions(
+              primary: room.onTap == null
+                  ? null
+                  : AppOverlayActionButton(
+                      icon: Icons.play_arrow_rounded,
+                      label: widget.action,
+                      onPressed: room.onTap,
+                      minimumSize: const Size(148, 48),
+                      padding: EdgeInsets.symmetric(
+                        horizontal: width < 390 ? 12 : 22,
+                        vertical: small ? 8 : 12,
+                      ),
+                      foregroundColor: Colors.black,
+                      backgroundColor: Colors.white,
+                      borderRadius: 5,
+                      textStyle: text.titleMedium?.copyWith(
+                        color: Colors.black,
+                        height: small ? 1.2 : null,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
-                    foregroundColor: Colors.black,
-                    backgroundColor: Colors.white,
-                    borderRadius: 5,
-                    textStyle: text.titleMedium?.copyWith(
-                      color: Colors.black,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
+              secondary: [
                 ?widget.favorite,
-                if (_canRead && _truncated)
+                if (_disclosure case final icon?)
                   IconButtonTheme(
                     data: IconButtonThemeData(
                       style: IconButton.styleFrom(
@@ -1245,9 +1310,7 @@ class _SpotlightState extends State<_Spotlight> {
                         tooltip: _expanded
                             ? context.l10n.close
                             : context.l10n.roomInformation,
-                        icon: _expanded
-                            ? Icons.close_rounded
-                            : Icons.info_outline_rounded,
+                        icon: _expanded ? Icons.close_rounded : icon,
                         onPressed: _toggle,
                         // Keep Escape for closing details when keyboard-focused.
                         showTooltip: false,

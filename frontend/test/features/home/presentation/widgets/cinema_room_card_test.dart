@@ -359,6 +359,197 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('wide spotlight stills keep their framing above phone actions', (
+    tester,
+  ) async {
+    const source = 'Library poster';
+    Widget card([ui.Image? image]) => _app(
+      CinemaRoomCard(
+        spotlight: true,
+        navigationInset: 112,
+        roomName: 'Rain',
+        joined: true,
+        onlineMemberCount: 2,
+        onlineGuestCount: 0,
+        artwork: image == null ? null : (image: image, sourceLabel: source),
+        placeholder: const ColoredBox(color: Colors.black),
+        onTap: () {},
+      ),
+      height: 530,
+    );
+    final primary = find.byType(AppOverlayActionButton);
+    await tester.pumpWidget(card());
+    await tester.pumpAndSettle();
+    final bounds = tester.getRect(primary);
+    for (final (width, height, ratio) in [
+      (250, 100, 16 / 9),
+      (160, 90, 16 / 9),
+      (120, 90, 4 / 3),
+      (100, 100, 1.0),
+    ]) {
+      final recorder = ui.PictureRecorder();
+      ui.Canvas(recorder);
+      final picture = recorder.endRecording();
+      final image = picture.toImageSync(width, height);
+      picture.dispose();
+      addTearDown(image.dispose);
+      await tester.pumpWidget(card(image));
+      await tester.pumpAndSettle();
+      final frame = tester.getRect(find.byType(RawImage));
+      expect(frame.width / frame.height, closeTo(ratio, .01));
+      expect(frame.width, 340);
+      expect(frame.bottom, lessThan(bounds.top));
+      expect(tester.getRect(primary), bounds);
+      expect(find.text(source), findsOneWidget);
+    }
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a truncated spotlight title can be read without entering', (
+    tester,
+  ) async {
+    const title = 'The last train from the northern station after Friday night';
+    var opens = 0;
+    var holds = 0;
+    Widget card({
+      String name = title,
+      String description = '',
+      bool blocked = false,
+      bool banned = false,
+    }) => _app(
+      SingleChildScrollView(
+        child: CinemaRoomCard(
+          spotlight: true,
+          roomName: name,
+          description: description,
+          joined: true,
+          creatorBlocked: blocked,
+          isBanned: banned,
+          onlineMemberCount: 8,
+          onlineGuestCount: 2,
+          placeholder: const ColoredBox(color: Colors.black),
+          onTap: () => opens++,
+          onLongPress: () => holds++,
+        ),
+      ),
+      height: 550,
+    );
+    final expand = find.byIcon(Icons.expand_more_rounded);
+    final titleText = find.text(title);
+    final primary = find.byType(AppOverlayActionButton);
+    for (final description in ['', 'Weekly']) {
+      await tester.pumpWidget(card(description: description));
+      await tester.pumpAndSettle();
+      expect(expand, findsOneWidget);
+      await tester.ensureVisible(expand);
+      Focus.of(tester.element(expand)).requestFocus();
+      await tester.pumpAndSettle();
+      final bounds = tester.getRect(primary);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(tester.widget<Text>(titleText).maxLines, isNull);
+      final top = tester.getTopLeft(titleText);
+      await tester.tapAt(top + const Offset(12, 12));
+      await tester.longPressAt(top + const Offset(12, 12));
+      await tester.sendKeyEvent(LogicalKeyboardKey.pageDown);
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(titleText).dy, lessThan(top.dy));
+      expect(tester.getRect(primary), bounds);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(tester.widget<Text>(titleText).maxLines, 2);
+      expect(Focus.of(tester.element(expand)).hasFocus, isTrue);
+      expect(opens, 0);
+      expect(holds, 0);
+    }
+    await tester.tap(expand);
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.close_rounded), findsOneWidget);
+    for (final updated in [
+      card(name: 'Rain'),
+      card(banned: true),
+      card(blocked: true),
+      card(description: 'Friday. ' * 20),
+    ]) {
+      await tester.pumpWidget(updated);
+      await tester.pumpAndSettle();
+      expect(expand, findsNothing);
+      expect(find.byIcon(Icons.close_rounded), findsNothing);
+    }
+    expect(find.byIcon(Icons.info_outline_rounded), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a narrow spotlight keeps the secondary actions together', (
+    tester,
+  ) async {
+    final description = ('A rainy Friday evening. ' * 20).trim();
+    for (final scale in [1.0, 1.6, 2.0]) {
+      await tester.pumpWidget(
+        _app(
+          MediaQuery(
+            data: MediaQueryData(
+              size: const Size(320, 568),
+              textScaler: TextScaler.linear(scale),
+            ),
+            child: SingleChildScrollView(
+              child: SizedBox(
+                width: 320,
+                child: CinemaRoomCard(
+                  spotlight: true,
+                  roomName: 'Rain',
+                  description: description,
+                  joined: true,
+                  onlineMemberCount: 2,
+                  onlineGuestCount: 0,
+                  placeholder: const ColoredBox(color: Colors.black),
+                  onTap: () {},
+                  onFavoritePressed: () {},
+                ),
+              ),
+            ),
+          ),
+          height: 550,
+        ),
+      );
+      await tester.pumpAndSettle();
+      final play = tester.getRect(find.byType(AppOverlayActionButton));
+      expect(play.height, inInclusiveRange(48, 145));
+      final body = find.text(description);
+      expect(tester.widget<Text>(body).maxLines, scale > 1 ? 1 : 2);
+      final favorite = tester.getCenter(
+        find.byIcon(Icons.bookmark_border_rounded),
+      );
+      for (final icon in [
+        Icons.info_outline_rounded,
+        Icons.bookmark_border_rounded,
+      ]) {
+        final target = tester.getRect(
+          find.ancestor(
+            of: find.byIcon(icon),
+            matching: find.byType(IconButton),
+          ),
+        );
+        expect(target.center.dy, closeTo(favorite.dy, .1));
+        if (scale < 2) {
+          expect(target.center.dy, closeTo(play.center.dy, .1));
+          expect(target.left, greaterThan(play.right));
+        } else {
+          expect(target.top, greaterThan(play.bottom));
+        }
+        expect(target.shortestSide, greaterThanOrEqualTo(44));
+      }
+      final info = find.byIcon(Icons.info_outline_rounded);
+      await tester.ensureVisible(info);
+      await tester.tap(info);
+      await tester.pumpAndSettle();
+      expect(tester.widget<Text>(body).maxLines, isNull);
+      await tester.tap(find.byIcon(Icons.close_rounded));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    }
+  });
+
   testWidgets('spotlight details read the current room without opening it', (
     tester,
   ) async {
@@ -368,6 +559,12 @@ void main() {
     const description =
         'A weekly pick for people who love great films. '
         'Bring a friend and stay for a post-film discussion.';
+    void expectRoomHeading() {
+      final data = tester.getSemantics(find.text(title)).getSemanticsData();
+      expect(data.flagsCollection.isHeader, isTrue);
+      expect(data.label, title);
+    }
+
     Widget card({bool blocked = false}) => _app(
       SingleChildScrollView(
         child: CinemaRoomCard(
@@ -389,18 +586,21 @@ void main() {
     await tester.pumpAndSettle();
     final info = find.byIcon(Icons.info_outline_rounded);
     final text = find.text(description);
+    expectRoomHeading();
     await tester.ensureVisible(info);
     Focus.of(tester.element(info)).requestFocus();
     await tester.pumpAndSettle();
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pumpAndSettle();
     expect(tester.widget<Text>(find.text(title)).maxLines, isNull);
+    expectRoomHeading();
     expect(tester.widget<Text>(text).maxLines, isNull);
     expect(tester.widget<Text>(text).overflow, TextOverflow.visible);
     expect(find.byIcon(Icons.close_rounded), findsOneWidget);
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pumpAndSettle();
     expect(tester.widget<Text>(text).maxLines, 2);
+    expectRoomHeading();
     await tester.ensureVisible(info);
     await tester.tap(info);
     await tester.pumpAndSettle();
