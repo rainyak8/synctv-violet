@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:synctv_app/data/synctv_api/browser_accounts.dart';
 import 'package:synctv_app/data/synctv_api/synctv_api_client.dart';
 import 'package:synctv_app/contracts/account_models.dart';
 import 'package:synctv_app/core/network/server_endpoint_identity.dart';
@@ -159,6 +160,7 @@ class SyncTvSessionStore {
       hasBuiltInServer ? builtInServerUrl : fallbackClientBaseUrl;
 
   final SyncTvSession session;
+  BrowserAccounts? browserAccounts;
   final Future<SharedPreferences> Function() _preferencesLoader;
   final _persistence = SerialAsyncOperationCoordinator();
   int _loadRevision = 0;
@@ -349,8 +351,33 @@ class SyncTvSessionStore {
     await _persistCurrentState();
   }
 
+  Future<void> persistLogin(
+    String userId,
+    String username, {
+    required String accessToken,
+    required String refreshToken,
+  }) async {
+    final browser = browserAccounts;
+    if (browser != null) {
+      // Enroll only the credentials issued by this completed login, never an
+      // identity left over from an earlier or concurrent operation.
+      if (accessToken.isEmpty ||
+          refreshToken.isEmpty ||
+          session.accessToken != accessToken ||
+          session.refreshToken != refreshToken) {
+        throw const SyncTvStaleSessionException();
+      }
+      await browser.signedIn(userId, username);
+    }
+    await persistSession();
+  }
+
   Future<void> persistSession() async {
     _captureSessionToActiveServer();
+    if (session.identity is AnonymousSessionIdentity &&
+        browserAccounts != null) {
+      await browserAccounts!.forgetActive();
+    }
     await _persistCurrentState();
   }
 
@@ -517,6 +544,9 @@ class SyncTvSessionStore {
 
   SyncTvServerSessionData _currentSessionData() => switch (session.identity) {
     AnonymousSessionIdentity() => const AnonymousServerSessionData(),
+    // New browser accounts are either encrypted or intentionally memory-only.
+    AccountSessionIdentity() when browserAccounts?.managesSession == true =>
+      const AnonymousServerSessionData(),
     AccountSessionIdentity(:final accessToken, :final refreshToken) =>
       SyncTvServerSessionData.account(
         accessToken: accessToken,

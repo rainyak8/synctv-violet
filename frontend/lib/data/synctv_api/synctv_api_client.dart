@@ -232,6 +232,7 @@ class SyncTvApiClient {
     required this.session,
     this.onAuthError,
     this.onTokenRefresh,
+    this.coordinateRefresh,
     bool allowInsecureTls = false,
     http.Client? httpClient,
   }) : _baseUri = _normalizeBaseUri(baseUrl),
@@ -250,6 +251,8 @@ class SyncTvApiClient {
   final SyncTvSession session;
   final AuthErrorSink? onAuthError;
   final TokenRefreshSink? onTokenRefresh;
+  final Future<bool> Function(Future<bool> Function() rotate)?
+  coordinateRefresh;
   Uri _baseUri;
   bool _allowInsecureTls;
   int _endpointGeneration = 0;
@@ -676,7 +679,12 @@ class SyncTvApiClient {
       return inFlight.future;
     }
 
-    final refresh = _refreshTokenOnce(generation);
+    final refresh =
+        coordinateRefresh?.call(() {
+          session.ensureCurrent(sessionGeneration);
+          return _refreshTokenOnce(generation);
+        }) ??
+        _refreshTokenOnce(generation);
     _refreshInFlight = (
       generation: generation,
       sessionGeneration: sessionGeneration,
@@ -1416,6 +1424,12 @@ class SyncTvApiClient {
     }
     _ensureCurrentEndpoint(generation);
     if (accessToken.isEmpty && refreshToken.isEmpty) return;
+    // A new login may never inherit a credential from the preceding identity.
+    if (!isRefresh &&
+        (accessToken.isEmpty || refreshToken.isEmpty) &&
+        session.identity is AccountSessionIdentity) {
+      session.clear();
+    }
     session.updateAccountTokens(
       accessToken: accessToken,
       refreshToken: refreshToken,

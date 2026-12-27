@@ -7,11 +7,13 @@ import 'package:synctv_app/contracts/account_models.dart';
 import 'package:synctv_app/contracts/public_models.dart';
 import 'package:synctv_app/core/platform/device_display_name_service.dart';
 import 'package:synctv_app/features/auth/application/auth_gateway.dart';
+import 'package:synctv_app/features/auth/application/device_login.dart';
 import 'package:synctv_app/features/auth/application/passkey_client.dart';
 import 'package:synctv_app/features/auth/application/oauth2_callback_client.dart';
 import 'package:synctv_app/features/auth/application/native_apple_sign_in_client.dart';
 import 'package:synctv_app/core/config/distribution_profile.dart';
 import 'package:synctv_app/features/auth/application/opaque_authenticator.dart';
+import 'package:synctv_app/core/presentation/dialogs/app_dialogs.dart';
 import 'package:synctv_app/core/presentation/notifications/app_notifications.dart';
 import 'package:synctv_app/core/presentation/widgets/app_form_controls.dart';
 import 'package:synctv_app/features/auth/presentation/auth_recovery_code_fallback.dart';
@@ -54,6 +56,7 @@ enum _MfaMethod { passkey, totp, email }
 
 enum _AuthAction {
   identifyLogin,
+  forgetAccounts,
   passwordLogin,
   requestEmailLogin,
   emailLogin,
@@ -105,6 +108,7 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
   bool _mfaEmailRequested = false;
   bool _passkeyAvailable = false;
   bool _agreedToTerms = kDebugMode;
+  bool _rememberDevice = true;
   bool _showTermsHint = false;
   bool _registerIdentifierConfirmed = false;
   bool _registerIncludeEmail = false;
@@ -254,6 +258,11 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
   // button or IME action must not pop a new route or start another login.
   bool get _current => mounted && ModalRoute.of(context)?.isCurrent == true;
 
+  DeviceLogin? get _deviceLogin => switch (widget.gateway) {
+    DeviceLogin device when device.deviceLoginSupported => device,
+    _ => null,
+  };
+
   Future<void> _withLoading(
     _AuthAction action,
     Future<void> Function() operation,
@@ -261,7 +270,15 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
     if (!_current || _loading) return;
     setState(() => _activeAction = action);
     try {
-      await operation();
+      final device = _deviceLogin;
+      if (device == null) {
+        await operation();
+      } else {
+        await device.withDeviceChoice(
+          _rememberDevice && action != _AuthAction.guestLogin,
+          operation,
+        );
+      }
     } catch (e) {
       if (mounted && _current) {
         AppNotifications.showError(context, e.toString());
@@ -802,6 +819,37 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
     }
   }
 
+  Future<void> _forgetSavedAccounts() async {
+    final device = _deviceLogin;
+    if (device == null || !_current || _loading) return;
+    final l10n = context.l10n;
+    final navigator = Navigator.of(context, rootNavigator: true);
+    final confirmed = await AppDialogs.showStyledDialog<bool>(
+      context: context,
+      title: l10n.forgetDeviceAccounts,
+      icon: const Icon(Icons.person_remove_outlined),
+      content: Text(l10n.forgetDeviceAccountsConfirm),
+      actions: [
+        AppDialogs.createCancelButton(context),
+        AppDialogs.createConfirmButton(
+          context,
+          () => navigator.pop(true),
+          text: l10n.forgetDeviceAccountsAction,
+        ),
+      ],
+    );
+    if (confirmed != true || !_current || device != _deviceLogin) return;
+    await _withLoading(_AuthAction.forgetAccounts, () async {
+      await device.forgetSavedAccounts();
+      if (!mounted || !_current) return;
+      setState(() => _rememberDevice = false);
+      AppNotifications.showSuccess(
+        context,
+        context.l10n.deviceAccountsForgotten,
+      );
+    });
+  }
+
   void _normalizeControllerSelection(TextEditingController controller) {
     final value = controller.value;
     controller.value = value.copyWith(
@@ -1046,9 +1094,19 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
     }
   }
 
+  Widget _rememberLoginChoice() => AppCheckboxTile(
+    value: _rememberDevice,
+    onChanged: _loading
+        ? null
+        : (value) => setState(() => _rememberDevice = value),
+    title: Text(context.l10n.rememberDeviceLogin),
+    contentPadding: EdgeInsets.zero,
+  );
+
   Widget _buildLoginTab(ThemeData theme) {
     final l10n = context.l10n;
     final login = _validLoginStart();
+    final supportsDeviceLogin = _deviceLogin != null;
     final availableMethods = login == null
         ? const <_LoginMethod>[_LoginMethod.password]
         : _availableLoginMethods(login);
@@ -1067,13 +1125,25 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
           onChanged: (_) => setState(_resetLoginDiscovery),
           onSubmitted: (_) => _confirmLoginIdentifier(),
         ),
-        const SizedBox(height: 14),
+        if (supportsDeviceLogin)
+          _rememberLoginChoice()
+        else
+          const SizedBox(height: 14),
         if (login == null) ...[
           AppActionButton(
             onPressed: _loading ? null : _confirmLoginIdentifier,
             label: l10n.continueAction,
             loading: _isLoading(_AuthAction.identifyLogin),
           ),
+          if (supportsDeviceLogin) ...[
+            const SizedBox(height: 8),
+            Text(
+              l10n.rememberDeviceLoginHint,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
           if (_oauth2Providers.isNotEmpty) ...[
             const SizedBox(height: 16),
             _buildOAuth2Entry(theme),
@@ -1120,6 +1190,14 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
             _buildOAuth2Entry(theme),
           ],
         ],
+        if (supportsDeviceLogin)
+          AppActionButton(
+            label: l10n.forgetDeviceAccounts,
+            onPressed: _loading ? null : _forgetSavedAccounts,
+            style: AppActionButtonStyle.text,
+            wrapLabel: true,
+            loading: _isLoading(_AuthAction.forgetAccounts),
+          ),
         if (_oauthProvider != null) ...[
           const SizedBox(height: 16),
           Row(
@@ -1152,7 +1230,16 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
       );
       return;
     }
+    final device = _rememberDevice ? _deviceLogin : null;
+    if (device != null && !_ensureTermsAccepted()) return;
     await _withLoading(_AuthAction.identifyLogin, () async {
+      if (device != null) {
+        if (await device.resumeTrustedAccount(identifier)) {
+          _closeAuthenticatedRoute();
+          return;
+        }
+        if (!_current) return;
+      }
       final login = await widget.gateway.startLogin(identifier);
       if (!mounted) return;
       final methods = _availableLoginMethods(login);
@@ -1503,6 +1590,7 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _buildPolicyHints(theme),
+        if (_deviceLogin != null) _rememberLoginChoice(),
         if (oauthSignupProviders.isNotEmpty) ...[
           _SectionLabel(
             icon: Icons.open_in_new_rounded,
@@ -1792,6 +1880,7 @@ class _AuthPanelState extends State<AuthPanel> with TickerProviderStateMixin {
           ),
         ),
         const SizedBox(height: 16),
+        if (_deviceLogin != null) _rememberLoginChoice(),
         if (_mfaRecoveryCodeActive)
           AuthRecoveryCodeFallback(
             active: true,

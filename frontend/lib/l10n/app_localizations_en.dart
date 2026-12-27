@@ -826,6 +826,37 @@ class AppLocalizationsEn extends AppLocalizations {
   String get passkeyLogin => 'Log in with passkey';
 
   @override
+  String get rememberDeviceLogin => 'Remember me in this browser';
+
+  @override
+  String get rememberDeviceLoginHint =>
+      'Use only on a personal device. Accept the terms, enter a verified username and select Continue to sign in.';
+
+  @override
+  String get forgetDeviceAccounts => 'Forget saved accounts';
+
+  @override
+  String get forgetDeviceAccountsConfirm =>
+      'Forget the accounts saved in this browser? You’ll need to verify them again next time.';
+
+  @override
+  String get forgetDeviceAccountsAction => 'Forget';
+
+  @override
+  String get deviceAccountsForgotten => 'Saved accounts forgotten';
+
+  @override
+  String get switchAccount => 'Switch account';
+
+  @override
+  String get switchAccountFailed =>
+      'Could not switch accounts. Please try again.';
+
+  @override
+  String get switchAccountConfirmMessage =>
+      'This browser will remember the current account. Anyone using this browser who knows the username can switch back. To forget this account, choose “Log out”.';
+
+  @override
   String get passwordLogin => 'Password login';
 
   @override

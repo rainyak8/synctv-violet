@@ -1,6 +1,10 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:synctv_app/data/synctv_api/browser_accounts.dart';
+import 'package:synctv_app/data/synctv_api/device_storage.dart';
+import 'package:synctv_app/data/synctv_api/device_storage_stub.dart'
+    if (dart.library.js_interop) 'package:synctv_app/data/synctv_api/device_storage_web.dart';
 import 'package:synctv_app/data/synctv_api/synctv_api_client.dart';
 import 'package:synctv_app/contracts/account_models.dart';
 import 'package:synctv_app/core/network/server_endpoint_identity.dart';
@@ -86,6 +90,15 @@ class SyncTvRuntimeService {
     await sessionStore.load();
     if (_singleServerEndpoint case final endpoint?) {
       await sessionStore.forceSingleServer(endpoint);
+      if (kIsWeb &&
+          endpoint == ServerEndpointIdentity.normalize(Uri.base.origin)) {
+        final DeviceStorage? storage = createDeviceStorage();
+        if (storage != null && storage.supported) {
+          final accounts = BrowserAccounts(storage, session, endpoint);
+          sessionStore.browserAccounts = accounts;
+          await accounts.restore();
+        }
+      }
     }
     final previousApi = _api;
     _api = _createClient(
@@ -271,6 +284,26 @@ class SyncTvRuntimeService {
     await sessionStore.persistSession();
   }
 
+  Future<void> switchAccount() async {
+    final accounts = sessionStore.browserAccounts;
+    if (accounts == null) {
+      throw UnsupportedError('Browser accounts unavailable');
+    }
+    await accounts.park();
+    await sessionStore.persistSession();
+  }
+
+  Future<bool> resumeTrustedAccount(String identifier) async {
+    final accounts = sessionStore.browserAccounts;
+    if (accounts == null || _api.baseUrl != _singleServerEndpoint) return false;
+    final ok = await accounts.resume(
+      identifier,
+      () => SyncTvApiClient(baseUrl: _api.baseUrl, session: SyncTvSession()),
+    );
+    if (ok) await sessionStore.persistSession();
+    return ok;
+  }
+
   Future<void> closeAccount({required String verificationId}) async {
     final generation = _api.endpointGeneration;
     await _api.user.closeAccount(
@@ -291,6 +324,7 @@ class SyncTvRuntimeService {
       baseUrl: baseUrl,
       allowInsecureTls: allowInsecureTls,
       session: session,
+      coordinateRefresh: sessionStore.browserAccounts?.coordinateRefresh,
       onAuthError: (generation) => _handleAuthError(api, generation),
       onTokenRefresh: (generation) async {
         if (!identical(api, _api) ||

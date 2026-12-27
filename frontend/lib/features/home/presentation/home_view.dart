@@ -80,6 +80,7 @@ class HomeViewCallbacks {
     required this.openCreateRoom,
     required this.openAccountCenter,
     required this.openAdminSettings,
+    this.switchAccount,
     required this.logout,
     required this.refresh,
     required this.search,
@@ -101,6 +102,7 @@ class HomeViewCallbacks {
   final VoidCallback openCreateRoom;
   final VoidCallback openAccountCenter;
   final VoidCallback openAdminSettings;
+  final VoidCallback? switchAccount;
   final VoidCallback logout;
   final Future<void> Function() refresh;
   final ValueChanged<String> search;
@@ -365,6 +367,8 @@ class _AccountMenuState extends State<_AccountMenu> {
         callbacks.openThemeModeSelector();
       case 'about':
         callbacks.openAbout();
+      case 'switchAccount':
+        callbacks.switchAccount?.call();
       case 'logout':
         callbacks.logout();
     }
@@ -442,6 +446,13 @@ class _AccountMenuState extends State<_AccountMenu> {
           color: theme.colorScheme.onSurface,
         ),
         const AppDivider(height: 9),
+        if (state.isAccount && callbacks.switchAccount != null)
+          _menuItem(
+            'switchAccount',
+            Icons.switch_account_rounded,
+            context.l10n.switchAccount,
+            color: theme.colorScheme.onSurface,
+          ),
         _menuItem(
           'logout',
           Icons.logout_rounded,

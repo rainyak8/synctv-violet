@@ -8,6 +8,7 @@ import 'package:synctv_app/contracts/public_models.dart';
 import 'package:synctv_app/contracts/synctv_models.dart';
 import 'package:synctv_app/core/presentation/widgets/app_form_controls.dart';
 import 'package:synctv_app/features/auth/application/auth_gateway.dart';
+import 'package:synctv_app/features/auth/application/device_login.dart';
 import 'package:synctv_app/features/auth/application/native_apple_sign_in_client.dart';
 import 'package:synctv_app/features/auth/application/oauth2_callback_client.dart';
 import 'package:synctv_app/features/auth/application/opaque_authenticator.dart';
@@ -25,6 +26,221 @@ import 'package:synctv_app/src/generated/proto/oauth2.pbenum.dart'
     as oauth2_enum;
 
 void main() {
+  group('device login', () {
+    testWidgets(
+      'an agreed, verified account resumes once and closes the sheet',
+      (tester) async {
+        final gateway = _DeviceAuthGateway()..resume = Completer<bool>();
+        final page = await _pumpAuthSheet(tester, gateway);
+        final l10n = page.l10n;
+        final choice = find.widgetWithText(
+          AppCheckboxTile,
+          l10n.rememberDeviceLogin,
+        );
+        expect(tester.widget<AppCheckboxTile>(choice).value, isTrue);
+        expect(find.text(l10n.rememberDeviceLoginHint), findsOneWidget);
+        await tester.enterText(find.byType(TextField), '  Friday  ');
+        final next = find.widgetWithText(AppActionButton, l10n.continueAction);
+        await tester.ensureVisible(next);
+        final continueLogin = tester.widget<AppActionButton>(next).onPressed!;
+        await tester.tap(next);
+        await tester.pump();
+        continueLogin();
+        expect(gateway.attempts, ['Friday']);
+        expect(gateway.choices, [true]);
+        expect(tester.widget<AppCheckboxTile>(choice).onChanged, isNull);
+        expect(find.byType(AuthPanel), findsOneWidget);
+        gateway.resume!.complete(true);
+        await tester.pumpAndSettle();
+        expect(gateway.started, isEmpty);
+        expect(find.byType(AuthPanel), findsNothing);
+      },
+    );
+
+    testWidgets('consent is required before any saved account lookup', (
+      tester,
+    ) async {
+      final gateway = _DeviceAuthGateway()
+        ..resume = (Completer<bool>()..complete(true));
+      final page = await _pumpAuthSheet(tester, gateway);
+      final l10n = page.l10n;
+      final agreement = find.byWidgetPredicate(
+        (w) =>
+            w is AppCheckboxTile &&
+            w.semanticsLabel == l10n.acceptTermsSemantics,
+      );
+      tester.widget<AppCheckboxTile>(agreement).onChanged!(false);
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'Friday');
+      final next = find.widgetWithText(AppActionButton, l10n.continueAction);
+      await _tapAuthControl(tester, next);
+      expect(find.text(l10n.acceptTermsFirst), findsOneWidget);
+      expect(find.byType(TextField), findsOneWidget);
+      expect(
+        tester.widget<EditableText>(find.byType(EditableText)).controller.text,
+        'Friday',
+      );
+      expect(gateway.attempts, isEmpty);
+      expect(gateway.choices, isEmpty);
+      expect(gateway.started, isEmpty);
+      tester.widget<AppCheckboxTile>(agreement).onChanged!(true);
+      await _tapAuthControl(tester, next);
+      expect(gateway.attempts, ['Friday']);
+      expect(gateway.choices, [true]);
+      expect(gateway.started, isEmpty);
+      expect(find.byType(AuthPanel), findsNothing);
+    });
+
+    for (final resumed in [false, true]) {
+      testWidgets(
+        'a late device result leaves the replacement page alone, resumed=$resumed',
+        (tester) async {
+          final gateway = _DeviceAuthGateway()..resume = Completer<bool>();
+          final page = await _pumpAuthSheet(tester, gateway);
+          await tester.enterText(find.byType(TextField), 'Friday');
+          await tester.testTextInput.receiveAction(TextInputAction.done);
+          await tester.pump();
+          expect(gateway.attempts, ['Friday']);
+          await _replaceSheet(tester, page);
+          gateway.resume!.complete(resumed);
+          await tester.pumpAndSettle();
+          expect(gateway.started, isEmpty);
+          expect(find.text('Replacement page'), findsOneWidget);
+          expect(tester.takeException(), isNull);
+        },
+      );
+    }
+
+    for (final mode in ['unknown', 'off', 'unsupported']) {
+      testWidgets('$mode uses normal sign-in', (tester) async {
+        final gateway = _DeviceAuthGateway()
+          ..deviceLoginSupported = mode != 'unsupported';
+        final page = await _pumpAuthSheet(tester, gateway);
+        final l10n = page.l10n;
+        final choice = find.widgetWithText(
+          AppCheckboxTile,
+          l10n.rememberDeviceLogin,
+        );
+        if (mode == 'unsupported') {
+          expect(choice, findsNothing);
+          expect(find.text(l10n.forgetDeviceAccounts), findsNothing);
+        }
+        if (mode == 'off') await _tapAuthControl(tester, choice);
+        final agreement = find.byWidgetPredicate(
+          (w) =>
+              w is AppCheckboxTile &&
+              w.semanticsLabel == l10n.acceptTermsSemantics,
+        );
+        if (mode != 'unknown') {
+          tester.widget<AppCheckboxTile>(agreement).onChanged!(false);
+        }
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField), 'Friday');
+        await _tapAuthControl(
+          tester,
+          find.widgetWithText(AppActionButton, l10n.continueAction),
+        );
+        expect(gateway.attempts, mode == 'unknown' ? ['Friday'] : isEmpty);
+        expect(
+          gateway.choices,
+          mode == 'unsupported' ? isEmpty : [mode != 'off'],
+        );
+        expect(gateway.started, ['Friday']);
+        expect(find.byType(TextField), findsNWidgets(2));
+        expect(
+          tester.widget<AppCheckboxTile>(agreement).value,
+          mode == 'unknown',
+        );
+        if (mode != 'unknown') {
+          await _tapAuthControl(
+            tester,
+            find.widgetWithText(AppActionButton, l10n.login),
+          );
+          expect(find.text(l10n.acceptTermsFirst), findsOneWidget);
+          expect(gateway.choices, mode == 'unsupported' ? isEmpty : [false]);
+        }
+        await tester.pumpWidget(const SizedBox());
+      });
+    }
+
+    testWidgets('OAuth and the next factor share an opt-out', (tester) async {
+      final gateway = _DeviceAuthGateway();
+      final page = await _pumpAuthSheet(tester, gateway);
+      final l10n = page.l10n;
+      final choice = find.widgetWithText(
+        AppCheckboxTile,
+        l10n.rememberDeviceLogin,
+      );
+      await _tapAuthControl(tester, choice);
+      await _tapAuthControl(
+        tester,
+        find.text(l10n.continueWithProvider('GitHub')),
+      );
+      expect(tester.widget<AppCheckboxTile>(choice).value, isFalse);
+      expect(find.text(l10n.forgetDeviceAccounts), findsNothing);
+      await tester.enterText(find.byType(TextField), '012345');
+      await _tapAuthControl(tester, find.text(l10n.verifyWithAuthenticator));
+      expect(gateway.totpCodes, ['012345']);
+      expect(gateway.choices, [false, false]);
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets(
+      'forgetting requires confirmation and leaves the next sign-in private',
+      (tester) async {
+        tester.view
+          ..physicalSize = const Size(320, 568)
+          ..devicePixelRatio = 1;
+        tester.platformDispatcher.textScaleFactorTestValue = 1.4;
+        addTearDown(tester.view.reset);
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        final gateway = _DeviceAuthGateway();
+        final page = await _pumpAuthSheet(
+          tester,
+          gateway,
+          locale: const Locale('zh'),
+        );
+        final l10n = page.l10n;
+        final forget = find.widgetWithText(
+          AppActionButton,
+          l10n.forgetDeviceAccounts,
+        );
+        final choice = find.widgetWithText(
+          AppCheckboxTile,
+          l10n.rememberDeviceLogin,
+        );
+        await _tapAuthControl(tester, forget);
+        expect(find.text(l10n.forgetDeviceAccountsConfirm), findsOneWidget);
+        await _tapAuthControl(tester, find.text(l10n.cancel));
+        expect(gateway.forgotten, 0);
+        expect(tester.widget<AppCheckboxTile>(choice).value, isTrue);
+        await _tapAuthControl(tester, forget);
+        await _tapAuthControl(
+          tester,
+          find.text(l10n.forgetDeviceAccountsAction),
+        );
+        expect(gateway.forgotten, 1);
+        expect(tester.widget<AppCheckboxTile>(choice).value, isFalse);
+        expect(find.byType(AuthPanel), findsOneWidget);
+        await tester.pump(const Duration(seconds: 4));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets('guest entry omits the account preference', (tester) async {
+      final gateway = _DeviceAuthGateway();
+      final page = await _pumpAuthSheet(tester, gateway, startWithGuest: true);
+      final l10n = page.l10n;
+      expect(find.text(l10n.rememberDeviceLogin), findsNothing);
+      expect(find.text(l10n.forgetDeviceAccounts), findsNothing);
+      await _tapAuthControl(tester, find.widgetWithText(Tab, l10n.register));
+      expect(find.text(l10n.rememberDeviceLogin), findsOneWidget);
+      expect(find.text(l10n.forgetDeviceAccounts), findsNothing);
+    });
+  });
+
   testWidgets('guest entry stays in reach on a short phone', (tester) async {
     tester.view
       ..physicalSize = const Size(568, 320)
@@ -1029,9 +1245,36 @@ Future<(_OAuth2AuthGateway, BuildContext)> _pumpGuestSheet(
   String? roomId,
 }) async {
   final gateway = _OAuth2AuthGateway([], guest: true);
+  final page = await _pumpAuthSheet(
+    tester,
+    gateway,
+    roomId: roomId,
+    startWithGuest: true,
+  );
+  return (gateway, page);
+}
+
+Future<void> _tapAuthControl(WidgetTester tester, Finder target) async {
+  // Let a newly focused field finish revealing itself before scrolling to
+  // the next control in a short sheet.
+  await tester.pumpAndSettle();
+  await tester.ensureVisible(target);
+  await tester.pumpAndSettle();
+  expect(target.hitTestable(), findsOneWidget);
+  await tester.tap(target);
+  await tester.pumpAndSettle();
+}
+
+Future<BuildContext> _pumpAuthSheet(
+  WidgetTester tester,
+  _OAuth2AuthGateway gateway, {
+  String? roomId,
+  bool startWithGuest = false,
+  Locale locale = const Locale('en'),
+}) async {
   await tester.pumpWidget(
     MaterialApp(
-      locale: const Locale('en'),
+      locale: locale,
       theme: AppTheme.dark,
       supportedLocales: AppLocalizations.supportedLocales,
       localizationsDelegates: AppLocalizations.localizationsDelegates,
@@ -1048,7 +1291,7 @@ Future<(_OAuth2AuthGateway, BuildContext)> _pumpGuestSheet(
       builder: (context) => AuthPanel(
         gateway: gateway,
         initialGuestRoomId: roomId,
-        startWithGuest: true,
+        startWithGuest: startWithGuest,
         passkeyClient: _UnavailablePasskeyClient(),
         opaqueAuthenticator: OpaqueAuthenticatorService(
           gateway: _UnusedOpaqueGateway(),
@@ -1059,7 +1302,7 @@ Future<(_OAuth2AuthGateway, BuildContext)> _pumpGuestSheet(
     ),
   );
   await tester.pumpAndSettle();
-  return (gateway, page);
+  return page;
 }
 
 Future<void> _replaceSheet(WidgetTester tester, BuildContext page) async {
@@ -1091,6 +1334,48 @@ Widget _agreementAuthApp() => MaterialApp(
     ),
   ),
 );
+
+final class _DeviceAuthGateway extends _OAuth2AuthGateway
+    implements DeviceLogin {
+  _DeviceAuthGateway() : super([], guest: true, totp: true);
+
+  @override
+  bool deviceLoginSupported = true;
+  @override
+  bool get canSwitchAccount => false;
+
+  final choices = <bool>[];
+  final attempts = <String>[];
+  final started = <String>[];
+  Completer<bool>? resume;
+  int forgotten = 0;
+
+  @override
+  Future<T> withDeviceChoice<T>(bool trusted, Future<T> Function() action) {
+    choices.add(trusted);
+    return action();
+  }
+
+  @override
+  Future<bool> resumeTrustedAccount(String identifier) {
+    attempts.add(identifier);
+    return resume?.future ?? Future.value(false);
+  }
+
+  @override
+  Future<LoginStart> startLogin(String identifier) {
+    started.add(identifier);
+    return super.startLogin(identifier);
+  }
+
+  @override
+  Future<void> forgetSavedAccounts() async {
+    forgotten++;
+  }
+
+  @override
+  Future<void> switchAccount() => throw UnimplementedError();
+}
 
 final class _OAuth2AuthGateway implements AuthGateway {
   _OAuth2AuthGateway(

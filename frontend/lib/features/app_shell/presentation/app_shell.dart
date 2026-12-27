@@ -33,6 +33,7 @@ import 'package:synctv_app/features/room/domain/realtime_event_log.dart';
 import 'package:synctv_app/src/generated/proto/client.pbenum.dart'
     as client_enum;
 
+import 'package:synctv_app/features/auth/application/device_login.dart';
 import 'package:synctv_app/features/auth/presentation/auth_panel.dart';
 import 'package:synctv_app/features/app_shell/presentation/app_shell_dependencies.dart';
 import 'package:synctv_app/features/home/presentation/home_view.dart';
@@ -85,7 +86,7 @@ class _AppShellState extends State<AppShell> {
   Object? _labelFilterOperation;
   bool _loginOpen = false;
   bool _handlingAuthError = false;
-  bool _logoutInProgress = false;
+  bool _leavingAccount = false;
   bool _startRoomHandled = false;
   Timer? _inviteFeedTimer;
 
@@ -865,9 +866,25 @@ class _AppShellState extends State<AppShell> {
     if (_isAccountSession) unawaited(_fetchUserInfo());
   }
 
-  Future<void> _handleLogout() async {
-    if (_logoutInProgress) return;
-    _logoutInProgress = true;
+  DeviceLogin? get _switchableLogin {
+    if (!_isAccountSession || _currentUser?.isBanned != false) return null;
+    return switch (widget.dependencies.authGateway) {
+      DeviceLogin login
+          when login.deviceLoginSupported && login.canSwitchAccount =>
+        login,
+      _ => null,
+    };
+  }
+
+  Future<void> _leaveAccount({int? switchGeneration}) async {
+    if (!mounted || _leavingAccount) return;
+    final switching = switchGeneration != null;
+    final login = switching ? _switchableLogin : null;
+    if (switching &&
+        (login == null || switchGeneration != _gateway.sessionChanges.value)) {
+      return;
+    }
+    _leavingAccount = true;
     final epoch = _homeStateEpoch.capture();
     var confirmationClosed = false;
     void closeConfirmation(bool result) {
@@ -881,9 +898,15 @@ class _AppShellState extends State<AppShell> {
     try {
       final confirm = await AppDialogs.showStyledDialog<bool>(
         context: context,
-        title: context.l10n.logout,
-        icon: const Icon(Icons.logout, color: AppColors.danger),
-        content: Text(context.l10n.logoutConfirmMessage),
+        title: switching ? context.l10n.switchAccount : context.l10n.logout,
+        icon: switching
+            ? const Icon(Icons.switch_account_rounded)
+            : const Icon(Icons.logout, color: AppColors.danger),
+        content: Text(
+          switching
+              ? context.l10n.switchAccountConfirmMessage
+              : context.l10n.logoutConfirmMessage,
+        ),
         actions: [
           AppActionButton(
             label: context.l10n.cancel,
@@ -894,13 +917,31 @@ class _AppShellState extends State<AppShell> {
           AppDialogs.createConfirmButton(
             context,
             () => closeConfirmation(true),
-            text: context.l10n.logoutAction,
+            text: switching
+                ? context.l10n.switchAccount
+                : context.l10n.logoutAction,
           ),
         ],
       );
 
       confirmationClosed = true;
       if (confirm != true || !mounted || !_homeStateEpoch.isCurrent(epoch)) {
+        return;
+      }
+      if (login != null) {
+        // The confirmation only applies to the account that opened the menu.
+        if (switchGeneration != _gateway.sessionChanges.value ||
+            !identical(login, _switchableLogin)) {
+          return;
+        }
+        await login.switchAccount();
+        if (!mounted ||
+            !_homeStateEpoch.isCurrent(epoch) ||
+            _sessionIdentity is! AnonymousSessionIdentity) {
+          return;
+        }
+        _clearLoggedOutPages();
+        await _showLoginDialog();
         return;
       }
       await _gateway.logout();
@@ -914,10 +955,12 @@ class _AppShellState extends State<AppShell> {
       }
       AppNotifications.showError(
         context,
-        context.l10n.actionFailed(context.l10n.logout, error.toString()),
+        switching
+            ? context.l10n.switchAccountFailed
+            : context.l10n.actionFailed(context.l10n.logout, error.toString()),
       );
     } finally {
-      _logoutInProgress = false;
+      _leavingAccount = false;
     }
   }
 
@@ -1148,8 +1191,9 @@ class _AppShellState extends State<AppShell> {
   @override
   Widget build(BuildContext context) {
     final isAdmin = _currentUser?.role.hasSystemAdminPrivileges ?? false;
+    final generation = _gateway.sessionChanges.value;
     return HomeView(
-      key: ValueKey(_gateway.sessionChanges.value),
+      key: ValueKey(generation),
       state: HomeViewState(
         identity: _sessionIdentity,
         spotlightSession: switch (_gateway) {
@@ -1184,7 +1228,10 @@ class _AppShellState extends State<AppShell> {
         openCreateRoom: _showCreateRoomDialog,
         openAccountCenter: _showAccountCenter,
         openAdminSettings: _showAdminSettingsPage,
-        logout: _handleLogout,
+        switchAccount: _switchableLogin == null
+            ? null
+            : () => _leaveAccount(switchGeneration: generation),
+        logout: _leaveAccount,
         refresh: () async {
           await Future.wait([_loadRoomTaxonomy(refresh: true), _loadRooms()]);
         },

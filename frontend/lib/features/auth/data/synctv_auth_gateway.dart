@@ -1,10 +1,32 @@
 import 'package:synctv_app/features/auth/application/auth_gateway.dart';
+import 'package:synctv_app/features/auth/application/device_login.dart';
+import 'package:synctv_app/data/synctv_api/browser_accounts.dart';
 import 'package:synctv_app/contracts/account_models.dart';
 import 'package:synctv_app/contracts/public_models.dart';
 import 'package:synctv_app/data/synctv_api/synctv_service.dart';
 
-final class SyncTvAuthGateway implements AuthGateway {
+final class SyncTvAuthGateway implements AuthGateway, DeviceLogin {
   const SyncTvAuthGateway();
+
+  @override
+  bool get deviceLoginSupported => SyncTvService.deviceLoginSupported;
+
+  @override
+  bool get canSwitchAccount => SyncTvService.canSwitchAccount;
+
+  @override
+  Future<T> withDeviceChoice<T>(bool trusted, Future<T> Function() action) =>
+      BrowserAccounts.withChoice(trusted, action);
+
+  @override
+  Future<void> switchAccount() => SyncTvService.switchAccount();
+
+  @override
+  Future<bool> resumeTrustedAccount(String identifier) =>
+      SyncTvService.resumeTrustedAccount(identifier);
+
+  @override
+  Future<void> forgetSavedAccounts() => SyncTvService.forgetSavedAccounts();
 
   @override
   String get serverBaseUrl => SyncTvService.baseUrl;

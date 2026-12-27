@@ -460,13 +460,18 @@ class SyncTvAuthDomainService {
     final response = await _api.oauth2Service.exchangeAuthorizationCode(
       oauth2.ExchangeAuthorizationCodeRequest(code: code, state: state),
     );
-    await _api.runForCurrentEndpointResponse(
-      response,
-      _sessionStore.persistSession,
-    );
     if (response.registrationReviewRequired) {
       return RegistrationReviewPending(reviewId: response.registrationReviewId);
     }
+    await _api.runForCurrentEndpointResponse(
+      response,
+      () => _sessionStore.persistLogin(
+        response.userInfo.userId,
+        response.userInfo.username,
+        accessToken: response.accessToken,
+        refreshToken: response.refreshToken,
+      ),
+    );
     return Authenticated(
       SyncTvUser(
         id: response.userInfo.userId,
@@ -557,7 +562,12 @@ class SyncTvAuthDomainService {
     }
     await _api.runForCurrentEndpointResponse(
       response,
-      _sessionStore.persistSession,
+      () => _sessionStore.persistLogin(
+        response.user.id,
+        response.user.username,
+        accessToken: response.accessToken,
+        refreshToken: response.refreshToken,
+      ),
     );
     return Authenticated(_api.mapUser(response.user));
   }
@@ -574,7 +584,12 @@ class SyncTvAuthDomainService {
     }
     await _api.runForCurrentEndpointResponse(
       response,
-      _sessionStore.persistSession,
+      () => _sessionStore.persistLogin(
+        response.user.id,
+        response.user.username,
+        accessToken: response.accessToken,
+        refreshToken: response.refreshToken,
+      ),
     );
     return Authenticated(_api.mapUser(response.user));
   }

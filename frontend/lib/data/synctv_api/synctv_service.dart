@@ -68,6 +68,17 @@ class SyncTvService {
       _api.authenticatedResourceHeaders;
   static String? get guestRoomId => _runtime.guestRoomId;
   static SyncTvSessionIdentity get sessionIdentity => _runtime.sessionIdentity;
+  static bool get deviceLoginSupported =>
+      _runtime.sessionStore.browserAccounts != null;
+  static bool get canSwitchAccount =>
+      _runtime.sessionStore.browserAccounts?.canSwitch ?? false;
+  static Future<void> switchAccount() => _runtime.switchAccount();
+  static Future<bool> resumeTrustedAccount(String identifier) =>
+      _runtime.resumeTrustedAccount(identifier);
+  static Future<void> forgetSavedAccounts() async {
+    await _runtime.sessionStore.browserAccounts?.forgetSaved();
+  }
+
   static ValueListenable<int> get sessionChanges => _runtime.session.changes;
 
   static final SyncTvRuntimeService _runtime = SyncTvRuntimeService();

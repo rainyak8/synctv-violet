@@ -1434,6 +1434,60 @@ abstract class AppLocalizations {
   /// **'Log in with passkey'**
   String get passkeyLogin;
 
+  /// No description provided for @rememberDeviceLogin.
+  ///
+  /// In en, this message translates to:
+  /// **'Remember me in this browser'**
+  String get rememberDeviceLogin;
+
+  /// No description provided for @rememberDeviceLoginHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Use only on a personal device. Accept the terms, enter a verified username and select Continue to sign in.'**
+  String get rememberDeviceLoginHint;
+
+  /// No description provided for @forgetDeviceAccounts.
+  ///
+  /// In en, this message translates to:
+  /// **'Forget saved accounts'**
+  String get forgetDeviceAccounts;
+
+  /// No description provided for @forgetDeviceAccountsConfirm.
+  ///
+  /// In en, this message translates to:
+  /// **'Forget the accounts saved in this browser? You’ll need to verify them again next time.'**
+  String get forgetDeviceAccountsConfirm;
+
+  /// No description provided for @forgetDeviceAccountsAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Forget'**
+  String get forgetDeviceAccountsAction;
+
+  /// No description provided for @deviceAccountsForgotten.
+  ///
+  /// In en, this message translates to:
+  /// **'Saved accounts forgotten'**
+  String get deviceAccountsForgotten;
+
+  /// No description provided for @switchAccount.
+  ///
+  /// In en, this message translates to:
+  /// **'Switch account'**
+  String get switchAccount;
+
+  /// No description provided for @switchAccountFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not switch accounts. Please try again.'**
+  String get switchAccountFailed;
+
+  /// No description provided for @switchAccountConfirmMessage.
+  ///
+  /// In en, this message translates to:
+  /// **'This browser will remember the current account. Anyone using this browser who knows the username can switch back. To forget this account, choose “Log out”.'**
+  String get switchAccountConfirmMessage;
+
   /// No description provided for @passwordLogin.
   ///
   /// In en, this message translates to:

@@ -17,6 +17,7 @@ import 'package:synctv_app/features/account/presentation/account_center_page.dar
 import 'package:synctv_app/features/app_shell/presentation/app_shell.dart';
 import 'package:synctv_app/features/app_shell/presentation/app_shell_dependencies.dart';
 import 'package:synctv_app/features/auth/application/auth_gateway.dart';
+import 'package:synctv_app/features/auth/application/device_login.dart';
 import 'package:synctv_app/features/auth/application/native_apple_sign_in_client.dart';
 import 'package:synctv_app/features/auth/application/oauth2_callback_client.dart';
 import 'package:synctv_app/features/auth/application/opaque_authenticator.dart';
@@ -1060,6 +1061,194 @@ void main() {
     );
   }
 
+  group('switch account', () {
+    Future<void> openMenu(WidgetTester tester) async {
+      await tester.tap(find.byTooltip('Account menu'));
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> requestSwitch(WidgetTester tester) async {
+      await openMenu(tester);
+      await tester.tap(find.text('Switch account'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('who knows the username'), findsOneWidget);
+      expect(find.textContaining('To forget this account'), findsOneWidget);
+    }
+
+    Future<void> confirmSwitch(WidgetTester tester) async {
+      await tester.tap(
+        find.byWidgetPredicate(
+          (w) => w is AppActionButton && w.label == 'Switch account',
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    for (final mode in ['unavailable', 'unsupported', 'unsaved', 'anonymous']) {
+      testWidgets('no switch entry for $mode', (tester) async {
+        final auth = _DeviceGateway()
+          ..deviceLoginSupported = mode != 'unsupported'
+          ..canSwitchAccount = mode != 'unsaved';
+        await _pumpShell(
+          tester,
+          authenticated: mode != 'anonymous',
+          authGateway: mode == 'unavailable' ? _AuthGateway() : auth,
+        );
+        final home = tester.widget<HomeView>(find.byType(HomeView));
+        expect(home.callbacks.switchAccount, isNull);
+        if (mode != 'anonymous') {
+          await openMenu(tester);
+          expect(find.text('Log out'), findsOneWidget);
+        }
+        expect(find.text('Switch account'), findsNothing);
+      });
+    }
+
+    testWidgets('cancel leaves the user signed in and logout still works', (
+      tester,
+    ) async {
+      final auth = _DeviceGateway();
+      final harness = await _pumpShell(
+        tester,
+        authenticated: true,
+        authGateway: auth,
+      );
+      await requestSwitch(tester);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(find.text('Old user'), findsOneWidget);
+      expect(find.byType(AuthPanel), findsNothing);
+      expect(harness.home.logouts, isEmpty);
+      await openMenu(tester);
+      await tester.tap(find.text('Log out'));
+      await tester.pumpAndSettle();
+      expect(find.text('Log out of the current account?'), findsOneWidget);
+      await tester.tap(find.widgetWithText(AppActionButton, 'Log out'));
+      await tester.pumpAndSettle();
+      harness.home.authenticated = false;
+      harness.home.logouts.single.complete();
+      await tester.pumpAndSettle();
+      expect(auth.switches, isEmpty);
+      expect(find.byType(AuthPanel), findsNothing);
+      await tester.pump(const Duration(seconds: 4));
+    });
+
+    testWidgets('one switch clears old content and opens one login', (
+      tester,
+    ) async {
+      final auth = _DeviceGateway();
+      final harness = await _pumpShell(
+        tester,
+        authenticated: true,
+        authGateway: auth,
+      );
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      await tester.pumpAndSettle();
+      final home = tester.widget<HomeView>(find.byType(HomeView));
+      home.searchController.text = 'previous search';
+      await requestSwitch(tester);
+      await confirmSwitch(tester);
+      home.callbacks.switchAccount!();
+      home.callbacks.logout();
+      await tester.pumpAndSettle();
+      expect(auth.switches, hasLength(1));
+      expect(harness.home.logouts, isEmpty);
+      expect(find.byType(AuthPanel), findsNothing);
+      harness.home.authenticated = false;
+      harness.home.sessionChanges.value++;
+      auth.switches.single.complete();
+      await tester.pumpAndSettle();
+      expect(find.byType(AuthPanel), findsOneWidget);
+      expect(find.text('Old user', skipOffstage: false), findsNothing);
+      expect(home.searchController.text, isEmpty);
+      harness.navigator.currentState!.pop();
+      await tester.pumpAndSettle();
+      expect(harness.navigator.currentState!.canPop(), isFalse);
+      expect(
+        tester.widget<HomeView>(find.byType(HomeView)).state.isAccount,
+        isFalse,
+      );
+    });
+
+    testWidgets('failed switch is retryable and hides internal errors', (
+      tester,
+    ) async {
+      final auth = _DeviceGateway();
+      final harness = await _pumpShell(
+        tester,
+        authenticated: true,
+        authGateway: auth,
+      );
+      await requestSwitch(tester);
+      await confirmSwitch(tester);
+      auth.switches.single.completeError(StateError('internal detail'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Could not switch accounts'), findsWidgets);
+      expect(find.textContaining('internal detail'), findsNothing);
+      expect(find.text('Old user'), findsOneWidget);
+      expect(find.byType(AuthPanel), findsNothing);
+      await tester.pump(const Duration(seconds: 4));
+      await requestSwitch(tester);
+      await confirmSwitch(tester);
+      expect(auth.switches, hasLength(2));
+      harness.home.authenticated = false;
+      harness.home.sessionChanges.value++;
+      auth.switches.last.complete();
+      await tester.pumpAndSettle();
+      expect(find.byType(AuthPanel), findsOneWidget);
+      expect(harness.home.logouts, isEmpty);
+    });
+
+    testWidgets('confirmation cannot switch a replacement session', (
+      tester,
+    ) async {
+      final auth = _DeviceGateway();
+      final harness = await _pumpShell(
+        tester,
+        authenticated: true,
+        authGateway: auth,
+      );
+      await requestSwitch(tester);
+      harness.home.sessionChanges.value++;
+      await tester.pumpAndSettle();
+      await confirmSwitch(tester);
+      expect(auth.switches, isEmpty);
+      expect(harness.home.logouts, isEmpty);
+      expect(find.byType(AuthPanel), findsNothing);
+    });
+
+    for (final expired in [false, true]) {
+      testWidgets('late completion after session change, expired=$expired', (
+        tester,
+      ) async {
+        final auth = _DeviceGateway();
+        final harness = await _pumpShell(
+          tester,
+          authenticated: true,
+          authGateway: auth,
+        );
+        await requestSwitch(tester);
+        await confirmSwitch(tester);
+        if (expired) {
+          harness.home.expire();
+        } else {
+          harness.home.sessionChanges.value++;
+        }
+        await tester.pumpAndSettle();
+        auth.switches.single.complete();
+        await tester.pumpAndSettle();
+        expect(harness.home.logouts, isEmpty);
+        expect(
+          find.byType(AuthPanel, skipOffstage: false),
+          expired ? findsOneWidget : findsNothing,
+        );
+        if (expired) harness.navigator.currentState!.pop();
+        await tester.pumpAndSettle();
+        expect(harness.navigator.currentState!.canPop(), isFalse);
+      });
+    }
+  });
+
   for (final fail in [false, true]) {
     testWidgets(
       'logout reconciles cleared credentials and removes pages, failure=$fail',
@@ -1479,6 +1668,7 @@ Future<
 _pumpShell(
   WidgetTester tester, {
   bool authenticated = false,
+  AuthGateway? authGateway,
   bool waitForHome = true,
   String? initialInvite,
   int userFetchFailures = 0,
@@ -1517,7 +1707,7 @@ _pumpShell(
         initialInvite: initialInvite,
         dependencies: AppShellDependencies(
           homeGateway: home,
-          authGateway: _AuthGateway(),
+          authGateway: authGateway ?? _AuthGateway(),
           opaqueAuthenticator: opaque,
           oauth2Callbacks: _OAuthCallbacks(),
           nativeAppleSignIn: _AppleSignIn(),
@@ -1683,6 +1873,21 @@ Future<void> _confirmLogout(WidgetTester tester) async {
   buttons.single.onPressed!();
   buttons.single.onPressed!();
   await tester.pumpAndSettle();
+}
+
+class _DeviceGateway extends _AuthGateway implements DeviceLogin {
+  @override
+  bool deviceLoginSupported = true;
+  @override
+  bool canSwitchAccount = true;
+  final switches = <Completer<void>>[];
+
+  @override
+  Future<void> switchAccount() {
+    final operation = Completer<void>();
+    switches.add(operation);
+    return operation.future;
+  }
 }
 
 class _AuthGateway implements AuthGateway {

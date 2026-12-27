@@ -740,6 +740,34 @@ class AppLocalizationsZh extends AppLocalizations {
   String get passkeyLogin => '使用 Passkey 登录';
 
   @override
+  String get rememberDeviceLogin => '在此浏览器记住登录';
+
+  @override
+  String get rememberDeviceLoginHint => '只在个人设备上勾选。同意协议后，输入已验证的账号并点“继续”即可登录。';
+
+  @override
+  String get forgetDeviceAccounts => '忘记已保存的账号';
+
+  @override
+  String get forgetDeviceAccountsConfirm => '忘记此浏览器保存的账号？下次登录时需要重新验证。';
+
+  @override
+  String get forgetDeviceAccountsAction => '忘记';
+
+  @override
+  String get deviceAccountsForgotten => '已忘记保存的账号';
+
+  @override
+  String get switchAccount => '切换账号';
+
+  @override
+  String get switchAccountFailed => '暂时无法切换账号，请重试。';
+
+  @override
+  String get switchAccountConfirmMessage =>
+      '当前账号会保留在此浏览器中。能使用此浏览器且知道账号名的人也能切回。要忘记当前账号，请选择“退出登录”。';
+
+  @override
   String get passwordLogin => '密码登录';
 
   @override
