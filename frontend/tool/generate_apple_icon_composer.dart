@@ -8,7 +8,7 @@ const _defaultOutputPath = 'assets/icon/AppIcon.icon';
 const _screenPathData = 'M218.321 188.894H461.13v120.255H218.321z';
 
 void main(List<String> arguments) {
-  if (arguments.length != 0 && arguments.length != 2) {
+  if (arguments.isNotEmpty && arguments.length != 2) {
     stderr.writeln(
       'usage: dart run tool/generate_apple_icon_composer.dart '
       '[<source.svg> <output.icon>]',
@@ -25,11 +25,15 @@ void main(List<String> arguments) {
   final document = XmlDocument.parse(sourceContents);
   final rootGroup = _rootArtworkGroup(document, source);
   final artwork = rootGroup.childElements.toList(growable: false);
-  final foregroundIndex = artwork.indexWhere(
-    (element) =>
-        element.name.local == 'path' &&
-        element.getAttribute('d') == _screenPathData,
-  );
+  // The Violet mark has a single background rectangle followed by the two
+  // strokes of the foreground. The older grouped logo starts at its screen.
+  final foregroundIndex = rootGroup == document.rootElement
+      ? 1
+      : artwork.indexWhere(
+          (element) =>
+              element.name.local == 'path' &&
+              element.getAttribute('d') == _screenPathData,
+        );
   if (foregroundIndex < 0 || foregroundIndex + 1 >= artwork.length) {
     throw StateError('Unable to split the icon artwork in ${source.path}');
   }
@@ -54,6 +58,13 @@ void main(List<String> arguments) {
 }
 
 XmlElement _rootArtworkGroup(XmlDocument document, File source) {
+  final svg = document.rootElement;
+  final layers = svg.childElements.toList(growable: false);
+  if (layers.length == 3 &&
+      layers.first.name.local == 'rect' &&
+      layers.skip(1).every((element) => element.name.local == 'path')) {
+    return svg;
+  }
   final groups = document.rootElement.childElements
       .where((element) => element.name.local == 'g')
       .toList(growable: false);
@@ -82,7 +93,10 @@ void _writeLayer({
 
   svg.setAttribute('width', '1024');
   svg.setAttribute('height', '1024');
-  svg.setAttribute('viewBox', '0 0 ${_format(width)} ${_format(height)}');
+  // Keep the artwork's user space when the pixel dimensions differ.
+  if (svg.getAttribute('viewBox') == null) {
+    svg.setAttribute('viewBox', '0 0 ${_format(width)} ${_format(height)}');
+  }
   output.writeAsStringSync(document.toXmlString(pretty: false));
 }
 
