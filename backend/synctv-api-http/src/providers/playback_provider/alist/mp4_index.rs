@@ -45,6 +45,10 @@ pub(super) fn requested(headers: &HeaderMap, req: &GetAlistFileStreamRequest) ->
 fn full_range(response: &Response) -> Option<(u64, HeaderValue)> {
     let h = response.headers();
     if response.status() != StatusCode::PARTIAL_CONTENT
+        || h.get_all(header::ETAG).iter().count() > 1
+        || h.get_all(header::LAST_MODIFIED).iter().count() > 1
+        || h.get(header::LAST_MODIFIED)
+            .is_some_and(HeaderValue::is_empty)
         || h.get(header::CONTENT_ENCODING)
             .is_some_and(|v| v != "identity")
     {
@@ -145,6 +149,15 @@ pub(super) async fn negotiate(response: Response, encoding: Encoding) -> Respons
     let gzip = GzipEncoder::with_quality(StreamReader::new(prefix), quality);
     parts.status = StatusCode::OK;
     let h = &mut parts.headers;
+    // Preserve the legacy validator for existing readers. The compressed
+    // prefix has no HTTP validator of its own. New readers compare both
+    // source fields, including whether either was absent, with later ranges.
+    let stamp = if h.contains_key(header::ETAG) {
+        "etag-v1"
+    } else {
+        "last-modified-v1"
+    };
+    let modified = h.get(header::LAST_MODIFIED).cloned();
     h.clear();
     h.insert(
         header::CACHE_CONTROL,
@@ -155,6 +168,10 @@ pub(super) async fn negotiate(response: Response, encoding: Encoding) -> Respons
         HeaderValue::from_static("application/gzip"),
     );
     h.insert("x-violet-index-validator", validator);
+    h.insert("x-violet-index-stamp", HeaderValue::from_static(stamp));
+    if let Some(modified) = modified {
+        h.insert("x-violet-index-last-modified", modified);
+    }
     if encoding == Encoding::GzipDelta4 {
         h.insert("x-violet-index-filter", HeaderValue::from_static("delta4"));
     }
@@ -233,6 +250,55 @@ mod tests {
         }
         req.mode_name = "violet_mkv".into();
         assert!(requested(&h, &req).is_none());
+    }
+
+    #[tokio::test]
+    async fn preserve_both_source_validators_for_compressed_index() {
+        let date = "Sun, 06 Nov 1994 08:49:37 GMT";
+        let bare = "0123456789abcdef0123456789abcdef";
+        for (tag, modified, kind) in [
+            (Some(bare), Some(date), "etag-v1"),
+            (Some("W/\"opaque\""), Some(date), "etag-v1"),
+            (Some("\"strong\""), None, "etag-v1"),
+            (None, Some(date), "last-modified-v1"),
+        ] {
+            let mut input = response(Body::from(movie()));
+            let h = input.headers_mut();
+            h.remove(header::ETAG);
+            if let Some(value) = tag {
+                h.insert(header::ETAG, HeaderValue::from_static(value));
+            }
+            if let Some(value) = modified {
+                h.insert(header::LAST_MODIFIED, HeaderValue::from_static(value));
+            }
+            let output = negotiate(input, Encoding::GzipDelta4).await;
+            let h = output.headers();
+            assert_eq!(output.status(), StatusCode::OK);
+            assert_eq!(h["x-violet-index-validator"], tag.unwrap_or(date));
+            assert_eq!(h["x-violet-index-stamp"], kind);
+            assert_eq!(
+                h.get("x-violet-index-last-modified"),
+                modified.map(HeaderValue::from_static).as_ref()
+            );
+            assert!(!h.contains_key(header::LAST_MODIFIED));
+            assert!(!h.contains_key(header::ETAG));
+        }
+    }
+
+    #[tokio::test]
+    async fn ambiguous_source_stamps_do_not_negotiate_compression() {
+        for name in [header::ETAG, header::LAST_MODIFIED] {
+            let mut input = response(Body::from(movie()));
+            let h = input.headers_mut();
+            h.insert(
+                header::LAST_MODIFIED,
+                HeaderValue::from_static("Sun, 06 Nov 1994 08:49:37 GMT"),
+            );
+            h.append(name, HeaderValue::from_static("other"));
+            let output = negotiate(input, Encoding::GzipDelta4).await;
+            assert_eq!(output.status(), StatusCode::PARTIAL_CONTENT);
+            assert!(!output.headers().contains_key("x-violet-index-validator"));
+        }
     }
 
     #[tokio::test]

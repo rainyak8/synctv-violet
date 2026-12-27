@@ -97,7 +97,7 @@ impl PlaybackProviderHttpResponse for AlistThumbnailResponse {
             ("modeName" = String, Path),
             ("urlIndex" = u32, Path),
             ("X-Violet-Direct" = Option<String>, Header, description = "Set to 1 with Range bytes=0-0 to request a temporary browser playback URL"),
-            ("X-Violet-Index" = Option<String>, Header, description = "Set to gzip with Range bytes=0- to accept an MP4 prefix as application/gzip with X-Violet-Index-Range and X-Violet-Index-Validator"),
+            ("X-Violet-Index" = Option<String>, Header, description = "Set to gzip or gzip-delta4 with Range bytes=0- to accept an MP4 prefix as application/gzip with X-Violet-Index-Range, X-Violet-Index-Validator, X-Violet-Index-Stamp and, when present on the source, X-Violet-Index-Last-Modified"),
             ("X-Violet-Still" = Option<String>, Header, description = "With account bearer auth and Range bytes=0-0, use 1/check for member cards or public/public-check for discovery cards. Match X-Violet-Frame on successful revalidation."),
             ("X-Violet-Target" = Option<String>, Header, description = "Current targetHash, required only for a dynamic AList still"),
             ("Range" = Option<String>, Header),
