@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:canvas_danmaku/models/danmaku_option.dart';
@@ -93,6 +94,7 @@ class CustomVideoPlayer extends StatefulWidget {
   final ValueChanged<Duration>? onUserSeek;
   final ValueChanged<double>? onUserPlaybackSpeedChanged;
   final ValueGetter<bool>? isPlaybackExpectedToBePlaying;
+  final ValueGetter<bool>? isPlaybackSourceCurrent;
   final bool canControlPlayback;
   final bool isFullScreen;
   final bool isLive;
@@ -150,6 +152,7 @@ class CustomVideoPlayer extends StatefulWidget {
     this.onUserSeek,
     this.onUserPlaybackSpeedChanged,
     this.isPlaybackExpectedToBePlaying,
+    this.isPlaybackSourceCurrent,
     this.canControlPlayback = true,
     this.isFullScreen = false,
     this.isLive = false,
@@ -726,6 +729,7 @@ class PictureInPicturePlaybackSurface extends StatefulWidget {
     this.onPlaybackSpeedChanged,
     this.onSeek,
     this.isPlaybackExpectedToBePlaying,
+    this.isPlaybackSourceCurrent,
     this.onSync,
     this.onPrevious,
     this.onNext,
@@ -750,6 +754,7 @@ class PictureInPicturePlaybackSurface extends StatefulWidget {
   final ValueChanged<double>? onPlaybackSpeedChanged;
   final ValueChanged<Duration>? onSeek;
   final ValueGetter<bool>? isPlaybackExpectedToBePlaying;
+  final ValueGetter<bool>? isPlaybackSourceCurrent;
   final VoidCallback? onSync;
   final VoidCallback? onPrevious;
   final VoidCallback? onNext;
@@ -823,6 +828,7 @@ class _PictureInPicturePlaybackSurfaceState
   void didUpdateWidget(PictureInPicturePlaybackSurface oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(widget.controller, oldWidget.controller) ||
+        oldWidget.isPlaybackSourceCurrent?.call() == false ||
         widget.playbackResourceIdentity != oldWidget.playbackResourceIdentity ||
         widget.isLive != oldWidget.isLive ||
         widget.canControlPlayback != oldWidget.canControlPlayback) {
@@ -879,6 +885,7 @@ class _PictureInPicturePlaybackSurfaceState
   Future<void> _commitSeek(double seconds) async {
     final controller = widget.controller;
     if (_pendingSeekSeconds == null ||
+        widget.isPlaybackSourceCurrent?.call() == false ||
         !widget.canControlPlayback ||
         widget.isLive ||
         controller == null ||
@@ -887,7 +894,10 @@ class _PictureInPicturePlaybackSurfaceState
     }
     final target = Duration(milliseconds: (seconds * 1000).round());
     final request = ++_seekGeneration;
-    bool current() => mounted && request == _seekGeneration;
+    bool current() =>
+        mounted &&
+        request == _seekGeneration &&
+        widget.isPlaybackSourceCurrent?.call() != false;
     try {
       await seekVideoPlayback(
         controller,
@@ -1751,6 +1761,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
   final _playerFocus = FocusNode();
   late bool _wasPlaying;
   Size _viewportSize = Size.zero;
+  Orientation? _orientation;
   double? _doubleTapX;
   bool? _loopPlaybackOverride;
   bool? _shufflePlaybackOverride;
@@ -1783,7 +1794,9 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
 
   // Slider Drag State
   bool _isSliderDragging = false;
-  bool _sliderFollowsPointer = false;
+  double? _sliderPointerValue;
+  int? _gesturePointer;
+  bool _interruptedGesture = false;
   double _sliderDragValue = 0.0;
   int _seekGeneration = 0;
   int? _pendingUserSeek;
@@ -1902,34 +1915,50 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     }
   }
 
+  // A release in a different layout does not confirm the old preview.
+  // A seek that was already released must still finish normally.
+  void _discardGesture() {
+    if (_gesturePointer != null) _interruptedGesture = true;
+    _doubleTapX = null;
+    _sliderPointerValue = null;
+    if (_awaitingSeek) return;
+    _isSliderDragging = false;
+    _isDragging = false;
+    _dragStartPosition = null;
+    _dragLabel = '';
+    _startHideTimer();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final next = MediaQuery.orientationOf(context);
+    if (_orientation != null && _orientation != next) _discardGesture();
+    _orientation = next;
+  }
+
   @override
   void didUpdateWidget(CustomVideoPlayer oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.isFullScreen != oldWidget.isFullScreen) {
-      _doubleTapX = null;
+      _discardGesture();
       _applyFullScreenSystemUi(fullScreen: widget.isFullScreen);
     }
     // The room can reuse the same player for two entries with the same URL.
     // Invalidate on attachment and permission changes as well as replacement.
     if (!identical(widget.controller, oldWidget.controller) ||
+        oldWidget.isPlaybackSourceCurrent?.call() == false ||
         widget.playbackResourceIdentity != oldWidget.playbackResourceIdentity ||
         widget.canControlPlayback != oldWidget.canControlPlayback ||
         widget.isLive != oldWidget.isLive) {
       _seekGeneration++;
       _playGeneration++;
       _speedGeneration++;
-      _doubleTapX = null;
+      _discardGesture();
       _seekTarget = null;
       _bufferingDelay?.cancel();
       _bufferingDelay = null;
       _resetStall();
-      _isSliderDragging = false;
-      if (_isDragging) {
-        _isDragging = false;
-        _dragStartPosition = null;
-        _dragLabel = '';
-      }
-      _startHideTimer();
     }
     if (!identical(widget.controller, oldWidget.controller)) {
       oldWidget.controller.removeListener(_videoListener);
@@ -2541,7 +2570,11 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
   }
 
   Future<void> _seekFromUser(Duration target) async {
-    if (!widget.canControlPlayback || widget.isLive) return;
+    if (!widget.canControlPlayback ||
+        widget.isLive ||
+        widget.isPlaybackSourceCurrent?.call() == false) {
+      return;
+    }
     final controller = widget.controller;
     final duration = controller.value.duration;
     final clamped = target < Duration.zero
@@ -2556,7 +2589,10 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
       _observeBuffering();
       if (_playedOriginal) _resetStall();
     });
-    bool current() => mounted && request == _seekGeneration;
+    bool current() =>
+        mounted &&
+        request == _seekGeneration &&
+        widget.isPlaybackSourceCurrent?.call() != false;
     try {
       await seekVideoPlayback(
         controller,
@@ -3264,9 +3300,13 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
           target: position,
           visible: _showControls,
           onPointerDrag: (fraction) {
-            if (!_isSliderDragging || _awaitingSeek) return;
-            _sliderFollowsPointer = true;
-            setState(() => _sliderDragValue = limit * fraction);
+            // Tiny moves can precede Slider's tap recognition. Keep the last
+            // position even if the gesture is accepted only on release.
+            final target = _sliderPointerValue = fraction == null
+                ? null
+                : limit * fraction;
+            if (target == null || !_isSliderDragging || _awaitingSeek) return;
+            setState(() => _sliderDragValue = target);
           },
           // On a short inline video the preview would cover the caption.
           // The transport clock already previews the destination.
@@ -3357,14 +3397,14 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
   );
 
   void _handleProgressChangeStart(double value) {
+    if (_interruptedGesture) return;
     _seekGeneration++;
     _seekTarget = null;
     _resetStall();
     _hideTimer?.cancel();
     setState(() {
       _isSliderDragging = true;
-      _sliderFollowsPointer = false;
-      _sliderDragValue = value;
+      _sliderDragValue = _sliderPointerValue ?? value;
       _showControls = true;
     });
   }
@@ -3375,8 +3415,23 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
   Widget _playerSurface({required Widget body}) => AppScaffold(
     backgroundColor: Colors.black,
     body: Listener(
-      onPointerCancel: (_) {
+      // Slider may first accept a short movement on pointer up. Keep the
+      // interruption in force through the recognizers' release callbacks.
+      onPointerDown: (event) {
+        if (_gesturePointer != null) return;
+        _gesturePointer = event.pointer;
+        _interruptedGesture = false;
+      },
+      onPointerUp: (event) {
+        if (_gesturePointer == event.pointer) _gesturePointer = null;
+      },
+      onPointerCancel: (event) {
+        if (_gesturePointer == event.pointer) {
+          _gesturePointer = null;
+          _interruptedGesture = true;
+        }
         _cancelHorizontalDrag();
+        _sliderPointerValue = null;
         if (!_isSliderDragging || _pendingUserSeek == _seekGeneration) return;
         setState(() => _isSliderDragging = false);
         _startHideTimer();
@@ -3386,13 +3441,14 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
   );
 
   void _handleProgressChanged(double value) {
-    if (!_isSliderDragging || _sliderFollowsPointer) return;
+    if (!_isSliderDragging || _sliderPointerValue != null) return;
     setState(() => _sliderDragValue = value);
   }
 
   void _handleProgressChangeEnd(double value) {
     if (!_isSliderDragging) return;
-    if (!_sliderFollowsPointer) _sliderDragValue = value;
+    _sliderDragValue = _sliderPointerValue ?? value;
+    _sliderPointerValue = null;
     unawaited(_seekFromUser(Duration(milliseconds: _sliderDragValue.round())));
   }
 
@@ -3470,7 +3526,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
   }
 
   void _onHorizontalDragStart(DragStartDetails details) {
-    if (_isDesktopMode) return;
+    if (_isDesktopMode || _interruptedGesture) return;
     if (!widget.canControlPlayback || widget.isLive) return;
     _seekGeneration++;
     _seekTarget = null;
@@ -5545,7 +5601,7 @@ class _TimelinePreview extends StatefulWidget {
   final Duration target;
   final bool visible;
   final bool showPreview;
-  final ValueChanged<double> onPointerDrag;
+  final ValueChanged<double?> onPointerDrag;
   final FocusOnKeyEventCallback onKeyEvent;
   final Widget child;
 
@@ -5567,7 +5623,9 @@ class _TimelinePreviewState extends State<_TimelinePreview> {
   }
 
   void _releasePointer(PointerEvent event) {
-    if (_dragPointer == event.pointer) _dragPointer = null;
+    if (_dragPointer != event.pointer) return;
+    _dragPointer = null;
+    if (_pointer != null) setState(() => _pointer = null);
   }
 
   @override
@@ -5590,7 +5648,12 @@ class _TimelinePreviewState extends State<_TimelinePreview> {
     final active = widget.dragging || _pointer != null || _focused;
     return MouseRegion(
       onHover: widget.canSeek
-          ? (event) => setState(() => _pointer = event.localPosition.dx)
+          ? (event) {
+              if (_dragPointer == null &&
+                  event.kind != PointerDeviceKind.touch) {
+                setState(() => _pointer = event.localPosition.dx);
+              }
+            }
           : null,
       onExit: (_) {
         if (_pointer != null) setState(() => _pointer = null);
@@ -5633,7 +5696,12 @@ class _TimelinePreviewState extends State<_TimelinePreview> {
                   // drag threshold is crossed. Use the actual track position,
                   // leaving gesture recognition and release with Slider.
                   child: Listener(
-                    onPointerDown: (event) => _dragPointer ??= event.pointer,
+                    onPointerDown: (event) {
+                      if (_dragPointer != null) return;
+                      _dragPointer = event.pointer;
+                      widget.onPointerDrag(null);
+                      if (_pointer != null) setState(() => _pointer = null);
+                    },
                     onPointerMove: (event) {
                       if (event.pointer == _dragPointer && widget.canSeek) {
                         widget.onPointerDrag(

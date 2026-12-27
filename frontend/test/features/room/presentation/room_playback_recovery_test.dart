@@ -29,6 +29,7 @@ import 'package:synctv_app/features/room/application/room_realtime_engine.dart';
 import 'package:synctv_app/features/room/application/room_realtime_protocol.dart';
 import 'package:synctv_app/features/room/application/room_session_gateway.dart';
 import 'package:synctv_app/features/room/application/subtitle_source.dart';
+import 'package:synctv_app/features/room/data/protobuf_room_realtime_protocol.dart';
 import 'package:synctv_app/features/room/domain/playback_mode_config.dart';
 import 'package:synctv_app/features/room/domain/room_realtime.dart';
 import 'package:synctv_app/features/room/presentation/room_screen.dart';
@@ -37,6 +38,7 @@ import 'package:synctv_app/features/room/presentation/widgets/playback_empty_sta
 import 'package:synctv_app/features/server_settings/application/server_connection_gateway.dart';
 import 'package:synctv_app/features/voice/application/voice_chat_session.dart';
 import 'package:synctv_app/l10n/l10n.dart';
+import 'package:synctv_app/src/generated/proto/client.pb.dart' as pb;
 import 'package:synctv_app/src/generated/proto/common.pbenum.dart' as common;
 import 'package:synctv_app/theme/app_theme.dart';
 import 'package:video_player_platform_interface/video_player_platform_interface.dart'
@@ -54,7 +56,12 @@ void main() {
     await t.pump();
   }
 
-  Future<void> open(WidgetTester t, _Room f, {bool play = false}) async {
+  Future<void> open(
+    WidgetTester t,
+    _Room f, {
+    bool play = false,
+    String episode = 'one',
+  }) async {
     t.view.devicePixelRatio = 1;
     t.view.physicalSize = const Size(568, 320);
     t.view.padding = const FakeViewPadding(left: 42, right: 35, bottom: 18);
@@ -65,7 +72,7 @@ void main() {
     });
     await t.pumpWidget(await f.app());
     await step(t);
-    f.status('one', play: play);
+    f.status(episode, play: play);
     await step(t);
     if (f.signed) {
       // The web runtime may still be waiting on its same-origin lookup.
@@ -74,6 +81,67 @@ void main() {
       await step(t);
     }
     expect(f.video.current, 1);
+  }
+
+  for (final change in ['legacy', 'media', 'target', 'mode', 'time']) {
+    testWidgets('gesture source on a shared URL changes with $change', (
+      t,
+    ) async {
+      final room = _Room()
+        ..withChat = true
+        ..sharedUrl = true;
+      final id = change == 'legacy' ? 'one' : 'med_one';
+      await open(t, room, episode: id);
+      room.video.ready();
+      await step(t);
+      final slider = find.byKey(const Key('playback_progress_slider'));
+      expect(t.widget<CustomVideoPlayer>(player).canControlPlayback, isTrue);
+      final track = t.getRect(slider);
+      final finger = await t.startGesture(
+        track.centerLeft + const Offset(48, 0),
+      );
+      await step(t);
+      await finger.moveTo(track.center);
+      await step(t);
+      final preview = t.widget<Slider>(
+        find.descendant(of: slider, matching: find.byType(Slider)),
+      );
+      expect(preview.value, closeTo(900000, 1));
+      expect(room.video.positions[1], const Duration(milliseconds: 45300));
+      room.status(
+        switch (change) {
+          'legacy' => 'two',
+          'media' => 'med_two',
+          _ => id,
+        },
+        time: 310,
+        targetHash: change == 'target' ? 'second' : '',
+        mode: change == 'mode' ? 'backup' : '',
+      );
+      await step(t);
+      expect(room.video.current, 1);
+      expect(room.video.positions[1], const Duration(seconds: 310));
+      await finger.up();
+      await step(t);
+      final sent = room.commands
+          .map(pb.ClientMessage.fromBuffer)
+          .where((m) => m.hasPlaybackStateUpdate())
+          .map((m) => m.playbackStateUpdate);
+      if (change == 'time') {
+        expect(sent.single.expectedMediaId, id);
+        expect(sent.single.position, closeTo(900, .01));
+        expect(sent.single.playing, isFalse);
+        expect(
+          sent.single.type,
+          pb.PlaybackUpdateType.PLAYBACK_UPDATE_TYPE_SEEK,
+        );
+      } else {
+        expect(sent, isEmpty);
+        expect(room.video.positions[1], const Duration(seconds: 310));
+      }
+      await t.pumpWidget(const SizedBox());
+      await step(t, 21000);
+    });
   }
 
   testWidgets(
@@ -515,7 +583,14 @@ class _Room
   bool get usesCompactApplicationSurface => false;
   @override
   bool get isConnected => true;
-  void status(String episode, {bool play = false, double time = 45.3}) {
+  bool sharedUrl = false;
+  void status(
+    String episode, {
+    bool play = false,
+    double time = 45.3,
+    String targetHash = '',
+    String mode = '',
+  }) {
     final url = signed
         ? '${Uri.base.origin}/api/playback-providers/room_x/alist/$episode/files/direct/0'
               '?sig=fixture&uid=viewer&exp=4102444800'
@@ -523,9 +598,9 @@ class _Room
     final entry = RoomMediaEntry(
       id: episode,
       name: 'Episode $episode',
-      url: url,
+      url: sharedUrl ? 'https://video.test/shared.mp4' : url,
       type: 'mp4',
-      selectedPlaybackMode: offerSwarm ? 'direct' : '',
+      selectedPlaybackMode: offerSwarm ? 'direct' : mode,
       playbackModes: [
         if (offerSwarm)
           SyncTvPlaybackModeOption(
@@ -546,6 +621,7 @@ class _Room
     final next = SyncTvPlaybackStatus(
       entry: entry,
       playingMediaId: episode,
+      targetHash: targetHash,
       version: ++version,
       generatedAtMillis: DateTime.now().millisecondsSinceEpoch,
       isPlaying: play,
@@ -633,7 +709,9 @@ class _Room
         RoomManagementGateway: _Manager(withChat),
         MediaLibraryGateway: _Library(),
         RoomSessionGateway: this,
-        RoomRealtimeProtocol: this,
+        RoomRealtimeProtocol: sharedUrl
+            ? const ProtobufRoomRealtimeProtocol()
+            : this,
         RoomRealtimeEngineFactory: this,
         ResourceUrlResolver: this,
         PictureInPictureController: this,
@@ -661,6 +739,9 @@ class _Room
             roomName: 'Screening',
             myPermissions: withChat
                 ? RoomEffectivePermissions.viewChatHistory |
+                      (sharedUrl
+                          ? RoomEffectivePermissions.controlPlaybackState
+                          : 0) |
                       RoomEffectivePermissions.browseLibrary
                 : 0,
             onlineMemberCount: 3,
@@ -680,6 +761,20 @@ class _Empty {
 
 class _Chat extends _Empty implements RoomChatGateway {
   final read = <String>[];
+
+  @override
+  Future<List<RoomChatMessageInfo>> getPlaybackMessages(
+    String roomId, {
+    String playbackMediaId = '',
+    String playbackPlaylistId = '',
+    List<int> playbackTarget = const [],
+    double positionSeconds = 0,
+    double beforeSeconds = 30,
+    double afterSeconds = 30,
+    int limit = 50,
+    bool includeDeleted = false,
+    List<pb.ChatMessageType> includeMessageTypes = const [],
+  }) async => const [];
 
   @override
   Future<ChatReadStateInfo> markRead(String roomId, String messageId) async {

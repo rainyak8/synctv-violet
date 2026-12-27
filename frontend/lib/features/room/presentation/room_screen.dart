@@ -3059,6 +3059,25 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     );
   }
 
+  // A controller can survive a room source change when the URL is reused.
+  // Compare the command target independently of local subtitle selection.
+  ValueGetter<bool> get _playbackSourceGuard {
+    final status = _currentStatus;
+    final controller = _videoPlayerController;
+    return () {
+      final current = _currentStatus;
+      return mounted &&
+          identical(controller, _videoPlayerController) &&
+          (identical(status, current) ||
+              (status != null &&
+                  current != null &&
+                  status.hasSamePlaybackSource(current) &&
+                  status.entry?.id == current.entry?.id &&
+                  status.entry?.playbackAttachmentIdentity ==
+                      current.entry?.playbackAttachmentIdentity));
+    };
+  }
+
   void _handleUserSeek(Duration position) {
     if (_isCurrentPlaybackLive) return;
     _seekAlignment.cancel();
@@ -4564,6 +4583,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       isLive: _isCurrentPlaybackLive,
       liveStartedAt: _currentStatus?.entry?.liveStartedAt,
       canControlPlayback: _canControlPlaybackState,
+      isPlaybackSourceCurrent: _playbackSourceGuard,
       isPlaybackExpectedToBePlaying: () => _currentStatus?.isPlaying == true,
       onPlaybackStateChanged: _canControlPlaybackState
           ? _handleUserPlaybackStateChanged
@@ -4693,6 +4713,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
                         onFreeModeChanged: (enabled) =>
                             unawaited(_setFreeModeEnabled(enabled)),
                         canControlPlayback: _canControlPlaybackState,
+                        isPlaybackSourceCurrent: _playbackSourceGuard,
                         isPlaybackExpectedToBePlaying: () =>
                             _currentStatus?.isPlaying == true,
                         onUserPlaybackStateChanged: _canControlPlaybackState
@@ -5340,6 +5361,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
               onFreeModeChanged: (enabled) =>
                   unawaited(_setFreeModeEnabled(enabled)),
               canControlPlayback: _canControlPlaybackState,
+              isPlaybackSourceCurrent: _playbackSourceGuard,
               isPlaybackExpectedToBePlaying: () =>
                   _currentStatus?.isPlaying == true,
               onUserPlaybackStateChanged: _canControlPlaybackState

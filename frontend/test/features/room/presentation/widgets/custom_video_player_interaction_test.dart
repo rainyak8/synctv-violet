@@ -1935,6 +1935,274 @@ void main() {
       expect(time.overlaps(action), isFalse);
     });
 
+    for (final cancel in [false, true]) {
+      testWidgets('gesture hover clears the old marker, cancel=$cancel', (
+        tester,
+      ) async {
+        final reports = <Duration>[];
+        final controller = await mount(
+          tester,
+          size: const Size(1200, 700),
+          playing: false,
+          onSeek: reports.add,
+        );
+        final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await mouse.addPointer(location: const Offset(200, 200));
+        addTearDown(mouse.removePointer);
+        final rail = tester.getRect(track);
+        Offset at(double x) =>
+            Offset(rail.left + 12 + x * (rail.width - 24), rail.center.dy);
+        final preview = find.byKey(const Key('playback_time_preview'));
+        await mouse.moveTo(at(.25));
+        await tester.pump();
+        expect(preview, findsOneWidget);
+        await mouse.down(at(.25));
+        await tester.pump();
+        await mouse.moveTo(at(.75));
+        await tester.pump();
+        expect(reports, isEmpty);
+        if (cancel) {
+          await mouse.cancel();
+        } else {
+          await mouse.up();
+        }
+        await tester.pump();
+        expect(preview, findsNothing);
+        expect(reports, cancel ? <Duration>[] : [const Duration(minutes: 90)]);
+        expect(controller.seekPositions, reports);
+        await mouse.moveTo(at(.5));
+        await tester.pump();
+        expect(
+          find.descendant(of: preview, matching: find.text('01:00:00')),
+          findsOneWidget,
+        );
+      });
+    }
+
+    for (final picture in [false, true]) {
+      testWidgets('gesture interrupted by rotation, picture=$picture', (
+        tester,
+      ) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(390, 844);
+        addTearDown(tester.view.reset);
+        final reports = <Duration>[];
+        final controller = await mount(
+          tester,
+          size: const Size(390, 844),
+          playing: false,
+          onSeek: reports.add,
+        );
+        final before = controller.value.position;
+        expect(
+          MediaQuery.orientationOf(tester.element(track)),
+          Orientation.portrait,
+        );
+        final start = picture ? const Offset(72, 330) : tester.getCenter(track);
+        final finger = await tester.startGesture(start);
+        await tester.pump();
+        await finger.moveBy(const Offset(38, 0));
+        await tester.pump();
+        await finger.moveBy(const Offset(80, 0));
+        await tester.pump();
+        expect(slider(tester).value, isNot(before.inMilliseconds));
+        tester.view.physicalSize = const Size(844, 390);
+        await tester.binding.setSurfaceSize(const Size(844, 390));
+        await tester.pump();
+        expect(
+          MediaQuery.orientationOf(tester.element(track)),
+          Orientation.landscape,
+        );
+        await finger.up();
+        await tester.pump();
+        expect(controller.seekPositions, isEmpty);
+        expect(reports, isEmpty);
+        expect(slider(tester).value, before.inMilliseconds);
+        await tester.tapAt(tester.getCenter(track));
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(reports, [const Duration(hours: 1)]);
+      });
+    }
+
+    for (final picture in [false, true]) {
+      testWidgets('gesture interrupted before recognition, picture=$picture', (
+        tester,
+      ) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(390, 844);
+        addTearDown(tester.view.reset);
+        final reports = <Duration>[];
+        final controller = await mount(
+          tester,
+          size: const Size(390, 844),
+          playing: false,
+          onSeek: reports.add,
+        );
+        final finger = await tester.startGesture(
+          picture ? const Offset(72, 330) : tester.getCenter(track),
+        );
+        await tester.pump();
+        await finger.moveBy(const Offset(12, 0));
+        await tester.pump();
+        tester.view.physicalSize = const Size(844, 390);
+        await tester.binding.setSurfaceSize(const Size(844, 390));
+        await tester.pump();
+        if (picture) {
+          await finger.moveBy(const Offset(60, 0));
+          await tester.pump();
+          await finger.moveBy(const Offset(60, 0));
+          await tester.pump();
+        }
+        await finger.up();
+        await tester.pump(const Duration(milliseconds: 120));
+        expect(controller.seekPositions, isEmpty);
+        expect(reports, isEmpty);
+        await tester.tapAt(tester.getCenter(track));
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(reports, [const Duration(hours: 1)]);
+      });
+    }
+
+    for (final rotate in [false, true]) {
+      testWidgets(
+        'gesture interrupted keeps keyboard and semantics, rotate=$rotate',
+        (tester) async {
+          tester.view.devicePixelRatio = 1;
+          tester.view.physicalSize = const Size(390, 844);
+          addTearDown(tester.view.reset);
+          final reports = <Duration>[];
+          final controller = await mount(
+            tester,
+            size: const Size(390, 844),
+            playing: false,
+            onSeek: reports.add,
+          );
+          final start = controller.value.position;
+          final focus = Focus.of(tester.element(track))..requestFocus();
+          await tester.pump();
+          final finger = await tester.startGesture(tester.getCenter(track));
+          await finger.moveBy(const Offset(55, 0));
+          await tester.pump();
+          if (rotate) {
+            tester.view.physicalSize = const Size(844, 390);
+            await tester.binding.setSurfaceSize(const Size(844, 390));
+            await tester.pump();
+            await finger.moveBy(const Offset(28, 0));
+            await finger.up();
+          } else {
+            await finger.cancel();
+          }
+          await tester.pump();
+          expect(reports, isEmpty);
+          expect(focus.hasPrimaryFocus, isTrue);
+          final action = find.semantics.byLabel('Playback progress');
+          await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+          await tester.pump();
+          tester.semantics.increase(action);
+          await tester.pump();
+          tester.semantics.decrease(action);
+          await tester.pump();
+          await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+          await tester.pump();
+          expect(reports, [
+            start + const Duration(seconds: 5),
+            start + const Duration(seconds: 10),
+            start + const Duration(seconds: 5),
+            start,
+          ]);
+          expect(controller.seekPositions, reports);
+          expect(slider(tester).value, start.inMilliseconds);
+        },
+      );
+    }
+
+    testWidgets('gesture survives late completion after the next press', (
+      tester,
+    ) async {
+      final reports = <Duration>[];
+      final controller = await mount(
+        tester,
+        size: const Size(390, 844),
+        playing: false,
+        onSeek: reports.add,
+      );
+      final gate = controller.pendingSeek = Completer<void>();
+      final center = tester.getCenter(track);
+      final first = await tester.startGesture(center, pointer: 11);
+      await first.moveBy(const Offset(80, 0));
+      await first.up();
+      await tester.pump();
+      expect(controller.seekPositions, hasLength(1));
+      expect(reports, isEmpty);
+      final next = await tester.startGesture(center, pointer: 11);
+      await next.moveBy(const Offset(-65, 0));
+      await tester.pump();
+      final target = slider(tester).value;
+      expect(target, lessThan(3600000));
+      gate.complete();
+      await tester.pump();
+      expect(reports, isEmpty);
+      expect(slider(tester).value, target);
+      await next.up();
+      await tester.pump();
+      expect(reports, [Duration(milliseconds: target.round())]);
+      expect(controller.seekPositions, hasLength(2));
+      expect(controller.seekPositions.last, reports.single);
+    });
+
+    testWidgets('gesture survives rotation once the seek is committed', (
+      tester,
+    ) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 844);
+      addTearDown(tester.view.reset);
+      final reports = <Duration>[];
+      final controller = await mount(
+        tester,
+        size: const Size(390, 844),
+        playing: false,
+        onSeek: reports.add,
+      );
+      final gate = controller.pendingSeek = Completer<void>();
+      await tester.tapAt(tester.getCenter(track));
+      await tester.pump();
+      expect(controller.seekPositions, [const Duration(hours: 1)]);
+      expect(reports, isEmpty);
+      tester.view.physicalSize = const Size(844, 390);
+      await tester.binding.setSurfaceSize(const Size(844, 390));
+      await tester.pump();
+      gate.complete();
+      await tester.pump();
+      expect(reports, controller.seekPositions);
+      expect(slider(tester).value, 3600000);
+    });
+
+    testWidgets('gesture survives a resize in the same orientation', (
+      tester,
+    ) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 844);
+      addTearDown(tester.view.reset);
+      final reports = <Duration>[];
+      await mount(
+        tester,
+        size: const Size(390, 844),
+        playing: false,
+        onSeek: reports.add,
+      );
+      final finger = await tester.startGesture(tester.getCenter(track));
+      await tester.pump();
+      await finger.moveBy(const Offset(70, 0));
+      await tester.pump();
+      final target = slider(tester).value;
+      tester.view.physicalSize = const Size(390, 640);
+      await tester.binding.setSurfaceSize(const Size(390, 640));
+      await tester.pump();
+      await finger.up();
+      await tester.pump();
+      expect(reports, [Duration(milliseconds: target.round())]);
+    });
+
     testWidgets('hover previews a clamped time without seeking', (
       tester,
     ) async {
@@ -2132,6 +2400,36 @@ void main() {
     });
 
     for (final direction in TextDirection.values) {
+      testWidgets('gesture survives quick small moves in $direction', (
+        tester,
+      ) async {
+        final reports = <Duration>[];
+        await mount(
+          tester,
+          direction: direction,
+          onSeek: reports.add,
+          playing: false,
+        );
+        final r = tester.getRect(track);
+        for (final wait in [0, 180]) {
+          final touch = await tester.startGesture(r.center);
+          await tester.pump(Duration(milliseconds: wait));
+          await touch.moveBy(const Offset(12, 0));
+          await tester.pump(const Duration(milliseconds: 10));
+          expect(reports.length, wait == 0 ? 0 : 1);
+          await touch.up();
+          await tester.pump();
+        }
+        final expected =
+            (.5 +
+                (direction == TextDirection.ltr ? 12 : -12) / (r.width - 24)) *
+            7200000;
+        expect(reports, hasLength(2));
+        for (final value in reports) {
+          expect(value.inMilliseconds, closeTo(expected, 1));
+        }
+      });
+
       testWidgets(
         'a held rail follows the finger through release in $direction',
         (tester) async {
