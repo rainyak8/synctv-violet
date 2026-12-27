@@ -28,7 +28,8 @@ Future<StillPixels?> decodeVideoStill(
     ..muted = true
     ..playsInline = true;
   final result = Completer<StillPixels?>();
-  var triedLaterFrame = false;
+  double? firstBlack;
+  var triedMiddle = false;
   final listeners = <StreamSubscription<web.Event>>[];
   void finish([StillPixels? pixels]) {
     if (!result.isCompleted) result.complete(pixels);
@@ -57,18 +58,35 @@ Future<StillPixels?> decodeVideoStill(
       if (!isBlackVideoStill(rgba)) {
         return finish((rgba: rgba, width: width, height: height));
       }
-      // A black opening gets just one more seek inside the same local blob,
-      // within the original deadline. Keep clear of the incomplete last GOP.
+      // Stay inside the already buffered local blob and retain the
+      // original deadline. Leave room for an incomplete final GOP.
       final buffered = video.buffered;
       final current = video.currentTime;
-      if (!triedLaterFrame &&
-          buffered.length > 0 &&
-          current >= buffered.start(0)) {
-        final next = math.min(current + 3, buffered.end(0) - 0.25);
-        if (next > current + 0.25) {
-          triedLaterFrame = true;
-          video.currentTime = next;
-          return;
+      if (buffered.length > 0 && current >= buffered.start(0)) {
+        final start = buffered.start(0);
+        final last = buffered.end(0) - 0.25;
+        if (firstBlack == null) {
+          firstBlack = current;
+          final next = math.min(current + 3, last);
+          if (next > current + 0.25) {
+            video.currentTime = next;
+            return;
+          }
+        }
+        if (!triedMiddle && last - start > 0.5) {
+          triedMiddle = true;
+          // A black tail needs an earlier point. A longer black intro
+          // benefits from looking in the latter half of this same range.
+          final fraction = firstBlack! < (start + last) / 2 ? 0.6 : 0.4;
+          final middle = start + (last - start) * fraction;
+          final next = middle.clamp(current - 8, current + 8).toDouble();
+          if (next >= start &&
+              next <= last &&
+              (current - next).abs() > 0.25 &&
+              (firstBlack! - next).abs() > 0.25) {
+            video.currentTime = next;
+            return;
+          }
         }
       }
       onUnusableSample?.call();
