@@ -8,7 +8,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {gzipSync} from 'node:zlib';
 import {readIndex, mediaWindow, subtitleCues, earlierText} from './index.mjs';
 import {mux, subtitleAnchor} from './mux.mjs';
-import {movieDemuxer, isMp4, renditions, renditionSize, probeMovie, convertSegment} from './fallback.mjs';
+import {movieDemuxer, isMp4, renditions, compatibilityLevel, renditionSize, probeMovie, convertSegment} from './fallback.mjs';
 
 const MiB = 1024 * 1024;
 const prefix = '/api/violet-mkv/v1/';
@@ -265,8 +265,10 @@ function master(index, link, external) {
     const lang = new Map([['eng','en'],['zho','zh'],['chi','zh']]).get(sub.lang) || sub.lang;
     lines.push(`#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="text",NAME="${lang} ${sub.track}",LANGUAGE="${lang}",DEFAULT=${sub===preferred?'YES':'NO'},AUTOSELECT=YES,URI="${link('cc-'+sub.track+'.m3u8')}"`);
   }
-  const bandwidth=index.bandwidth ?? Math.ceil(Math.max(...index.segments.map(s=>8*(s.hi-s.lo)/(s.end-s.start))));
-  lines.push('#EXT-X-STREAM-INF:BANDWIDTH='+bandwidth+(subs.length?',SUBTITLES="text"':''), link('video.m3u8'));
+  const level=compatibilityLevel(index);
+  const bandwidth=level?.bandwidth ?? index.bandwidth ?? Math.ceil(Math.max(...index.segments.map(s=>8*(s.hi-s.lo)/(s.end-s.start))));
+  const resolution=level?',RESOLUTION='+renditionSize(index,level).join('x'):'';
+  lines.push('#EXT-X-STREAM-INF:BANDWIDTH='+bandwidth+resolution+(subs.length?',SUBTITLES="text"':''), link('video.m3u8'));
   return lines.join('\n')+'\n';
 }
 
@@ -399,29 +401,29 @@ export function createHandler(origin, report=()=>{}, {
     };
     const read=(a,b,signal)=>readParts([a,b],signal);
     const file={size:auth.size,block:read};
-    if (variant) {
-      file.rendition=true;
-      file.headSize=Math.min(rangeBytes,128*1024,auth.size);
-      file.block=(a,b,signal)=>readParts([a,b],signal,false,true);
-    }
-    // Scaled versions have a shared, AAC-aligned time grid. Their index
-    // must stay separate from the original keyframe-based MKV timeline.
-    const index=await indexes.get(variant?key+':quality':key,client.signal,shared=>metadata(shared,async signal=>{
-      if (variant) {
-        const head=await read(0,file.headSize,signal);
-        const demuxer=mode==='direct'?(isMp4(head)?'mov':null):movieDemuxer(head,false);
+    const scaledFile={size:auth.size,rendition:true,headSize:Math.min(rangeBytes,128*1024,auth.size),
+      block:(a,b,signal)=>readParts([a,b],signal,false,true)};
+    const weight=ix=>(ix.header?.length??0)+256*((ix.cues?.length??0)+(ix.subtitleOffsets?.length??0)+ix.segments.length+1);
+    // A Matroska fallback and explicit quality requests share the same
+    // probe and timeline. Keep the AVC copy index independent. Probes can
+    // decode full-size frames, so take the same single slot as an encode.
+    const probeScaled=(signal,knownFormat)=>indexes.get(key+':quality',signal,async shared=>{
+      let demuxer=knownFormat;
+      if (!demuxer) {
+        const head=await read(0,scaledFile.headSize,AbortSignal.any([shared,AbortSignal.timeout(probeMs)]));
+        demuxer=mode==='direct'?(isMp4(head)?'mov':null):movieDemuxer(head,false);
         requireThat(demuxer,422,'unsupported rendition container');
-        // An input probe can also decode full-resolution frames. Share
-        // the existing transcode budget across probes and both qualities.
-        return encode(signal,job=>probeMovie(file,job,demuxer));
       }
+      return encode(shared,job=>probeMovie(scaledFile,job,demuxer));
+    },weight);
+    const index=variant?await probeScaled(client.signal):await indexes.get(key,client.signal,shared=>metadata(shared,async signal=>{
       // Reuse the Matroska index prefix or the first compatibility block.
       // The signed alias alone never selects an FFmpeg input demuxer.
       const prefixBytes=legacyVideo && auth.data[0]!==0x1a ? Math.min(rangeBytes,512*1024) : 65536;
       const head=await read(0,Math.min(auth.size,prefixBytes),signal);
       const demuxer=movieDemuxer(head,legacyVideo);
       requireThat(demuxer,422,'unsupported movie container');
-      if (demuxer!=='matroska') return probeMovie(file,signal,demuxer);
+      if (demuxer!=='matroska') return encode(signal,job=>probeMovie(file,job,demuxer));
       let readError;
       try {
         const ix=await readIndex(async (a,b)=>{
@@ -434,9 +436,9 @@ export function createHandler(origin, report=()=>{}, {
         // Never retry an authorization, transport or version check as a codec
         // problem. Only media parsing and unsupported timeline errors qualify.
         if (readError || signal.aborted) throw err;
-        return probeMovie(file,signal,demuxer);
+        return probeScaled(signal,demuxer);
       }
-    }),ix=>(ix.header?.length??0)+256*((ix.cues?.length??0)+(ix.subtitleOffsets?.length??0)+ix.segments.length+1));
+    }),weight);
     const link=child=>prefix+child+source;
     const send=(type,body)=>{
       // Each VOD playlist repeats the same signed path hundreds of times.
@@ -453,20 +455,22 @@ export function createHandler(origin, report=()=>{}, {
     };
     if (name==='master.m3u8'||name==='external.m3u8') return send(playlist,master(index,link,name==='external.m3u8'));
     if (name==='adaptive.m3u8') return send(playlist,adaptive(index,link));
-    const rendition=variant?renditions.find(item=>name.startsWith(item.name)):undefined;
+    const rendition=variant?renditions.find(item=>name.startsWith(item.name)):compatibilityLevel(index);
     requireThat(!variant || rendition,404,'unknown rendition');
     const track=Number(/^(?:cc|s)-(\d+)/.exec(name)?.[1]||0);
     if (name.startsWith('cc-')||name.startsWith('s-')) {
       requireThat(index.subtitles.some(s=>s.track===track),404,'unknown subtitle');
     }
-    if (name.endsWith('.m3u8')) return send(playlist,list(index,link,track,rendition?.name));
+    if (name.endsWith('.m3u8')) return send(playlist,list(index,link,track,variant?rendition.name:'v'));
     const n=Number(/-(\d+)\./.exec(name)?.[1]);
     const span=index.segments[n];
     requireThat(span,404,'unknown segment');
     if (index.compat) {
       const body=await results.get(key+':'+(rendition?.name??'compat')+':'+n,client.signal,shared=>encode(shared,async signal=>{
-        const ts=await convertSegment(file,index,span,signal,rendition);
-        report({n,start:span.start,end:span.end,bytes:ts.length,compat:true,rendition:rendition?.name});
+        const startedAt=Date.now();
+        const ts=await convertSegment(rendition?scaledFile:file,index,span,signal,rendition);
+        report({n,start:span.start,end:span.end,bytes:ts.length,compat:true,rendition:rendition?.name,
+          large:!!compatibilityLevel(index),elapsed:Date.now()-startedAt});
         return ts;
       }));
       return send('video/mp2t',body);
@@ -545,6 +549,7 @@ export function createHandler(origin, report=()=>{}, {
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
   const handler=createHandler(process.env.SYNCTV_ORIGIN, event=>{
     if (event.status) console.error('MKV request failed',event.status);
+    if (event.large) console.info('MKV scaled',event.rendition,event.elapsed,'ms',event.bytes,'bytes');
   },{preload:true,windows:process.env.VIOLET_MKV_WINDOWS!=='0'});
   http.createServer(handler).listen(Number(process.env.PORT || 8097),process.env.BIND || '127.0.0.1');
 }

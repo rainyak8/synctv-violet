@@ -28,6 +28,14 @@ export const renditions=[
   {name:'hd',width:1280,height:720,video:1350,peak:1700,audio:128,bandwidth:2200000},
 ];
 
+// Only the Matroska fallback actually decodes and re-encodes every frame.
+// A UHD AVC copy with a usable index never enters this path.
+export function compatibilityLevel(info) {
+  if (info.compat && info.demuxer==='matroska' && info.width*info.height>1920*1080) {
+    return renditions.find(level=>level.name==='hd');
+  }
+}
+
 // Use the same even pixel dimensions in the master and encoder on all
 // FFmpeg versions. Preserve display aspect via the scale filter's SAR.
 export function renditionSize(info,level) {
@@ -84,7 +92,7 @@ function openingBoundary(head,size) {
   }
 }
 
-async function fromFile(file,demuxer,signal,probe,args,seek=false) {
+async function fromFile(file,demuxer,signal,probe,args,seek=false,largeVideo=false) {
   const mime=mediaTypes.get(demuxer);
   if (!mime) throw Error('unsupported movie container');
   const path = '/'+randomBytes(24).toString('hex');
@@ -180,7 +188,8 @@ async function fromFile(file,demuxer,signal,probe,args,seek=false) {
       ...(file.rendition?['-max_pixels',String(maxRenditionPixels)]:[]),
       ...(demuxer==='mov'?['-enable_drefs','0','-use_absolute_path','0','-ignore_chapters','1']:[]),
       '-probesize',demuxer==='mov'?'262144':'2097152',
-      '-analyzeduration',demuxer==='mov'?'500000':'2000000','-threads','1','-i',url];
+      '-analyzeduration',demuxer==='mov'?'500000':'2000000',
+      '-threads',largeVideo?'2':'1',...(largeVideo?['-sn','-dn']:[]),'-i',url];
     const child=spawn(probe?'ffprobe':'ffmpeg',args(input),{
       windowsHide:true,stdio:['ignore','pipe','ignore'],signal,killSignal:'SIGKILL',
       env:{PATH:process.env.PATH, LC_ALL:'C'}
@@ -239,6 +248,7 @@ export async function probeMovie(file,signal,demuxer) {
 }
 
 export async function convertSegment(file,info,span,signal,rendition) {
+  const largeVideo=!!rendition && !!compatibilityLevel(info);
   const start=span.start, duration=span.end-start;
   const first=Math.ceil(start/frame-1e-8), limit=Math.ceil(span.end/frame-1e-8);
   const count=(limit-first+2)*1024;
@@ -247,7 +257,7 @@ export async function convertSegment(file,info,span,signal,rendition) {
     'scale='+renditionSize(info,rendition).join(':')+':flags=fast_bilinear':
     'pad=ceil(iw/2)*2:ceil(ih/2)*2';
   const videoOptions=rendition?
-    ['-preset','veryfast','-x264-params','fps='+info.rate,
+    ['-preset',largeVideo?'ultrafast':'veryfast','-x264-params','fps='+info.rate,
       '-b:v',rendition.video+'k','-maxrate',rendition.peak+'k','-bufsize',rendition.peak+'k']:
     ['-preset','veryfast','-crf','18'];
   const data=await fromFile(file,info.demuxer,signal,false,input=>[
@@ -263,6 +273,6 @@ export async function convertSegment(file,info,span,signal,rendition) {
     '-mpegts_start_pid','256','-muxdelay','0','-mpegts_copyts','1',
     '-output_ts_offset',(1+start).toFixed(6),'-avoid_negative_ts','disabled',
     '-f','mpegts','pipe:1'
-  ],start>0);
+  ],start>0,largeVideo);
   return audio?trimPreroll(data,90000+first*1920,90000+limit*1920):data;
 }

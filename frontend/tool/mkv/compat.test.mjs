@@ -10,7 +10,7 @@ import {join} from 'node:path';
 import test from 'node:test';
 import {readIndex} from './index.mjs';
 import {createHandler} from './service.mjs';
-import {movieDemuxer} from './fallback.mjs';
+import {movieDemuxer,compatibilityLevel} from './fallback.mjs';
 
 const enabled=process.env.MKV_COMPAT_TEST==='1' || !!process.env.MKV_FIXTURE;
 const path='/api/playback-providers/test/alist/v1/files/violet_mkv/0?sig=synthetic&uid=one&exp=2000000000';
@@ -200,6 +200,55 @@ test('legacy containers require explicit opt-in and exact binary headers',async 
       await response.body.cancel();
     }
   }
+});
+
+test('only oversized Matroska transcodes select the bounded HD level',()=>{
+  const movie={compat:true,demuxer:'matroska',width:3840,height:2160};
+  assert.equal(compatibilityLevel(movie).name,'hd');
+  for(const fields of [{compat:false},{demuxer:'mov'},{demuxer:'avi'},{width:1920,height:1080}]) {
+    assert.equal(compatibilityLevel({...movie,...fields}),undefined);
+  }
+});
+
+test('large HEVC fallback scales seek and opening segments and reauthorizes HD reuse',{skip:!enabled},async t=>{
+  if (!ff(['-encoders']).toString().includes(' libx265 ')) return t.skip('x265 unavailable');
+  const dir=await mkdtemp(join(tmpdir(),'violet-large-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const file=join(dir,'large.mkv');
+  ff(['-f','lavfi','-i','color=size=2048x1152:rate=8:duration=6',
+    '-f','lavfi','-i','sine=sample_rate=48000:duration=6','-c:v','libx265',
+    '-pix_fmt','yuv420p10le','-preset','ultrafast','-g','8','-threads:v','1',
+    '-x265-params','log-level=error:pools=1:frame-threads=1','-c:a','aac',file]);
+  const data=await readFile(file);
+  let access=true;
+  const origin=await listen(t,(req,res)=>{
+    assert.equal(req.url,path);
+    if (!access) return res.writeHead(403).end();
+    const [,a,b]=/^bytes=(\d+)-(\d+)$/.exec(req.headers.range).map(Number);
+    res.writeHead(206,{'Content-Range':`bytes ${a}-${b}/${data.length}`}).end(data.subarray(a,b+1));
+  });
+  const jobs=[];
+  const front=await listen(t,createHandler(origin,e=>{if(e.compat)jobs.push(e.rendition);}));
+  const get=name=>fetch(front+prefix+name+path);
+  for(const name of ['master.m3u8','external.m3u8']) {
+    const text=await (await get(name)).text();
+    assert(text.includes('BANDWIDTH=2200000,RESOLUTION=1280x720'));
+    assert(text.includes(prefix+'video.m3u8'+path));
+  }
+  const list=await (await get('video.m3u8')).text();
+  for(const [name,width,height] of [['v-1.ts',1280,720],['v-0.ts',1280,720],['hd-0.ts',1280,720],['smooth-0.ts',854,480]]) {
+    if (name.startsWith('v-')) assert(list.includes(prefix+name+path));
+    const response=await get(name);
+    assert.equal(response.status,200);
+    const input=Buffer.from(await response.arrayBuffer());
+    const {streams}=JSON.parse(execFileSync('ffprobe',['-v','error','-f','mpegts','-i','pipe:0',
+      '-show_entries','stream=codec_name,width,height','-of','json'],{input,windowsHide:true}));
+    assert.deepEqual(streams.map(s=>s.codec_name),['h264','aac']);
+    assert.deepEqual([streams[0].width,streams[0].height],[width,height]);
+  }
+  assert.deepEqual(jobs,['hd','hd','smooth']);
+  access=false;
+  for(const name of ['v-0.ts','hd-0.ts','smooth-0.ts']) assert.equal((await get(name)).status,403);
 });
 
 test('movie compatibility playback through the signed alias',{skip:!enabled},async t=>{
