@@ -4,6 +4,7 @@
 // FFmpeg gets a temporary loopback URL. All file reads still go through
 // the caller's signed Range API.
 import http from 'node:http';
+import {setTimeout as delay} from 'node:timers/promises';
 import {randomBytes} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
@@ -70,7 +71,20 @@ export function movieDemuxer(head,legacyVideo) {
   if (head.subarray(0,16).equals(asfHeader)) return 'asf';
 }
 
-async function fromFile(file,demuxer,signal,probe,args) {
+// A top-level MP4 box is only a hint for speculative reads. Never use
+// it to truncate a response, seek FFmpeg or select the input demuxer.
+function openingBoundary(head,size) {
+  for(let i=0; i+8<=head.length;) {
+    const n=head.readUInt32BE(i);
+    if (n<8 || n>size-i) break;
+    const type=head.readUInt32BE(i+4);
+    if (type===0x6d646174) return head.length; // mdat before moov
+    if (type===0x6d6f6f76) return Math.ceil((i+n)/MiB)*MiB;
+    i+=n;
+  }
+}
+
+async function fromFile(file,demuxer,signal,probe,args,seek=false) {
   const mime=mediaTypes.get(demuxer);
   if (!mime) throw Error('unsupported movie container');
   const path = '/'+randomBytes(24).toString('hex');
@@ -111,6 +125,12 @@ async function fromFile(file,demuxer,signal,probe,args) {
       if (file.rendition && a===0) {
         if (pos<file.headSize) b=file.headSize;
         else a=file.headSize;
+      } else if (file.rendition && demuxer==='mov' && pos===start &&
+          pos>=MiB && file.size-pos<=3*file.headSize) {
+        // A tiny trailing index can straddle the last MiB boundary.
+        // Use the same short end-of-file blocks on both sides of it.
+        a=Math.floor(pos/file.headSize)*file.headSize;
+        b=file.size;
       } else if (file.rendition && b===file.size) {
         a=Math.floor(pos/file.headSize)*file.headSize;
       }
@@ -123,18 +143,25 @@ async function fromFile(file,demuxer,signal,probe,args) {
       return {a,b,result};
     };
     try {
-      let next;
+      let next, boundary;
       for (let pos=start;pos<end && !res.destroyed;) {
         connection.throwIfAborted();
         const {a,b,result}=next??request(pos);
         // Keep at most two consecutive body windows in flight. A seek
         // cancels this connection's readers; other consumers keep theirs.
-        next=file.rendition && a>=MiB && b<end && budget>=MiB?request(b):undefined;
+        next=file.rendition && b!==boundary && a>=MiB && b<end && budget>=MiB?request(b):undefined;
         const data=await result;
         if (res.destroyed) break;
+        if (file.rendition && a===0 && start<file.headSize && (probe || seek)) {
+          boundary=demuxer==='mov'?openingBoundary(data,file.size):file.headSize;
+        }
         if (!res.write(data.subarray(pos-a,Math.min(b,end)-a))) {
           await once(res,'drain',{signal:connection});
         }
+        // During probing or a seek, FFmpeg often closes the opening
+        // connection as soon as the index arrives. Let that cancellation
+        // reach us before reserving another batch of signed reads.
+        if (b===boundary && b<end) await delay(48,undefined,{signal:connection});
         pos=b;
       }
       res.end();
@@ -236,6 +263,6 @@ export async function convertSegment(file,info,span,signal,rendition) {
     '-mpegts_start_pid','256','-muxdelay','0','-mpegts_copyts','1',
     '-output_ts_offset',(1+start).toFixed(6),'-avoid_negative_ts','disabled',
     '-f','mpegts','pipe:1'
-  ]);
+  ],start>0);
   return audio?trimPreroll(data,90000+first*1920,90000+limit*1920):data;
 }
