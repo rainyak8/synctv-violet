@@ -1,5 +1,19 @@
 # 网页播放器的本机对照测试
 
+## 冻结后恢复
+
+已有 Flutter Web 工具和本机依赖时，从仓库根目录运行以下命令。测试使用独立的 Web 入口和输出目录，不启动应用或连接房间。
+
+```sh
+cd frontend
+flutter build web --no-pub --release --no-web-resources-cdn --target tool/reader-bench/frozen_main.dart --output build/reader-freeze
+node tool/reader-bench/freeze.mjs
+```
+
+Chrome 在本机自制 MP4 上执行真实冻结和标签切换。用例检查常规切换、主动暂停、解冻后在后台播放和仍有定位请求时的恢复。若浏览器没有产生可信的冻结与解冻事件，测试会失败。正常切换和暂停不应触发补偿定位。
+
+## 片源与读取器对照
+
 在仓库根目录运行。需要 Node.js 22.4 以上版本、Chrome、支持 libx264 和 AAC 的 FFmpeg。测试 WebM 时还需要 libvpx-vp9 和 libopus。无需安装 npm 包。可用环境变量 `CHROME_EXECUTABLE` 和 `FFMPEG` 指定可执行文件。Windows 默认从标准安装目录启动 Chrome，其他系统默认使用 `google-chrome`。
 
 ```sh

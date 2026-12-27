@@ -138,12 +138,27 @@ export async function serve(options) {
       const path = req.url.split('?')[0];
       res.setHeader('Cache-Control', 'no-store');
       if (path === '/') {
+        if (options.freezeTest) {
+          res.setHeader('Content-Security-Policy', "connect-src 'self' blob:; font-src 'self' data:");
+        }
         return res.writeHead(200, { 'Content-Type': 'text/html' }).end(
           '<!doctype html><body><script src="/synctv_p2p_bridge.js"></script>' +
+          (options.freezeTest ? '<script src="/passkeys_bundle.js"></script>' : '') +
           '<script src="/violet_reader.js"></script></body>');
       }
       if (sources.has(path)) {
         return res.writeHead(200, { 'Content-Type': 'text/javascript' }).end(sources.get(path));
+      }
+      if (options.freezeTest &&
+          /^\/(?:passkeys_bundle\.js|flutter_bootstrap\.js|main\.dart\.js|canvaskit\/(?:chromium\/)?canvaskit\.(?:js|wasm))$/.test(path)) {
+        const mime = path.endsWith('.wasm') ? 'application/wasm' : 'text/javascript';
+        try {
+          const file = new URL('../../build/reader-freeze' + path, import.meta.url);
+          const bytes = readFileSync(file);
+          return res.writeHead(200, { 'Content-Type': mime }).end(bytes);
+        } catch {
+          return res.writeHead(404).end();
+        }
       }
       res.writeHead(404).end();
     });

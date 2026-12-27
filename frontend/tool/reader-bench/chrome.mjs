@@ -104,7 +104,22 @@ export async function launch(dir) {
       throw Error('Test page failed to load');
     }
 
-    return { evaluate, navigate, version, close };
+    // A lifecycle transition to active can still leave the document hidden.
+    // Keep another tab in front until the test explicitly returns.
+    async function background(ms) {
+      const peer = await call('Target.createTarget', { url: 'about:blank' });
+      if (ms) {
+        await call('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
+        await wait(ms);
+        await call('Page.setWebLifecycleState', { state: 'active' }, sessionId);
+      }
+      return async () => {
+        await call('Target.activateTarget', { targetId });
+        await call('Target.closeTarget', { targetId: peer.targetId });
+      };
+    }
+
+    return { evaluate, navigate, version, close, background };
   } catch (error) {
     await close();
     throw error;

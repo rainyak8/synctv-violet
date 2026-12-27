@@ -18,6 +18,8 @@ import 'web_video_playback_controller.dart';
 
 const bool usesPlatformWebVideoPlayerRuntime = true;
 
+enum _Thaw { frozen, resumed, hiddenPlay, waitingForIdle }
+
 // Only the bitrate-limited variants can afford a longer rewind window.
 // At the HD peak of 2.2 Mbps, 210 seconds holds at most ~58 MB of media.
 @visibleForTesting
@@ -140,6 +142,8 @@ class WebVideoPlayerRuntime
   int _mediaGeneration = 0;
   Timer? _initializationTimeoutTimer;
   Timer? _directMonitor;
+  _Thaw? _thaw;
+  Timer? _thawCheck;
   int _directProgress = 0;
   web.EventHandler? _onContextMenu;
   web.EventHandler? _onEnterPictureInPicture;
@@ -361,6 +365,7 @@ class WebVideoPlayerRuntime
           if (!_isCurrentMediaGeneration(generation) || abort.signal.aborted) {
             return;
           }
+          _clearThaw();
           final code = switch (reason.toDart) {
             'denied' || 'expired' => 'media_access_denied',
             'busy' => 'media_reader_busy',
@@ -448,6 +453,7 @@ class WebVideoPlayerRuntime
   }
 
   void _releaseReader({bool failed = false}) {
+    _clearThaw();
     final session = _reader;
     _reader = null;
     _nativeRetry = null;
@@ -1289,8 +1295,87 @@ class WebVideoPlayerRuntime
     }
   }
 
+  void _clearThaw() {
+    _thaw = null;
+    _thawCheck?.cancel();
+    _thawCheck = null;
+  }
+
+  // Chrome can acknowledge play() in a resumed but still hidden tab and
+  // leave a buffered decoder motionless after it becomes visible. Check
+  // once after a real freeze. Never infer this from an ordinary tab switch.
+  void _checkThaw(web.Event _) {
+    if (web.document.hidden) {
+      _clearThaw();
+      return;
+    }
+    final check = _thaw == _Thaw.hiddenPlay || _thaw == _Thaw.waitingForIdle;
+    _clearThaw();
+    if (!check) return;
+    final generation = _mediaGeneration;
+    final video = _video;
+    final seeking = video.seeking;
+    bool eligible() =>
+        _isCurrentMediaGeneration(generation) &&
+        _initialized &&
+        _reader != null &&
+        video.isConnected &&
+        !web.document.hidden &&
+        web.document.fullscreenElement == null &&
+        !_isPictureInPictureActive &&
+        !_fullscreen.interactionPending &&
+        video.error == null &&
+        !video.paused &&
+        !video.ended &&
+        video.seeking == seeking &&
+        video.playbackRate > 0 &&
+        (seeking || video.readyState >= 3);
+    if (!eligible()) return;
+    // A seek started while hidden can also remain pending after the old
+    // stream goes idle. Never interrupt a download or a subsequent seek.
+    if (seeking && video.networkState != web.HTMLMediaElement.NETWORK_IDLE) {
+      _thaw = _Thaw.waitingForIdle;
+      return;
+    }
+    final time = video.currentTime;
+    final frames = video.getVideoPlaybackQuality().totalVideoFrames;
+    _thawCheck = Timer(const Duration(milliseconds: 800), () {
+      _thawCheck = null;
+      if (!eligible() ||
+          video.currentTime != time ||
+          video.getVideoPlaybackQuality().totalVideoFrames != frames) {
+        return;
+      }
+      // The stream may have closed just before the freeze event.
+      try {
+        final stats = _reader!.callMethod<JSObject>('stats'.toJS);
+        if (stats.getProperty<JSString>('mode'.toJS).toDart != 'ranges') {
+          return;
+        }
+      } catch (_) {
+        return;
+      }
+      if (seeking) {
+        if (video.networkState == web.HTMLMediaElement.NETWORK_IDLE) {
+          video.currentTime = time;
+        }
+        return;
+      }
+      final ranges = video.buffered;
+      for (var i = 0; i < ranges.length; i++) {
+        if (ranges.start(i) <= time && ranges.end(i) > time) {
+          // Keep play intent unchanged. An ordinary seekTo deliberately
+          // ignores this exact-position seek.
+          video.currentTime = time;
+          return;
+        }
+      }
+    });
+  }
+
   void _subscribeToMediaEvents() {
     _onEnterPictureInPicture = ((web.Event _) {
+      _clearThaw();
       _emitPictureInPictureState(true);
     }).toJS;
     _onLeavePictureInPicture = ((web.Event _) {
@@ -1299,6 +1384,28 @@ class WebVideoPlayerRuntime
     _video.addEventListener('enterpictureinpicture', _onEnterPictureInPicture);
     _video.addEventListener('leavepictureinpicture', _onLeavePictureInPicture);
     _subscriptions.addAll([
+      const web.EventStreamProvider<web.Event>('freeze')
+          .forTarget(web.document)
+          .listen((event) {
+            _clearThaw();
+            if (event.isTrusted && _reader != null && _initialized) {
+              _thaw = _Thaw.frozen;
+            }
+          }),
+      const web.EventStreamProvider<web.Event>('resume')
+          .forTarget(web.document)
+          .listen((event) {
+            if (event.isTrusted && _thaw == _Thaw.frozen) {
+              _thaw = _Thaw.resumed;
+            }
+          }),
+      web.document.onVisibilityChange.listen(_checkThaw),
+      const web.EventStreamProvider<web.Event>('fullscreenchange')
+          .forTarget(web.document)
+          .listen((_) => _clearThaw()),
+      _video.onSuspend.listen((event) {
+        if (_thaw == _Thaw.waitingForIdle) _checkThaw(event);
+      }),
       _video.onLoadedMetadata.listen(_notifyInitialized),
       _video.onCanPlay.listen((event) {
         _notifyInitialized(event);
@@ -1322,6 +1429,7 @@ class WebVideoPlayerRuntime
       // A progressive seek may start a new byte range before "waiting"
       // fires. Defer clock corrections while that request is outstanding.
       _video.onSeeking.listen((_) {
+        if (!web.document.hidden) _clearThaw();
         _onAdaptiveSeek?.call();
         if (_engineKind == WebPlaybackEngine.progressive &&
             _initialized &&
@@ -1331,6 +1439,7 @@ class WebVideoPlayerRuntime
         }
       }),
       _video.onSeeked.listen((_) {
+        if (!web.document.hidden) _clearThaw();
         if (_engineKind == WebPlaybackEngine.progressive &&
             !_video.seeking &&
             _video.readyState >= 2) {
@@ -1352,6 +1461,9 @@ class WebVideoPlayerRuntime
         if (_video.readyState < 3) _setBuffering(true);
       }),
       _video.onPlay.listen((_) {
+        if (_thaw == _Thaw.resumed && web.document.hidden) {
+          _thaw = _Thaw.hiddenPlay;
+        }
         _sendEvent(
           VideoEvent(
             eventType: VideoEventType.isPlayingStateUpdate,
@@ -1360,6 +1472,7 @@ class WebVideoPlayerRuntime
         );
       }),
       _video.onPause.listen((_) {
+        if (!web.document.hidden) _clearThaw();
         _sendEvent(
           VideoEvent(
             eventType: VideoEventType.isPlayingStateUpdate,
@@ -1536,6 +1649,7 @@ class WebVideoPlayerRuntime
 
   @override
   Future<void> pause() async {
+    _clearThaw();
     _fullscreen.playbackCommand(false);
     _playback.pause();
   }
