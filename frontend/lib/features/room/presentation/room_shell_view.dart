@@ -18,6 +18,7 @@ class RoomShellState {
     required this.canManageRoom,
     this.compactChat = false,
     this.unreadChatCount = 0,
+    this.playbackError,
   });
 
   final String roomName;
@@ -27,6 +28,7 @@ class RoomShellState {
   final bool canManageRoom;
   final bool compactChat;
   final int unreadChatCount;
+  final String? playbackError;
 }
 
 @immutable
@@ -56,6 +58,26 @@ class RoomChatViewport extends StatelessWidget {
     key: context.findAncestorStateOfType<_RoomShellViewState>()?._messages,
     child: child,
   );
+}
+
+/// Keep the playback actions accessible when a scroll leaves the error above
+/// the viewport. Only the text moves to the header.
+class RoomPlaybackNotice extends StatelessWidget {
+  const RoomPlaybackNotice({super.key, required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final shell = context.findAncestorStateOfType<_RoomShellViewState>();
+    if (shell == null) return child;
+    return ValueListenableBuilder<bool>(
+      key: shell._playbackNotice,
+      valueListenable: shell._noticeInHeader,
+      child: child,
+      builder: (_, inHeader, child) =>
+          ExcludeSemantics(excluding: inHeader, child: child),
+    );
+  }
 }
 
 class RoomChatEmpty extends StatelessWidget {
@@ -209,6 +231,8 @@ class _RoomShellViewState extends State<RoomShellView> {
   bool _panelOffstage = false;
   bool _checkScheduled = false;
   bool? _panelVisible;
+  final _playbackNotice = GlobalKey();
+  final _noticeInHeader = ValueNotifier(false);
   late final _scroll = ScrollController()..addListener(_checkPanelAfterLayout);
   final _viewport = GlobalKey();
   final _messages = GlobalKey();
@@ -269,6 +293,8 @@ class _RoomShellViewState extends State<RoomShellView> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _checkScheduled = false;
       if (!mounted) return;
+      _noticeInHeader.value =
+          widget.state.playbackError != null && _playbackNoticeOffscreen();
       final visible = _messagesOnScreen();
       if (_panelVisible == visible) return;
       _panelVisible = visible;
@@ -276,8 +302,25 @@ class _RoomShellViewState extends State<RoomShellView> {
     });
   }
 
+  bool _playbackNoticeOffscreen() {
+    final notice = _playbackNotice.currentContext?.findRenderObject();
+    final viewport = _viewport.currentContext?.findRenderObject();
+    if (notice is! RenderBox ||
+        viewport is! RenderBox ||
+        !notice.hasSize ||
+        !viewport.hasSize) {
+      return false;
+    }
+    final center = notice.localToGlobal(
+      notice.size.center(Offset.zero),
+      ancestor: viewport,
+    );
+    return center.dy < 0 || center.dy > viewport.size.height;
+  }
+
   @override
   void dispose() {
+    _noticeInHeader.dispose();
     _toggleFocus.dispose();
     _panelFocus.dispose();
     _scroll.dispose();
@@ -387,19 +430,43 @@ class _RoomShellViewState extends State<RoomShellView> {
     final toggleLabel = hidden
         ? material.collapsedIconTapHint
         : material.expandedIconTapHint;
-    final roomTitle = AppTooltip(
-      message: state.roomName,
-      excludeFromSemantics: true,
-      child: Text(
-        state.roomName,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: theme.textTheme.titleLarge?.copyWith(
-          fontSize: compactChrome ? 16 : 18,
-          fontWeight: FontWeight.w600,
-          height: 1.2,
+    final roomTitle = ValueListenableBuilder<bool>(
+      valueListenable: _noticeInHeader,
+      child: AppTooltip(
+        message: state.roomName,
+        excludeFromSemantics: true,
+        child: Text(
+          state.roomName,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: theme.textTheme.titleLarge?.copyWith(
+            fontSize: compactChrome ? 16 : 18,
+            fontWeight: FontWeight.w600,
+            height: 1.2,
+          ),
         ),
       ),
+      builder: (context, inHeader, title) {
+        final issue = state.playbackError;
+        if (!inHeader || issue == null) return title!;
+        return AppTooltip(
+          message: issue,
+          excludeFromSemantics: true,
+          child: Semantics(
+            liveRegion: true,
+            child: Text(
+              issue.split(RegExp(r'[。.]')).first,
+              semanticsLabel: issue,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.titleMedium?.copyWith(
+                color: theme.colorScheme.error,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        );
+      },
     );
     return Focus(
       canRequestFocus: false,

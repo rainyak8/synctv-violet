@@ -535,6 +535,64 @@ void main() {
     expect(t.binding.hasScheduledFrame, isFalse);
   });
 
+  for (final surface in ['room', 'fullscreen', 'compact', 'chat', 'partial']) {
+    testWidgets('video failure notice in $surface', (t) async {
+      final f = _Room()..compact = surface == 'compact';
+      await open(t, f);
+      if (surface == 'fullscreen') {
+        f.video.ready();
+        await step(t);
+        t.widget<CustomVideoPlayer>(player).onToggleFullScreen!();
+        await step(t, 650);
+        f.status('two');
+        await step(t);
+      } else if (surface == 'compact') {
+        f.active.value = true;
+        await step(t);
+      } else if (surface == 'chat') {
+        await t.tap(find.byIcon(Icons.keyboard_arrow_down_rounded));
+        await step(t, 540);
+      }
+      f.video.fail();
+      await step(t, 400);
+      final message = t.widget<PlaybackEmptyState>(empty).error!;
+      void singleNotice() {
+        final notices = find.semantics.byLabel(message).evaluate();
+        expect(notices, hasLength(1));
+        expect(notices.single.flagsCollection.isLiveRegion, isTrue);
+        expect(notices.single.flagsCollection.isHidden, isFalse);
+      }
+
+      singleNotice();
+      if (surface == 'partial') {
+        final scroll = Scrollable.of(t.element(empty)).position;
+        final top = t.getRect(empty).top;
+        scroll.jumpTo(t.getRect(find.text(message)).bottom - top + 2);
+        await step(t);
+        expect(t.getRect(empty).bottom, greaterThan(top));
+        final retry = find.byKey(const Key('playback_retry_source'));
+        expect(retry.hitTestable(), findsOneWidget);
+        expect(t.getSemantics(retry).flagsCollection.isHidden, isFalse);
+        singleNotice();
+        scroll.jumpTo(0);
+        await step(t);
+        singleNotice();
+      }
+      if (surface == 'chat') {
+        await t.tap(find.byIcon(Icons.keyboard_arrow_up_rounded));
+        await step(t, 530);
+        singleNotice();
+      }
+      expect(find.text(message), findsOneWidget);
+      await step(t, 3250);
+      expect(find.text(message), findsOneWidget);
+      singleNotice();
+      expect(f.commands, isEmpty);
+      await t.pumpWidget(const SizedBox());
+      await step(t);
+    });
+  }
+
   for (final scenario in ['retry', 'escape', 'back', 'next']) {
     testWidgets('fullscreen episode change supports $scenario', (t) async {
       final f = _Room();
@@ -737,7 +795,8 @@ class _Room
   @override
   bool get supportsWindowDragging => false;
   @override
-  bool get usesCompactApplicationSurface => false;
+  bool get usesCompactApplicationSurface => compact;
+  bool compact = false;
   @override
   bool get isConnected => true;
   bool sharedUrl = false;

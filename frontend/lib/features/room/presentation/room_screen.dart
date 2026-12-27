@@ -4000,7 +4000,6 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
         });
         // The fullscreen route listens to presentation changes independently.
         _videoPresentationRevision.value++;
-        AppNotifications.showError(context, failure.message(context.l10n));
       }
     } finally {
       if (identical(_cancelOpening, cancelled)) {
@@ -4698,6 +4697,9 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     return RoomShellView(
       state: RoomShellState(
         roomName: widget.room.roomName,
+        playbackError: _roomSessionError == null && !_fullScreenRouteOpen
+            ? _videoError?.message(context.l10n)
+            : null,
         hasCurrentPlayback: _hasCurrentPlayback,
         canControlPlayback: _canControlPlaybackState,
         hasCurrentUser: _currentUser != null,

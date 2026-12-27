@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:synctv_app/features/room/presentation/room_shell_view.dart';
 import 'package:synctv_app/theme/app_colors.dart';
 import 'package:synctv_app/theme/violet_mark.dart';
 import 'package:synctv_app/l10n/l10n.dart';
@@ -114,25 +115,27 @@ class PlaybackEmptyState extends StatelessWidget {
                     ),
                   SizedBox(height: compact ? 10 : 16),
                 ],
-                Semantics(
-                  liveRegion: !waiting,
-                  child: Text(
-                    caption,
-                    semanticsLabel: shortError ? message : null,
-                    textScaler: shortError
-                        ? MediaQuery.textScalerOf(context)
-                              .clamp(maxScaleFactor: 1.3)
-                        : null,
-                    textAlign: TextAlign.center,
-                    style: type.bodyLarge?.copyWith(
-                      color: error == null ? Colors.white70 : Colors.white,
-                      fontSize: compact
-                          ? textSize.clamp(12, 15).toDouble()
-                          : textSize,
-                      height: shortError ? 1.25 : 1.4,
-                      fontWeight: error == null
-                          ? FontWeight.w500
-                          : FontWeight.w600,
+                RoomPlaybackNotice(
+                  child: Semantics(
+                    liveRegion: !waiting,
+                    child: Text(
+                      caption,
+                      semanticsLabel: shortError ? message : null,
+                      textScaler: shortError
+                          ? MediaQuery.textScalerOf(context)
+                                .clamp(maxScaleFactor: 1.3)
+                          : null,
+                      textAlign: TextAlign.center,
+                      style: type.bodyLarge?.copyWith(
+                        color: error == null ? Colors.white70 : Colors.white,
+                        fontSize: compact
+                            ? textSize.clamp(12, 15).toDouble()
+                            : textSize,
+                        height: shortError ? 1.25 : 1.4,
+                        fontWeight: error == null
+                            ? FontWeight.w500
+                            : FontWeight.w600,
+                      ),
                     ),
                   ),
                 ),
