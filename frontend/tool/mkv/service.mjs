@@ -195,9 +195,12 @@ async function range(url, start, end, signal, expected, windowed=false) {
         Number.isSafeInteger(size) && size>=end && !res.headers.get('content-encoding'),
         502,'invalid provider range');
       const etag = res.headers.get('etag');
-      const validator = etag || res.headers.get('last-modified') || '';
-      if (expected) requireThat(expected.size===size && expected.validator===validator &&
-        (!count || etag===expected.etag),409,'source changed');
+      // OpenList can supply an unquoted tag together with Last-Modified.
+      // A weak or unquoted tag alone must not mask a change to the date.
+      const strong = etag && /^"[\x21\x23-\x7e\x80-\xff]+"$/.test(etag);
+      const modified = strong ? null : res.headers.get('last-modified');
+      if (expected) requireThat(expected.size===size && expected.etag===etag &&
+        expected.modified===modified,409,'source changed');
       data??=Buffer.allocUnsafe(len);
       try {
         for await (const chunk of res.body) {
@@ -210,12 +213,12 @@ async function range(url, start, end, signal, expected, windowed=false) {
         // if it matches the strong ETag from the signed access probe.
         if (attempt || signal.aborted || !interruptedBody.has(error.cause?.code) ||
             !count || count>=len || len>2*MiB || res.headers.has('retry-after') ||
-            res.headers.get('content-length')!==String(len) || !etag ||
-            etag!==expected?.etag || !/^"[\x21\x23-\x7e\x80-\xff]+"$/.test(etag)) throw error;
+            res.headers.get('content-length')!==String(len) || !strong ||
+            etag!==expected?.etag) throw error;
         continue;
       }
       requireThat(count===len,502,'short range');
-      return {size,validator,etag,data};
+      return {size,etag,modified,data};
     } finally { if (res.body && !res.body.locked) await res.body.cancel().catch(()=>{}); }
   }
 }
@@ -340,7 +343,7 @@ export function createHandler(origin, report=()=>{}, {
     const client=new AbortController();
     res.once('close',()=>{ if(!res.writableFinished) client.abort(); });
     const auth=await range(url,0,1,AbortSignal.any([client.signal,AbortSignal.timeout(probeMs)]));
-    const key=createHash('sha256').update(JSON.stringify([source,auth.size,auth.validator])).digest('hex');
+    const key=createHash('sha256').update(JSON.stringify([source,auth.size,auth.etag,auth.modified])).digest('hex');
     // Align requests with the provider's slice boundaries. Cache each
     // successful part independently, even if its neighbor times out.
     const readParts=async (cuts,signal,background=false,merge=false,parallel=4)=>{
@@ -383,7 +386,7 @@ export function createHandler(origin, report=()=>{}, {
             // The large request no longer owns any slots. Reuse completed
             // blocks on retry under the original authorization and deadline.
             return readParts([a,b],shared,false,false,2);
-          },undefined,variant && !!auth.validator);
+          },undefined,variant && !!(auth.etag || auth.modified));
         }
       }
       // A seek can span many blocks. Only submit the next few to the

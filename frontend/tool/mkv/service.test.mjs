@@ -79,6 +79,64 @@ function subtitleIndex(count) {
     el('18538067',info,tracks,cues(),el('1f43b675',el('e7',[0])))]);
 }
 
+const bareTag='0123456789abcdef0123456789abcdef';
+const modified='Sun, 27 Dec 2026 02:00:00 GMT';
+
+test('a non-strong ETag cannot hide a changed Last-Modified',async t=>{
+  const zh=subtitleIndex(1), en=Buffer.from(zh);
+  en.write('eng',en.indexOf('zho'));
+  const newer='Sun, 27 Dec 2026 02:01:00 GMT';
+  let probe,body,deny=false,reads=0,checks=0;
+  const origin=await listen(t,(req,res)=>{
+    const [,a,b]=/^bytes=(\d+)-(\d+)$/.exec(req.headers.range).map(Number);
+    if(!b) checks++;
+    else reads++;
+    if(deny) return res.writeHead(403).end();
+    const [etag,date,data]=b?body:probe;
+    const headers={'Content-Range':`bytes ${a}-${b}/${data.length}`};
+    if(etag) headers.ETag=etag;
+    if(date) headers['Last-Modified']=date;
+    res.writeHead(206,headers).end(data.subarray(a,b+1));
+  });
+  const host=await listen(t,createHandler(origin));
+  const get=async (version,extra,{status=200,actual=version,source=path}={})=>{
+    probe=version;
+    body=actual;
+    deny=status===403;
+    const before=[checks,reads];
+    const reply=await fetch(host+prefix+'master.m3u8'+source);
+    const text=await reply.text();
+    assert.equal(reply.status,status);
+    assert.deepEqual([checks,reads],[before[0]+1,before[1]+extra]);
+    if(status===200) assert(text.includes(version[2]===zh?'LANGUAGE="zh"':'LANGUAGE="en"'));
+  };
+  const first=[bareTag,modified,zh], next=[bareTag,newer,en];
+  await get(first,1);
+  await get(first,0);
+  await get(first,0,{status:403});
+  await get(next,1);
+  await get(next,0);
+  await get(first,0);
+
+  // A changed header between authorization and the read must not fill either cache.
+  const source=path.replace('synthetic','another');
+  await get(first,1,{source,status:409,actual:next});
+  await get(next,1,{source});
+  await get(next,0,{source});
+  await get(first,1,{source});
+
+  // Match the slice proxy's literal comparison, even for equivalent HTTP dates.
+  await get([bareTag,'Sunday, 27-Dec-26 02:00:00 GMT',zh],1);
+  await get([bareTag,null,zh],1);
+  await get(['W/"v1"',modified,zh],1);
+  await get(['W/"v1"',newer,en],1);
+  await get([null,newer,en],1);
+  await get([null,null,zh],1);
+  await get([null,null,zh],0);
+  await get(['"v1"',modified,en],1);
+  await get(['"v1"',newer,en],0);
+});
+
 test('an interrupted validated range resumes only its missing tail, at most once',async t=>{
   const data=subtitleIndex(27);
   const cut=Math.floor(data.length/3);
@@ -87,7 +145,7 @@ test('an interrupted validated range resumes only its missing tail, at most once
     ['recover',200,true],['changed',409,true],['denied',403,true],
     ['wrong offset',502,true],['interrupted again',502,true],['busy',503,true],
     ['weak tag',502,false],['modified only',502,false],['no length',502,false],
-    ['retry after',502,false],
+    ['bare tag with date',502,false],['retry after',502,false],
   ]) {
     await t.test(mode,async t=>{
       const reads=[];
@@ -99,7 +157,8 @@ test('an interrupted validated range resumes only its missing tail, at most once
         if(a===cut && mode==='busy') return res.writeHead(503).end();
         const start=a===cut && mode==='wrong offset'?a-1:a;
         const headers={'Content-Range':`bytes ${start}-${b}/${data.length}`};
-        if(mode==='modified only') headers['Last-Modified']='Sun, 27 Dec 2026 02:00:00 GMT';
+        if(mode==='bare tag with date') Object.assign(headers,{ETag:bareTag,'Last-Modified':modified});
+        else if(mode==='modified only') headers['Last-Modified']=modified;
         else headers.ETag=mode==='weak tag'?'W/"v1"':a===cut && mode==='changed'?'"v2"':'"v1"';
         if(mode!=='no length') headers['Content-Length']=b-a+1;
         if(mode==='retry after') headers['Retry-After']='20';
