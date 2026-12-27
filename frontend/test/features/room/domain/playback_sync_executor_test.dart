@@ -188,6 +188,45 @@ void main() {
       expect(take(), isFalse);
     });
 
+    test(
+      'a rendition catch-up respects the configured seek tolerance',
+      () async {
+        const start = Duration(milliseconds: 61565);
+        const target = Duration(milliseconds: 71543);
+        const position = Duration(milliseconds: 72775);
+        final later = after.copyWith(currentTime: 73.543);
+        for (final tolerance in [0.2, 0.9]) {
+          final mode = config.copyWith(
+            manualSeekDriftThresholdSeconds: tolerance,
+          );
+          alignment.observeAutomaticSeek(
+            position: start,
+            target: target,
+            status: after.copyWith(currentTime: 71.543),
+            config: mode,
+          );
+          bool finish() => alignment.take(
+            sinceSeek: const Duration(seconds: 2),
+            target: const PlaybackSyncTarget(positionSeconds: 73.543),
+            position: position,
+            playbackRate: 1,
+            buffered: [
+              (
+                const Duration(milliseconds: 69632),
+                const Duration(milliseconds: 77824),
+              ),
+            ],
+          );
+          final player = _FakeSyncPlayer(position: position, isPlaying: true);
+          await run(player, later, config: mode);
+          expect(player.ops, isEmpty);
+          await run(player, later, config: mode, forceSeek: finish());
+          expect(player.ops, tolerance == 0.2 ? ['seek:73543'] : isEmpty);
+          expect(finish(), isFalse);
+        }
+      },
+    );
+
     test('automatic alignment excludes rewind, pause, live and free mode', () {
       for (final (next, mode, from) in [
         (after, config, 12800),

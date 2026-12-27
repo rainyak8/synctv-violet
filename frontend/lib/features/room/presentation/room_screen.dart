@@ -2473,10 +2473,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
         _recordPlaybackSeek();
         final automatic =
             !forceSeek && !alignOnOpen && !finishPlayingSeek && !newRoomCommand;
-        if (kIsWeb &&
-            automatic &&
-            !_viewerQuality.usingRendition &&
-            controller.value.isPlaying) {
+        if (kIsWeb && automatic && controller.value.isPlaying) {
           _seekAlignment.observeAutomaticSeek(
             position: controller.value.position,
             target: target,
