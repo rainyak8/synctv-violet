@@ -220,8 +220,10 @@ class _RoomShellViewState extends State<RoomShellView> {
 
   void _toggleSidebar() {
     if (!_sidebarHidden) {
-      if (_panelFocus.hasFocus) {
-        _restoreFocus = FocusManager.instance.primaryFocus;
+      // On web an outside tap can blur the editor between pointer-down
+      // and activation. Keep its original node, not the empty focus scope.
+      if (_panelFocus.hasFocus && !_panelFocus.hasPrimaryFocus) {
+        _restoreFocus ??= FocusManager.instance.primaryFocus;
       }
       if (_restoreFocus != null) _toggleFocus.requestFocus();
     } else {
@@ -516,10 +518,15 @@ class _RoomShellViewState extends State<RoomShellView> {
                     child: Listener(
                       onPointerDown: (_) {
                         if (!hidden) {
-                          _restoreFocus = _panelFocus.hasFocus
+                          _restoreFocus =
+                              _panelFocus.hasFocus &&
+                                  !_panelFocus.hasPrimaryFocus
                               ? FocusManager.instance.primaryFocus
                               : null;
                         }
+                      },
+                      onPointerCancel: (_) {
+                        if (!hidden) _restoreFocus = null;
                       },
                       child: AppIconButton(
                         key: const Key('room_panel_toggle'),

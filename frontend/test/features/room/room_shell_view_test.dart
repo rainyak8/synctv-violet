@@ -154,6 +154,30 @@ void main() {
   });
 
   testWidgets(
+    'blur on pointer-down does not replace the saved editor with its scope',
+    (tester) async {
+      await setViewport(tester, const Size(1280, 720));
+      await tester.pumpWidget(interactiveRoom());
+      await tester.pumpAndSettle();
+      final editor = find.byType(EditableText);
+      final focus = tester.widget<EditableText>(editor).focusNode;
+      final toggle = find.byKey(const Key('room_panel_toggle'));
+      await tester.enterText(editor, 'Keep this message');
+      final pointer = await tester.startGesture(tester.getCenter(toggle));
+      focus.unfocus();
+      await tester.pump();
+      expect(focus.hasFocus, isFalse);
+      await pointer.up();
+      await tester.pumpAndSettle();
+      expect(editor, findsNothing);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(focus.hasFocus, isTrue);
+      expect(find.text('Keep this message'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
     'theatre shortcut keeps one invite action, settings and compact status',
     (tester) async {
       await setViewport(tester, const Size(1280, 720));
