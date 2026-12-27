@@ -447,6 +447,213 @@ void main() {
   });
 
   if (kIsWeb) {
+    Future<_Room> startRendition(
+      WidgetTester t, {
+      bool free = true,
+      bool ready = true,
+    }) async {
+      final f = _Room()
+        ..signed = true
+        ..free = free;
+      await open(t, f);
+      f.video.ready();
+      await step(t);
+      final original = t.widget<CustomVideoPlayer>(player);
+      await original.controller.seekTo(const Duration(seconds: 79));
+      await step(t);
+      original.viewerQuality!.onSelected(ViewerQuality.adaptive);
+      await step(t);
+      expect(f.video.current, 2);
+      expect(f.video.sources.last, contains('/adaptive.m3u8/'));
+      if (ready) {
+        f.video.ready();
+        await step(t);
+        final current = t.widget<CustomVideoPlayer>(player);
+        if (free) expect(f.video.positions[2], const Duration(seconds: 79));
+        await current.controller.seekTo(const Duration(seconds: 123));
+        await step(t);
+      }
+      return f;
+    }
+
+    Future<void> settleFallback(WidgetTester t, _Room f) async {
+      f.video.fail();
+      await step(t, 3300);
+      await t.runAsync(() => Future<void>.delayed(Duration.zero));
+      await step(t);
+      expect(f.video.current, 3);
+      expect(f.video.sources.last, f.video.sources.first);
+    }
+
+    for (final free in [true, false]) {
+      testWidgets('rendition recovery after playback error, free=$free', (
+        t,
+      ) async {
+        final f = await startRendition(t, free: free);
+        await settleFallback(t, f);
+        if (!free) f.status('one', time: 319, op: 'room');
+        f.video.ready();
+        await step(t);
+        final position = f.video.positions[3];
+        expect(f.commands, isEmpty);
+        await t.pumpWidget(const SizedBox());
+        await step(t, 21000);
+        expect(position, Duration(seconds: free ? 123 : 319));
+      });
+    }
+
+    for (final jump in [false, true]) {
+      testWidgets('rendition recovery after failed original, jump=$jump', (
+        t,
+      ) async {
+        final f = await startRendition(t, ready: false);
+        await settleFallback(t, f);
+        f.video.fail();
+        await step(t);
+        if (jump) {
+          f.status('one', time: 319, op: 'newer');
+          await step(t);
+        }
+        final retry = t.widget<PlaybackEmptyState>(empty).recoveryAction!;
+        retry.onPressed();
+        await step(t);
+        expect(f.video.current, 4);
+        expect(f.video.sources.last, contains('/smooth.m3u8/'));
+        f.video.ready();
+        await step(t);
+        retry.onPressed();
+        await step(t);
+        expect(f.video.current, 4);
+        final position = f.video.positions[4];
+        expect(f.commands, isEmpty);
+        await t.pumpWidget(const SizedBox());
+        await step(t, 21000);
+        expect(position, Duration(seconds: jump ? 319 : 79));
+      });
+    }
+
+    testWidgets('rendition recovery cannot follow a previous episode', (
+      t,
+    ) async {
+      final f = await startRendition(t);
+      await settleFallback(t, f);
+      final stale = t.widget<PlaybackEmptyState>(empty).loadingAction!;
+      f.status('two', time: 301);
+      await step(t, 3300);
+      await t.runAsync(() => Future<void>.delayed(Duration.zero));
+      await step(t);
+      expect(f.video.current, 4);
+      stale.onPressed();
+      f.video.ready();
+      await step(t);
+      expect(f.video.current, 4);
+      expect(f.video.positions[4], const Duration(seconds: 301));
+      expect(f.commands, isEmpty);
+      await t.pumpWidget(const SizedBox());
+      await step(t, 21000);
+    });
+
+    for (final disable in [false, true]) {
+      testWidgets('rendition recovery manual override, disable free=$disable', (
+        t,
+      ) async {
+        final f = await startRendition(t);
+        final old = t.widget<CustomVideoPlayer>(player);
+        await settleFallback(t, f);
+        final action = t.widget<PlaybackEmptyState>(empty).loadingAction!;
+        action.onPressed();
+        await step(t);
+        expect(f.video.current, 4);
+        expect(f.video.sources.last, contains('/smooth.m3u8/'));
+        expect(f.video.streams[3]!.hasListener, isFalse);
+        if (disable) {
+          old.onFreeModeChanged!(false);
+          await step(t);
+        }
+        f.video.ready();
+        await step(t);
+        action.onPressed();
+        old.viewerQuality!.onSelected(ViewerQuality.hd);
+        await step(t);
+        expect(f.video.current, 4);
+        final selected = t.widget<CustomVideoPlayer>(player).viewerQuality!;
+        expect(selected.selected, ViewerQuality.smooth);
+        final position = f.video.positions[4];
+        expect(f.commands, isEmpty);
+        await t.pumpWidget(const SizedBox());
+        await step(t, 21000);
+        expect(
+          position,
+          disable
+              ? const Duration(milliseconds: 45300)
+              : const Duration(seconds: 123),
+        );
+      });
+    }
+
+    for (final replay in [false, true]) {
+      testWidgets('rendition recovery during reconnect, replay=$replay', (
+        t,
+      ) async {
+        final f = await startRendition(t);
+        await settleFallback(t, f);
+        f.disconnect();
+        await step(t);
+        f.reconnect();
+        await step(t);
+        if (replay) {
+          f.status('one', replay: true);
+        } else {
+          f.status('one', time: 319, op: 'newer');
+        }
+        await step(t);
+        f.video.ready();
+        await step(t);
+        expect(f.video.current, 3);
+        final position = f.video.positions[3];
+        expect(f.commands, isEmpty);
+        await t.pumpWidget(const SizedBox());
+        await step(t, 21000);
+        expect(position, Duration(seconds: replay ? 123 : 319));
+      });
+    }
+
+    testWidgets('rendition recovery forgets a seek on leaving free mode', (
+      t,
+    ) async {
+      final f = await startRendition(t);
+      final old = t.widget<CustomVideoPlayer>(player);
+      old.viewerQuality!.onSelected(ViewerQuality.smooth);
+      await step(t);
+      old.onFreeModeChanged!(false);
+      await step(t);
+      old.onFreeModeChanged!(true);
+      await step(t);
+      f.video.ready();
+      await step(t);
+      expect(f.video.current, 3);
+      final position = f.video.positions[3];
+      expect(f.commands, isEmpty);
+      await t.pumpWidget(const SizedBox());
+      await step(t, 21000);
+      expect(position, const Duration(milliseconds: 45300));
+    });
+
+    testWidgets('rendition recovery never retries a denied grant', (t) async {
+      final f = await startRendition(t);
+      f.video.streams[2]!.addError(
+        PlatformException(code: 'hls_engine_error', message: 'http 403'),
+      );
+      await step(t);
+      f.status('one', time: 300);
+      await step(t);
+      expect(f.video.current, 2);
+      expect(t.widget<PlaybackEmptyState>(empty).recoveryAction, isNull);
+      expect(f.commands, isEmpty);
+      await t.pumpWidget(const SizedBox());
+      await step(t, 21000);
+    });
+
     testWidgets('a pending local switch can return to the free mode position', (
       t,
     ) async {

@@ -373,7 +373,8 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
   VideoPlayerController? _videoPlayerController;
   VideoPlayerController? _initializingVideoPlayerController;
   Completer<void>? _cancelOpening;
-  Duration? _openingLocalResume;
+  // Local to the current quality switch, playback and connection retry.
+  Duration? _qualityLocalResume;
   StreamSubscription<AdaptiveVideoTrackSnapshot>?
   _adaptiveVideoTracksSubscription;
   AdaptiveVideoTrackSnapshot _adaptiveVideoTracks =
@@ -3071,6 +3072,12 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     if (!_videoPlaybackHasProgress && value.position > Duration.zero) {
       _videoPlaybackHasProgress = true;
     }
+    // An error replaces VideoPlayerValue and drops the last position.
+    if (_viewerQuality.usingRendition &&
+        _playbackModeConfig.freeModeEnabled &&
+        _videoPlaybackHasProgress) {
+      _qualityLocalResume = value.position;
+    }
     if (_usingBaiduDirect && value.isPlaying && !value.isBuffering) {
       _directSession.observePosition(value.position);
     }
@@ -3098,7 +3105,9 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     // Shares the cooldown with the status-push rebuild path: without it a
     // source that fails right after every rebuild restarts playback about
     // once per second. Status pushes keep retrying once the window expires.
+    Duration? localResume;
     if (_viewerQuality.usingRendition) {
+      localResume = _qualityLocalResume;
       final error = controller.value.errorDescription ?? '';
       if (!_fallbackToOriginal(error)) {
         _failedVideoSourceKey = _videoPlayerSourceKey;
@@ -3125,6 +3134,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
           status!,
           forceReloadVideo: true,
           forceSeek: true,
+          localResume: localResume,
         );
       }
       await Future<void>.delayed(const Duration(seconds: 1));
@@ -3409,6 +3419,17 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     final sourceChanged =
         previousStatus != null &&
         (!previousStatus.hasSamePlaybackSource(status) || generationChanged);
+    if (_qualityLocalResume != null &&
+        _videoPlayerController == null &&
+        (sourceChanged ||
+            roomPositionJumped(
+              previous: previousStatus,
+              next: status,
+              driftThresholdSeconds:
+                  _playbackModeConfig.manualSeekDriftThresholdSeconds,
+            ))) {
+      _qualityLocalResume = null;
+    }
     if (sourceChanged || recoveredRoomClock || !status.isPlaying) {
       _stallRecovery.cancel();
       _seekAlignment.cancel();
@@ -3581,7 +3602,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
           _videoPlayerController?.value.isInitialized == true) {
         await _performSync(
           latestStatus,
-          localResume: localResume,
+          localResume: _qualityLocalResume == null ? null : localResume,
           forceSeek: forceSeek || sourceChanged,
           alignOnOpen: true,
           newRoomCommand: roomPositionJumped(
@@ -3779,7 +3800,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       _cancelSupersededVideoLoad();
       _disposeVideoControllerImmediately(invalidateInitialization: false);
       _initializingVideoSourceKey = sourceKey;
-      _openingLocalResume = localResume;
+      _qualityLocalResume = localResume;
     }
     if (mounted) {
       setState(() {
@@ -3793,7 +3814,6 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     await _videoInitialization.run(sourceKey, (isLatest) async {
       await _initVideoOnce(
         url,
-        localResume: localResume,
         sourceKey: sourceKey,
         sourceExpireAt: sourceExpireAt,
         headers: sourceHeaders,
@@ -3810,7 +3830,6 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     required int? sourceExpireAt,
     required Map<String, String> headers,
     required IsLatestOperation isLatest,
-    required Duration? localResume,
   }) async {
     if (!isLatest()) return;
     final rendition = _viewerQuality.renditionUrl;
@@ -3881,6 +3900,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       // A failed direct attempt can take seconds. Sample the latest clock
       // when constructing the fallback, not when the probe started.
       if (!kIsWeb || localizedByP2p || mediaIsLive) return null;
+      final localResume = _qualityLocalResume;
       if (localResume != null) return localResume.inMilliseconds / 1000;
       return webVideoStartPosition(
         _currentStatus,
@@ -4067,6 +4087,9 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
           _failedVideoSourceKey = sourceKey;
         }
         final failure = classifyPlaybackLoadFailure(e);
+        if (failure != PlaybackLoadFailure.connection) {
+          _qualityLocalResume = null;
+        }
         setState(() {
           _isVideoLoading = false;
           _videoError = failure;
@@ -4077,7 +4100,6 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     } finally {
       if (identical(_cancelOpening, cancelled)) {
         _cancelOpening = null;
-        _openingLocalResume = null;
         _initializingVideoPlayerController = null;
         _initializingVideoSourceKey = null;
       }
@@ -4440,7 +4462,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
             forceReloadVideo: true,
             forceSeek: true,
             localResume: _playbackModeConfig.freeModeEnabled
-                ? _openingLocalResume
+                ? _qualityLocalResume
                 : null,
           ),
         );
@@ -4486,7 +4508,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     _directSession.cancel();
     _cancelOpening?.complete();
     _cancelOpening = null;
-    _openingLocalResume = null;
+    _qualityLocalResume = null;
     final controller = _initializingVideoPlayerController;
     _initializingVideoPlayerController = null;
     _initializingVideoSourceKey = null;
@@ -5209,19 +5231,22 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     if (nextConfig == null) return;
     await _playbackModePreferences.update(nextConfig);
     if (!mounted) return;
-    setState(() {
-      _playbackModeConfig = _playbackModePreferences.value;
-    });
+    _applyPlaybackMode(_playbackModePreferences.value);
     AppNotifications.showSuccess(context, context.l10n.freeModeSettingsSaved);
+  }
+
+  void _applyPlaybackMode(PlaybackModeConfig config) {
+    setState(() {
+      _playbackModeConfig = config;
+      if (!config.freeModeEnabled) _qualityLocalResume = null;
+    });
   }
 
   Future<void> _setFreeModeEnabled(bool enabled) async {
     final nextConfig = _playbackModeConfig
         .copyWith(freeModeEnabled: enabled)
         .normalized();
-    if (mounted) {
-      setState(() => _playbackModeConfig = nextConfig);
-    }
+    if (mounted) _applyPlaybackMode(nextConfig);
     await _playbackModePreferences.update(nextConfig);
   }
 
@@ -5921,9 +5946,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
           ),
         );
         if (!mounted) return;
-        setState(() {
-          _playbackModeConfig = _playbackModePreferences.value;
-        });
+        _applyPlaybackMode(_playbackModePreferences.value);
         if (deleted == true) {
           Navigator.pop(context, true);
         }
