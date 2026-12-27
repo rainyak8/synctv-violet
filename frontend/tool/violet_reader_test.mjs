@@ -141,6 +141,7 @@ test('only a capable same-origin MP4 probe opts in and old servers keep their 20
     const session = await open(url, format);
     assert(session);
     assert.equal(requests[0].init.headers['X-Violet-Index'], expected);
+    assert.equal(requests[0].init.headers['X-Violet-Index-Blocks'], expected ? 'refs-v1' : undefined);
     assert.equal(session.stats().indexBytes, undefined);
   }
 });
@@ -1570,4 +1571,173 @@ test('a stalled HTTP/2 player waits one more interval for a queued successor, ne
     }
     assert.equal(timers.size, 0, mode);
   }
+});
+
+
+function referencedIndex(data) {
+  const payload = Buffer.alloc(12 * (block + 12));
+  const rows = [
+    null, [5, 8190, 1, 0], [4, 33, block - 1, block - 2],
+    [7, 1, 2 * block - 3, block + 5], [block - 4, 1, 4 * block - 4, 4 * block - 4],
+    [8, 2048, block + 5, 0], [block - 8, 2, 4 * block - 5, 2 * block - 3],
+  ];
+  for (let b = 0; b < 12; b++) {
+    const start = b * block, offset = b * (block + 12);
+    const raw = Buffer.from(data.subarray(start, start + block));
+    if (rows[b]) {
+      const [from, count, ref, rel] = rows[b];
+      payload.writeUInt16BE(from, offset);
+      payload.writeUInt16BE(count, offset + 2);
+      payload.writeUInt32BE(ref, offset + 4);
+      payload.writeUInt32BE(rel, offset + 8);
+      for (let i = 0; i < count * 4; i += 4) {
+        const pos = start + from + i;
+        const prior = data.readUInt32BE(rel ? rel + i : pos - 4);
+        raw.writeUInt32BE((data.readUInt32BE(pos) - data.readUInt32BE(ref + i) - prior) >>> 0, from + i);
+      }
+    }
+    for (let i = 0; i < block; ++i) {
+      payload[offset + 12 + (i % 4) * block / 4 + (i >> 2)] = raw[i] - (i < 4 ? 0 : raw[i - 4]);
+    }
+  }
+  return payload;
+}
+
+function refsResponse(row, payload, level = 2) {
+  row.status = 200;
+  row.body = gzipSync(payload, {level});
+  row.headers = {
+    'Content-Type': 'application/gzip',
+    'X-Violet-Index-Filter': 'delta4-refs-v1',
+    'X-Violet-Index-Range': 'bytes 0-' + (12 * block - 1) + '/' + movie.length,
+    'X-Violet-Index-Validator': '"version-one"',
+    'X-Violet-Index-Stamp': 'etag-v1',
+  };
+}
+
+test('signed MP4 references use only reconstructed, possibly unaligned earlier words', async t => {
+  const data = Buffer.from(movie);
+  data.fill(255, 0, 32);
+  data.writeUInt32BE(1, block + 5);
+  data.writeUInt32BE(0xffffffff, block + 9);
+  data.writeUInt32BE(0, 2 * block + 4);
+  const {open, read, requests} = setup(t, (row, n) => {
+    if (n === 1) refsResponse(row, referencedIndex(data));
+  }, {index: true, bytes: data});
+  const session = await open(signed);
+  assert(session);
+  assert.equal(requests[0].init.headers['X-Violet-Index-Blocks'], 'refs-v1');
+  assert.equal(session.stats().indexBytes, 12 * block);
+  const result = await read(session, 'bytes=0-');
+  assert.equal(result.end, 'end');
+  assert.deepEqual(result.body, data);
+  assert.equal(session.stats().bytes, data.length);
+  for (const {init} of requests.slice(1)) {
+    assert.equal(init.headers['X-Violet-Index-Blocks'], undefined);
+    assert.ok(parseInt(init.headers.Range.slice(6), 10) >= 12 * block);
+  }
+  session.dispose();
+  assert.equal(session.stats().cachedBlocks, 0);
+});
+
+test('the first referenced block is available while later gzip records are pending', async t => {
+  let finish;
+  const {open, read, requests} = setup(t, (row, n) => {
+    if (n !== 1) return;
+    refsResponse(row, referencedIndex(movie), 0);
+    const wire = row.body;
+    row.body = new ReadableStream({start(c) {
+      c.enqueue(wire.subarray(0, block + 100));
+      finish = () => {
+        for (let i = block + 100; i < wire.length; i += 503) c.enqueue(wire.subarray(i, i + 503));
+        c.close();
+      };
+    }});
+  }, {index: true});
+  const session = await open(signed);
+  assert(session);
+  assert.equal(session.stats().cachedBlocks, 1);
+  assert.equal(requests.length, 1);
+  finish();
+  assert.deepEqual((await read(session, 'bytes=0-')).body, movie);
+});
+
+test('a malformed reference, stamp or record length stops that prefix', async t => {
+  const payload = referencedIndex(movie), second = block + 12;
+  for (const change of [
+    (_, h) => delete h['X-Violet-Index-Stamp'],
+    (_, h) => h['X-Violet-Index-Stamp'] = 'other',
+    (_, h) => h['X-Violet-Index-Stamp'] = 'last-modified-v1',
+    b => b.writeUInt16BE(4, 0),
+    b => b.writeUInt32BE(1, 4),
+    b => b.writeUInt32BE(1, 8),
+    b => { b.writeUInt16BE(4, 0); b.writeUInt16BE(1, 2); b.writeUInt32BE(1, 4); },
+    b => b.writeUInt16BE(0, second + 2),
+    b => b.writeUInt16BE(3, second),
+    b => b.writeUInt16BE(8191, second + 2),
+    b => b.writeUInt32BE(0, second + 4),
+    b => b.writeUInt32BE(9, second + 4),
+    b => b.writeUInt32BE(9, second + 8),
+    b => b.writeUInt32BE(0xffffffff, second + 4),
+    b => b.writeUInt32BE(0xffffffff, second + 8),
+    b => b.subarray(0, -1),
+    b => Buffer.concat([b, Buffer.from([0])]),
+  ]) {
+    const failures = [];
+    const {open, requests} = setup(t, row => {
+      const bytes = Buffer.from(payload);
+      refsResponse(row, payload);
+      const replacement = change(bytes, row.headers);
+      row.body = gzipSync(Buffer.isBuffer(replacement) ? replacement : bytes);
+    }, {index: true});
+    const session = await open(signed, 'mp4', undefined, {onFailure: x => failures.push(x)});
+    for (let i = 0; !failures.length && i < 100; i++) await new Promise(r => setTimeout(r, 5));
+    assert.deepEqual(failures, ['invalid-range'], String(change));
+    assert.equal(requests.length, 1);
+    if (session) assert.equal(session.stats().cachedBlocks, 0);
+  }
+});
+
+test('referenced indexes retain both source headers across the next range', async t => {
+  for (const [tag, date, replace] of [[bareTag, modified, true], [null, modified, false]]) {
+    const failures = [];
+    const {open, read, requests} = setup(t, (row, n) => {
+      if (n === 1) {
+        refsResponse(row, referencedIndex(movie));
+        row.headers['X-Violet-Index-Stamp'] = tag ? 'etag-v1' : 'last-modified-v1';
+        row.headers['X-Violet-Index-Validator'] = tag ?? date;
+        row.headers['X-Violet-Index-Last-Modified'] = date;
+      } else {
+        versionHeaders(row, false, tag, replace ? replaced : date);
+      }
+    }, {index: true});
+    const session = await open(signed, 'mp4', undefined, {onFailure: x => failures.push(x)});
+    assert(session);
+    const first = 20 * block;
+    const result = await read(session, 'bytes=' + first + '-');
+    if (replace) {
+      assert.equal(result.end, 'error');
+      assert.equal(result.body.length, 0);
+      assert.equal(requests.length, 2);
+      assert.deepEqual(failures, ['invalid-range']);
+    } else {
+      assert.deepEqual(result.body, movie.subarray(first));
+      assert.deepEqual(failures, []);
+    }
+  }
+});
+
+test('the reference header cannot complete a partial first-block probe', async t => {
+  const failures = [];
+  const {open, requests} = setup(t, (row, n, signal) => {
+    refsResponse(row, referencedIndex(movie), 0);
+    const partial = row.body.subarray(0, block + 20);
+    row.body = new ReadableStream({start(c) {
+      c.enqueue(partial);
+      signal.addEventListener('abort', () => c.error(Error('aborted')), {once: true});
+    }});
+  }, {index: true, fastTimeout: true, clock: timings()});
+  assert.equal(await open(signed, 'mp4', undefined, {onFailure: x => failures.push(x)}), null);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(failures, ['probe-timeout']);
 });

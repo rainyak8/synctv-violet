@@ -85,6 +85,38 @@
     return block;
   }
 
+  // A reference may be unaligned or straddle two earlier 32 KiB blocks.
+  // These views belong only to this response and reuse its decoded bytes.
+  function indexWord(views, at) {
+    const offset = at % BLOCK;
+    if (offset <= BLOCK - 4) return views[Math.floor(at / BLOCK)].getUint32(offset);
+    let word = 0;
+    for (let i = at; i < at + 4; i++) {
+      word = word * 256 + views[Math.floor(i / BLOCK)].getUint8(i % BLOCK);
+    }
+    return word;
+  }
+
+  function restoreReferencedBlock(record, views) {
+    const header = new DataView(record.buffer, record.byteOffset, 12);
+    const from = header.getUint16(0), count = header.getUint16(2);
+    const ref = header.getUint32(4), rel = header.getUint32(8);
+    const stop = views.length * BLOCK, bytes = count * 4;
+    const invalid = count
+      ? from < 4 || from + bytes > BLOCK || !ref || ref + bytes > stop || (rel && rel + bytes > stop)
+      : from || ref || rel;
+    if (invalid) throw new ReaderError('invalid-range');
+    const block = restoreIndexBlock(record.subarray(12));
+    const view = new DataView(block.buffer);
+    for (let i = 0; i < bytes; i += 4) {
+      const at = from + i;
+      const prior = rel ? indexWord(views, rel + i) : view.getUint32(at - 4);
+      view.setUint32(at, view.getUint32(at) + indexWord(views, ref + i) + prior);
+    }
+    views.push(view);
+    return block;
+  }
+
   // The worker can hide the navigation protocol. Prefer a recent, completed
   // request to our API. Do not infer a transport from a provider or a cache hit.
   function sameOriginH2() {
@@ -180,7 +212,7 @@
         referrerPolicy: 'no-referrer', cache: 'no-store',
         headers: {
           Range: 'bytes=' + start + '-' + (continuous ? '' : end - 1),
-          ...(indexJob && {'X-Violet-Index': 'gzip-delta4'}),
+          ...(indexJob && {'X-Violet-Index': 'gzip-delta4', 'X-Violet-Index-Blocks': 'refs-v1'}),
           ...(windowed && {'X-Violet-Window': 'stream'}),
         },
       });
@@ -206,7 +238,9 @@
         // distinguish an absent ETag from one that happens to match the date.
         const validStamp = stamp === 'etag-v1' ? modified !== '' :
           stamp === 'last-modified-v1' ? modified === validator : stamp === null && modified === null;
-        if (!res.body || !validator || !validStamp || h.get('x-violet-index-filter') !== 'delta4' ||
+        const filter = h.get('x-violet-index-filter');
+        const refs = filter === 'delta4-refs-v1' && !!stamp;
+        if (!res.body || !validator || !validStamp || (filter !== 'delta4' && !refs) ||
             h.has('content-range') || h.has('content-encoding') ||
             !Number.isSafeInteger(total) || stop >= total || stop < 12 * BLOCK ||
             stop > 4 * MiB || stop % BLOCK !== 0) {
@@ -219,6 +253,7 @@
         indexJob.limit = stop / BLOCK;
         indexJob.index = true;
         indexJob.delta4 = true;
+        indexJob.refs = refs;
         indexJob.prefix = false;
         this.metrics.indexBytes = stop;
         return res.body.pipeThrough(new DecompressionStream('gzip')).getReader();
@@ -314,7 +349,7 @@
           job.abort.abort();
         }, ms);
       };
-      let count = 0;
+      let count = 0, record = BLOCK;
       const canRescue = this.proxyStream && !this.h2 && continuous && first > 0 && !this.retried &&
         this.jobs.size === 1 && this.video.duration > 0;
       try {
@@ -352,8 +387,10 @@
         let input = await this.request(first * BLOCK, limit * BLOCK, job.abort.signal,
           continuous || job.prefix, indexJob, windowed);
         job.headers = true;
-        let length = Math.min(this.size, job.limit * BLOCK) - first * BLOCK;
-        let block = new Uint8Array(Math.min(BLOCK, length));
+        const views = job.refs ? [] : null;
+        if (views) record += 12;
+        let length = views ? job.limit * record : Math.min(this.size, job.limit * BLOCK) - first * BLOCK;
+        let block = new Uint8Array(Math.min(record, length));
         let used = 0;
         while (true) {
           // For a shared bottleneck keep one ordinary bytes=N- connection.
@@ -372,7 +409,7 @@
           // On a shared H2 connection the first headers can wait behind
           // another response. Bound the whole first block, even if a
           // server sends one byte and then stops delivering the body.
-          if (probe && this.h2 && count < BLOCK) {
+          if (probe && this.h2 && count < record) {
             const left = probeMs - (performance.now() - job.began);
             if (left <= 0) throw new ReaderError('probe-timeout');
             deadline(Math.min(1600, left));
@@ -400,7 +437,7 @@
             continue;
           }
           if (done) break;
-          this.metrics.bytes += packet.length;
+          if (!views) this.metrics.bytes += packet.length;
           this.sample(job);
           if (job.abort.signal.aborted) return;
           // A proxy can hold bounded reads until every slice is ready.
@@ -421,6 +458,7 @@
           if (value.length + count > length) throw new ReaderError('invalid-range');
           for (let offset = 0; offset < value.length;) {
             const n = Math.min(block.length - used, value.length - offset);
+            if (views) this.metrics.bytes += n - Math.min(n, Math.max(0, 12 - used));
             block.set(value.subarray(offset, offset + n), used);
             used += n;
             count += n;
@@ -437,10 +475,12 @@
                   if (next.first === job.limit && !next.headers && !next.abort.signal.aborted) next.pending?.();
                 }
               }
-              this.cache.set(job.first++, job.delta4 ? restoreIndexBlock(block) : block);
+              if (views) block = restoreReferencedBlock(block, views);
+              else if (job.delta4) block = restoreIndexBlock(block);
+              this.cache.set(job.first++, block);
               if (this.cache.size > this.cap) this.cache.delete(this.cache.keys().next().value);
               this.advance();
-              block = new Uint8Array(Math.min(BLOCK, length - count));
+              block = new Uint8Array(Math.min(record, length - count));
               used = 0;
             }
           }
@@ -450,7 +490,8 @@
           }
         }
         if (count !== length) throw new ReaderError('invalid-range');
-        const rate = count * 1000 / Math.max(1, performance.now() - job.began);
+        const bytes = views ? job.limit * BLOCK : count;
+        const rate = bytes * 1000 / Math.max(1, performance.now() - job.began);
         // A long seek can finish a whole window before the next one
         // starts arriving. Only its immediate successor may use that
         // spare slot. Ignore short gaps, the MP4 index and slow links.
@@ -487,7 +528,7 @@
             void this.start(first, Math.min(limit, first + 8), {rescue: true});
             return;
           }
-          this.fail(job.timeout ? (probe && count < BLOCK ? 'probe-timeout' : 'range-timeout') : reason(error),
+          this.fail(job.timeout ? (probe && count < record ? 'probe-timeout' : 'range-timeout') : reason(error),
             probe ? 'probe-unavailable' : 'range-failed');
         }
       } finally {
