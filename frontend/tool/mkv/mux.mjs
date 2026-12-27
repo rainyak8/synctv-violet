@@ -70,7 +70,7 @@ export function trimPreroll(ts, first, limit) {
   return ts.subarray(0,dest);
 }
 
-export async function mux(header, data, origin, start, end, signal) {
+export async function mux(header, data, origin, start, end, signal, hevcSkip) {
   const boundary = t => Math.ceil((t-origin) * RATE / FRAME - 1e-8);
   const first = boundary(start), limit = boundary(end);
   const warm = Math.max(0, first - 4);
@@ -79,10 +79,17 @@ export async function mux(header, data, origin, start, end, signal) {
   // frames. Zero-padding at each boundary would make small audible dips.
   // trimPreroll removes these two extra access units as well as warm-up.
   const count = (limit - warm + 2) * FRAME;
+  let filter='h264_mp4toannexb';
+  if (hevcSkip!=null) {
+    if (!Number.isSafeInteger(hevcSkip) || hevcSkip<0 || hevcSkip>65536) throw Error('invalid HEVC preroll');
+    // Only drop complete preroll packets. amount=0 preserves every byte
+    // of the retained pictures, including leading B frames of an open GOP.
+    filter='hevc_mp4toannexb'+(hevcSkip?",noise=amount=0:drop='lt(n,"+hevcSkip+")'":'');
+  }
   const ts = await encode([
     '-v','error','-nostdin','-xerror','-copyts','-protocol_whitelist','pipe',
     '-threads','1','-f','matroska','-i','pipe:0','-map','0:v:0','-map','0:a:0',
-    '-map_metadata','-1','-map_chapters','-1','-c:v','copy','-bsf:v','h264_mp4toannexb',
+    '-map_metadata','-1','-map_chapters','-1','-c:v','copy','-bsf:v',filter,
     '-af',`aresample=48000:async=1:first_pts=${sample},apad=whole_len=${count},atrim=end_sample=${count},asetpts=N+${sample}`,
     // Keep AAC quantization consistent across FFmpeg versions and cuts.
     '-c:a','aac','-aac_coder','fast','-ac','2','-ar','48000','-b:a','192k','-threads','1',

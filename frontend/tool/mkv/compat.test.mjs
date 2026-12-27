@@ -210,6 +210,61 @@ test('only oversized Matroska transcodes select the bounded HD level',()=>{
   }
 });
 
+test('HEVC opt-in copies open GOPs, including leading frames, on an independent signed timeline',{skip:!enabled},async t=>{
+  if (!ff(['-encoders']).toString().includes(' libx265 ')) return t.skip('x265 unavailable');
+  const dir=await mkdtemp(join(tmpdir(),'violet-hevc-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const file=join(dir,'open.mkv');
+  ff(['-f','lavfi','-i','testsrc2=size=320x180:rate=24:duration=9',
+    '-f','lavfi','-i','sine=sample_rate=48000:duration=9',
+    '-c:v','libx265','-pix_fmt','yuv420p10le','-preset','ultrafast',
+    '-threads:v','1','-x265-params','log-level=error:pools=1:frame-threads=1:open-gop=1:keyint=96:min-keyint=96:scenecut=0:bframes=3:b-adapt=0',
+    '-c:a','aac','-ac','2',file]);
+  const data=await readFile(file);
+  let access=true,requests=0;
+  const origin=await listen(t,(req,res)=>{
+    requests++;
+    assert.equal(req.url,path);
+    if (!access) return res.writeHead(403).end();
+    const [,a,b]=/^bytes=(\d+)-(\d+)$/.exec(req.headers.range).map(Number);
+    res.writeHead(206,{'Content-Range':`bytes ${a}-${b}/${data.length}`,ETag:'"hevc"'}).end(data.subarray(a,b+1));
+  });
+  const front=await listen(t,createHandler(origin));
+  const get=(name,grant=path)=>fetch(front+prefix+name+grant);
+  for(const name of ['hevc-master.m3u8','hevc-v-0.ts','hevc-hd.m3u8']) {
+    assert.equal((await get(name,path.replace('/violet_mkv/','/direct/'))).status,404);
+  }
+  assert.equal(requests,0);
+  for (const name of ['hevc-master.m3u8','hevc-external.m3u8']) {
+    const text=await (await get(name)).text();
+    assert(text.includes('RESOLUTION=320x180'));
+    assert(text.includes(prefix+'hevc-video.m3u8'+path));
+  }
+  const list=await (await get('hevc-video.m3u8')).text();
+  const parts=[];
+  for (const n of [1,0,2]) {
+    const name='hevc-v-'+n+'.ts';
+    assert(list.includes(prefix+name+path));
+    const r=await get(name);
+    assert.equal(r.status,200);
+    parts[n]=Buffer.from(await r.arrayBuffer());
+  }
+  const digest=(bytes,format)=>ff(['-xerror','-f',format,'-i','pipe:0','-map','0:v:0',
+    '-pix_fmt','yuv420p10le','-fps_mode','passthrough','-f','hash','-hash','sha256','pipe:1'],bytes).toString();
+  // Each HLS segment has independent TS continuity counters. Demux each
+  // separately, then decode the elementary stream continuously across CRAs.
+  const pictures=parts.map(ts=>ff(['-xerror','-f','mpegts','-i','pipe:0',
+    '-map','0:v:0','-c:v','copy','-f','hevc','pipe:1'],ts));
+  assert.equal(digest(Buffer.concat(pictures),'hevc'),digest(data,'matroska'));
+  const codec=bytes=>execFileSync('ffprobe',['-v','error','-f','mpegts','-i','pipe:0',
+    '-select_streams','v:0','-show_entries','stream=codec_name','-of','csv=p=0'],
+    {input:bytes,windowsHide:true}).toString().trim().split(/\s+/)[0];
+  assert.equal(codec(parts[1]),'hevc');
+  assert.equal(codec(Buffer.from(await (await get('v-1.ts')).arrayBuffer())),'h264');
+  access=false;
+  for(const name of ['hevc-master.m3u8','hevc-v-1.ts','v-1.ts']) assert.equal((await get(name)).status,403);
+});
+
 test('large HEVC fallback scales seek and opening segments and reauthorizes HD reuse',{skip:!enabled},async t=>{
   if (!ff(['-encoders']).toString().includes(' libx265 ')) return t.skip('x265 unavailable');
   const dir=await mkdtemp(join(tmpdir(),'violet-large-'));

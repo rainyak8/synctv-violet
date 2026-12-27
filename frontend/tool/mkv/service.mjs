@@ -6,7 +6,7 @@ import {createHash} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {gzipSync} from 'node:zlib';
-import {readIndex, mediaWindow, subtitleCues, earlierText} from './index.mjs';
+import {readIndex, packetWindow, subtitleCues, earlierText} from './index.mjs';
 import {mux, subtitleAnchor} from './mux.mjs';
 import {movieDemuxer, isMp4, renditions, compatibilityLevel, renditionSize, probeMovie, convertSegment} from './fallback.mjs';
 
@@ -24,14 +24,16 @@ function requireThat(ok, code, message) { if (!ok) throw new Failure(code,messag
 function parse(url) {
   requireThat(url.length <= 1536 && url.startsWith(prefix),404,'unknown resource');
   const slash=url.indexOf('/',prefix.length);
-  const name=url.slice(prefix.length,slash);
+  const resource=url.slice(prefix.length,slash);
+  const allowHevc=resource.startsWith('hevc-');
+  const name=allowHevc?resource.slice(5):resource;
   const source=url.slice(slash);
   const mode=signedFile.exec(source)?.[1];
   // Only the additional quality routes can accept a signed direct file.
   // The original alias, subtitle and mux routes remain MKV-only.
-  const variant=quality.test(name);
+  const variant=!allowHevc && quality.test(name);
   requireThat(mode && (variant || (mode==='violet_mkv' && original.test(name))),404,'invalid resource');
-  return {name,source,mode,variant};
+  return {name,source,mode,variant,allowHevc};
 }
 
 // Cache only by exact signed resource, size and validator. Deduplicate
@@ -251,7 +253,7 @@ function plan(index) {
     requireThat(hi>lo && hi-lo<=48*MiB,422,'GOP exceeds window budget');
     const cuts = [...new Set([lo,...cues.slice(i,k).map(c=>c.offset),hi])];
     requireThat(cuts.length<=64,422,'too many clusters per segment');
-    segments.push({start,end,lo,hi,cuts});
+    segments.push({start,end,lo,hi,cuts,preStart:cues[Math.max(i-1,0)].time});
     i=j;
   }
   return {...index,segments,origin};
@@ -267,7 +269,8 @@ function master(index, link, external) {
   }
   const level=compatibilityLevel(index);
   const bandwidth=level?.bandwidth ?? index.bandwidth ?? Math.ceil(Math.max(...index.segments.map(s=>8*(s.hi-s.lo)/(s.end-s.start))));
-  const resolution=level?',RESOLUTION='+renditionSize(index,level).join('x'):'';
+  const resolution=index.hevc?',RESOLUTION='+index.width+'x'+index.height:
+    level?',RESOLUTION='+renditionSize(index,level).join('x'):'';
   lines.push('#EXT-X-STREAM-INF:BANDWIDTH='+bandwidth+resolution+(subs.length?',SUBTITLES="text"':''), link('video.m3u8'));
   return lines.join('\n')+'\n';
 }
@@ -338,7 +341,7 @@ export function createHandler(origin, report=()=>{}, {
 
   async function serve(req,res) {
     requireThat(req.method==='GET',405,'GET only');
-    const {name,source,mode,variant}=parse(req.url);
+    const {name,source,mode,variant,allowHevc}=parse(req.url);
     const url=base.origin+source;
     // A one-byte GET exercises the same access and Range path as all
     // subsequent reads. A stale or revoked URL cannot hit a warm cache.
@@ -416,7 +419,8 @@ export function createHandler(origin, report=()=>{}, {
       }
       return encode(shared,job=>probeMovie(scaledFile,job,demuxer));
     },weight);
-    const index=variant?await probeScaled(client.signal):await indexes.get(key,client.signal,shared=>metadata(shared,async signal=>{
+    const indexKey=allowHevc?key+':hevc':key;
+    const index=variant?await probeScaled(client.signal):await indexes.get(indexKey,client.signal,shared=>metadata(shared,async signal=>{
       // Reuse the Matroska index prefix or the first compatibility block.
       // The signed alias alone never selects an FFmpeg input demuxer.
       const prefixBytes=legacyVideo && auth.data[0]!==0x1a ? Math.min(rangeBytes,512*1024) : 65536;
@@ -430,7 +434,7 @@ export function createHandler(origin, report=()=>{}, {
           if (a===0 && b<=head.length) return head.subarray(0,b);
           try { return await read(a,b,signal); }
           catch (err) { readError=err; throw err; }
-        },auth.size);
+        },auth.size,{allowHevc});
         return plan(ix);
       } catch (err) {
         // Never retry an authorization, transport or version check as a codec
@@ -439,7 +443,10 @@ export function createHandler(origin, report=()=>{}, {
         return probeScaled(signal,demuxer);
       }
     }),weight);
-    const link=child=>prefix+child+source;
+    // Keep the optional keyframe timeline separate from the 4.096 s
+    // compatibility timeline, including all subtitle and segment URLs.
+    const timeline=index.hevc?indexKey:key;
+    const link=child=>prefix+(index.hevc?'hevc-':'')+child+source;
     const send=(type,body)=>{
       // Each VOD playlist repeats the same signed path hundreds of times.
       // Compress just the text, never re-encode the video for transport.
@@ -454,6 +461,7 @@ export function createHandler(origin, report=()=>{}, {
       res.end(body);
     };
     if (name==='master.m3u8'||name==='external.m3u8') return send(playlist,master(index,link,name==='external.m3u8'));
+    requireThat(!allowHevc || index.hevc,404,'unavailable HEVC timeline');
     if (name==='adaptive.m3u8') return send(playlist,adaptive(index,link));
     const rendition=variant?renditions.find(item=>name.startsWith(item.name)):compatibilityLevel(index);
     requireThat(!variant || rendition,404,'unknown rendition');
@@ -495,17 +503,17 @@ export function createHandler(origin, report=()=>{}, {
       readParts(cuts,signal,true,windows).catch(()=>{}).finally(()=>{warming=undefined;});
     };
     const readSpan=({cuts},signal)=>readParts(cuts,signal,false,windows);
-    const videoKey=i=>key+':video:'+i;
+    const videoKey=i=>timeline+':video:'+i;
     const video=i=>results.get(videoKey(i),client.signal,shared=>schedule(shared,async signal=>{
       const segment=index.segments[i];
       const {start,end}=segment;
-      const window=mediaWindow(await readSpan(segment,signal),index,start,end);
+      const window=packetWindow(await readSpan(segment,signal),index,start,end,segment.preStart);
       warmNext();
-      const ts=await mux(index.header,window,index.origin,start,end,signal)
+      const ts=await mux(index.header,window.data,index.origin,start,end,signal,index.hevc?window.skip:undefined)
         .catch(error=>{started?.abort();throw error;});
       // Retain the first video time base across all subtitle tracks.
-      if (index.subtitles.length) index.anchor??=subtitleAnchor(ts,start-index.origin);
-      report({n:i,start,end,bytes:ts.length});
+      if (index.subtitles.length) index.anchor??=subtitleAnchor(ts,window.earliest-index.origin);
+      report({n:i,start,end,bytes:ts.length,hevc:index.hevc});
       return ts;
     }));
     // Join the video request at the seek target before reserving a subtitle
@@ -515,11 +523,12 @@ export function createHandler(origin, report=()=>{}, {
       // video. Join only a pending neighbor with this exact signed key.
       const i=[n,n+1,n-1].find(j=>results.pending.has(videoKey(j))) ?? n;
       const ts=await video(i);
-      // A cached video can outlive an evicted index.
-      index.anchor??=subtitleAnchor(ts,index.segments[i].start-index.origin);
+      // Cached bytes can outlive the metadata with the open GOP's earliest
+      // PTS. In that case the first HEVC segment has an unambiguous anchor.
+      if (!index.hevc) index.anchor??=subtitleAnchor(ts,index.segments[i].start-index.origin);
       if (index.anchor==null) index.anchor=subtitleAnchor(await video(0));
     }
-    const body=track ? await results.get(key+':'+name,client.signal,shared=>schedule(shared,async signal=>{
+    const body=track ? await results.get(timeline+':'+name,client.signal,shared=>schedule(shared,async signal=>{
       const early=await earlierText(index,span,track,(a,b)=>read(a,b,signal));
       const current=await readSpan(span,signal);
       return vtt(early.length?Buffer.concat([...early,current]):current,index,span,track);
@@ -550,6 +559,7 @@ if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
   const handler=createHandler(process.env.SYNCTV_ORIGIN, event=>{
     if (event.status) console.error('MKV request failed',event.status);
     if (event.large) console.info('MKV scaled',event.rendition,event.elapsed,'ms',event.bytes,'bytes');
+    if (event.hevc) console.info('MKV HEVC copy',event.bytes,'bytes');
   },{preload:true,windows:process.env.VIOLET_MKV_WINDOWS!=='0'});
   http.createServer(handler).listen(Number(process.env.PORT || 8097),process.env.BIND || '127.0.0.1');
 }

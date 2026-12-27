@@ -1,4 +1,4 @@
-// Range-only Matroska index for seekable AVC movies with decodable audio.
+// Range-only Matroska index for seekable AVC and opt-in HEVC movies.
 // Never infer timestamps from file length or scan media bytes for magic IDs.
 const SEGMENT = 0x18538067, SEEK = 0x114d9b74, INFO = 0x1549a966;
 const TRACKS = 0x1654ae6b, CUES = 0x1c53bb6b, CLUSTER = 0x1f43b675;
@@ -85,7 +85,31 @@ function headerStripping(encodings) {
     compression.get(0x4255)?.length <= 4096;
 }
 
-function tracks(b) {
+// Accept only single-layer Main / Main 10 with a usable configuration
+// record. Every random access point needs VPS, SPS and PPS for Annex B.
+function hevcConfig(data) {
+  if (!data || data.length<23 || data[0]!==1 || ![1,2].includes(data[1]&31) ||
+      (data[16]&3)!==1 || ![0,2].includes(data[17]&7) ||
+      (data[17]&7)!==(data[18]&7) || (data[21]&3)===2) return false;
+  const required=new Set([32,33,34]);
+  let p=23;
+  for (let i=0;i<data[22];i++) {
+    if (p+3>data.length) return false;
+    const type=data[p]&63, count=data.readUInt16BE(p+1);
+    p+=3;
+    for(let j=0;j<count;j++) {
+      if (p+2>data.length) return false;
+      const size=data.readUInt16BE(p);
+      p+=2;
+      if (size<3 || p+size>data.length || (data[p]>>1)!==type) return false;
+      required.delete(type);
+      p+=size;
+    }
+  }
+  return p===data.length && !required.size;
+}
+
+function tracks(b,allowHevc) {
   const used = new Set(), subtitles = [];
   let video, audio;
   for (const [id, data, raw] of children(b, 128)) {
@@ -99,6 +123,14 @@ function tracks(b) {
       (!f.has(0x537f) || f.get(0x537f).every(byte=>byte===0)) &&
       (!f.has(0x23314f) || float(f.get(0x23314f)) === 1);
     if (type === 1) {
+      if (allowHevc && codec==='V_MPEGH/ISO/HEVC') {
+        need(!video && mapped && hevcConfig(f.get(0x63a2)), 'unsupported HEVC track');
+        const dimensions=fields(f.get(0xe0));
+        const width=uint(dimensions.get(0xb0)),height=uint(dimensions.get(0xba));
+        need(width>0 && height>0 && width*height<=4096*2304,'unsupported HEVC dimensions');
+        video={track,raw,hevc:true,width,height};
+        continue;
+      }
       const avc = f.get(0x63a2);
       need(!video && mapped && codec === 'V_MPEG4/ISO/AVC' && avc?.[0] === 1,
         'expected one unencrypted H.264 video track');
@@ -134,6 +166,7 @@ function tracks(b) {
   header.writeUInt32BE(0x10000000 + video.raw.length + audio.raw.length,4);
   return {
     video:video.track, audio:audio.track, audioCodec:audio.codec, subtitles,
+    ...(video.hevc?{hevc:true,width:video.width,height:video.height}:{}),
     audioDelay:audio.delay, audioPreRoll:Math.max(0.20,audio.preRoll+0.1),
     entries:Buffer.concat([header,video.raw,audio.raw]),
   };
@@ -182,7 +215,7 @@ export function matroskaSegmentOffset(head) {
   return segment;
 }
 
-export async function readIndex(read, size) {
+export async function readIndex(read, size, {allowHevc=false}={}) {
   need(Number.isSafeInteger(size) && size > 0);
   async function range(start, end) {
     need(start >= 0 && start < end && end <= size);
@@ -254,7 +287,7 @@ export async function readIndex(read, size) {
   const scale = f.has(0x2ad7b1) ? uint(f.get(0x2ad7b1)) / 1e9 : 0.001;
   const duration = float(f.get(0x4489)) * scale;
   need(scale > 0 && scale <= 1 && duration > 0 && duration <= 86400, 'invalid movie duration');
-  const {entries,...selected} = tracks(trackList.data);
+  const {entries,...selected} = tracks(trackList.data,allowHevc);
   const index = {scale, duration, ...selected};
   const cueTable = await element(CUES);
   const {cues, subtitleOffsets} = parseCues(cueTable.data, base, size, index);
@@ -340,17 +373,39 @@ function* clusters(buffer) {
 // Return just the selected Clusters. The caller prepends index.header.
 // Preserve each block in decode order with its original relative timecode.
 export function mediaWindow(buffer, index, start, end) {
+  return packetWindow(buffer,index,start,end).data;
+}
+
+export function packetWindow(buffer, index, start, end, preStart=start) {
   need(start >= 0 && end > start && end <= index.duration+0.001);
-  let first = true, audio = false, count = 0;
+  let first = true, audio = false, count = 0, finished = false;
+  let preRoll=false, skip=0, earliest=start;
   const out = [];
   for (const cluster of clusters(buffer)) {
     const parts = [];
     let length = 0;
     for (const b of blocks(cluster,index.scale)) {
       if (b.track === index.video) {
-        if (b.time < start-0.0005 || b.time >= end-0.0005) continue;
+        if (index.hevc) {
+          // Open GOPs can decode a CRA before several pictures with earlier
+          // PTS. Keep those leading pictures with their CRA, in decode order.
+          // Matroska only supplies PTS. Let the demuxer see one preceding
+          // GOP to reconstruct DTS across the cut, then drop that GOP before
+          // muxing. Leading pictures of the preroll itself are unnecessary.
+          if (b.key && b.time>=end-0.0005) finished=true;
+          if (finished) continue;
+          if (first && b.key && Math.abs(b.time-start)<=0.002) first=false;
+          if (first) {
+            if (b.key && Math.abs(b.time-preStart)<=0.002) preRoll=true;
+            if (!preRoll || b.time<preStart-0.0005) continue;
+            skip++;
+          } else {
+            need(b.time>=start-1 && b.time<end+0.002,'invalid HEVC presentation time');
+            earliest=Math.min(earliest,b.time);
+          }
+        } else if (b.time < start-0.0005 || b.time >= end-0.0005) continue;
         need(!b.laced, 'unsupported laced video');
-        if (first) {
+        if (first && !index.hevc) {
           need(b.key && Math.abs(b.time-start) <= 0.002, 'segment must begin on the indexed keyframe');
           first = false;
         }
@@ -378,7 +433,7 @@ export function mediaWindow(buffer, index, start, end) {
     }
   }
   need(!first && audio, 'missing audio or video in indexed range');
-  return Buffer.concat(out);
+  return {data:Buffer.concat(out),skip,earliest};
 }
 
 function cueText(bytes, codec) {
