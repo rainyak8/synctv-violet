@@ -1187,6 +1187,23 @@ class AppLoadMoreFooter extends StatelessWidget {
   }
 }
 
+/// Decoration for an existing surface. Leave its color and semantics intact
+/// while the asset loads or if the asset cannot be decoded.
+class AppDecorativeAsset extends StatelessWidget {
+  const AppDecorativeAsset(this.assetName, {super.key, this.fit});
+
+  final String assetName;
+  final BoxFit? fit;
+
+  @override
+  Widget build(BuildContext context) => Image.asset(
+    assetName,
+    fit: fit,
+    excludeFromSemantics: true,
+    errorBuilder: (_, _, _) => const SizedBox.shrink(),
+  );
+}
+
 class AppImageThumbnail extends StatelessWidget {
   final String? url;
   final ImageFrameBuilder? frameBuilder;

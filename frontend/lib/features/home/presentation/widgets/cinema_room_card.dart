@@ -709,7 +709,8 @@ class _RoomCover extends StatelessWidget {
                 child: Center(
                   child: AspectRatio(
                     aspectRatio: ratio,
-                    child: ClipRRect(
+                    child: AppPanelSurface(
+                      color: Colors.transparent,
                       borderRadius: BorderRadius.circular(7),
                       child: frame,
                     ),

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:synctv_app/core/presentation/widgets/app_lists_misc.dart';
 
 /// Local decoration for rooms without an authorized image. One shared texture
 /// serves all nine scenes. No room information is included in the asset key.
@@ -61,10 +62,8 @@ class CinemaBackdrop extends StatelessWidget {
                 top: -y,
                 width: width,
                 height: height,
-                child: Image.asset(
+                child: const AppDecorativeAsset(
                   'assets/artwork/violet-scenes.webp',
-                  excludeFromSemantics: true,
-                  errorBuilder: (_, _, _) => const SizedBox.shrink(),
                 ),
               ),
             ],
