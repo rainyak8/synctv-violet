@@ -96,6 +96,40 @@ final syncedClockChecks = <String, void Function()>{
           SyncedClock.reset();
         }
       },
+  for (final delayed in [-536, -277])
+    'asymmetric 436ms refresh at ${delayed}ms preserves recent room clock': () {
+      SyncedClock.reset();
+      try {
+        _timedSample(rttMs: 175, offsetMs: -406);
+        final syncedAt = SyncedClock.syncedAt;
+        _timedSample(rttMs: 436, offsetMs: delayed);
+        _expectOffset(-406000);
+        _require(SyncedClock.syncedAt == syncedAt, 'stale timestamp renewed');
+        _require(
+          (SyncedClock.roundTripTime!.inMicroseconds - 175000).abs() <= 1,
+          'RTT does not match the accepted offset',
+        );
+        _timedSample(rttMs: 180, offsetMs: -402);
+        _expectOffset(-402000);
+      } finally {
+        SyncedClock.reset();
+      }
+    },
+  'a slower sample can establish a different clock or a new session': () {
+    SyncedClock.reset();
+    try {
+      _timedSample(rttMs: 175, offsetMs: -406);
+      _timedSample(rttMs: 436, offsetMs: 1200);
+      _expectOffset(1200000);
+      _timedSample(rttMs: 178, offsetMs: -400);
+      _expectOffset(-400000);
+      SyncedClock.reset();
+      _timedSample(rttMs: 436, offsetMs: -277);
+      _expectOffset(-277000);
+    } finally {
+      SyncedClock.reset();
+    }
+  },
   'slow server processing is excluded from the network RTT': () {
     SyncedClock.reset();
     try {

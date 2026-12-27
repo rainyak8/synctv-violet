@@ -2,6 +2,10 @@ class SyncedClock {
   // A midpoint estimate can be wrong by half of the network RTT. Bound
   // that uncertainty to 500 ms even on an asymmetric, congested connection.
   static const _maxRoundTrip = Duration(seconds: 1);
+  // Room clocks refresh every 30 seconds. Give a good sample two
+  // refreshes to outlive a temporary queue, without extending its age.
+  static const _preferRecentFor = Duration(seconds: 75);
+  static const _extraDelay = Duration(milliseconds: 80);
   static const _maxAge = Duration(minutes: 2);
   static const _wallTolerance = Duration(milliseconds: 250);
   static final _sampleAge = Stopwatch();
@@ -95,8 +99,20 @@ class SyncedClock {
         2;
     // Epoch nanoseconds lose sub-microsecond precision on the Web. Rounding
     // avoids truncating a nearly exact offset below the target clock tick.
-    _offsetMicros = (offsetNanos / 1000).round();
-    _roundTripMicros = roundTripNanos ~/ 1000;
+    final offsetMicros = (offsetNanos / 1000).round();
+    final roundTripMicros = roundTripNanos ~/ 1000;
+    // Extra delay in only one direction moves the midpoint by up to
+    // half that delay. Keep the recent, tighter estimate while it is
+    // still possible under the new sample. Accept a conflicting clock
+    // change immediately, even on a slower connection.
+    if (_hasSample(DateTime.now()) &&
+        _sampleAge.elapsed < _preferRecentFor &&
+        roundTripMicros >= _roundTripMicros! + _extraDelay.inMicroseconds &&
+        (offsetMicros - _offsetMicros).abs() * 2 <= roundTripMicros) {
+      return;
+    }
+    _offsetMicros = offsetMicros;
+    _roundTripMicros = roundTripMicros;
     _syncedAt = DateTime.now();
     _sampleAge
       ..reset()
