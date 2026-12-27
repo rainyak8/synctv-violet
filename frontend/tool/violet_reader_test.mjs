@@ -1741,3 +1741,80 @@ test('the reference header cannot complete a partial first-block probe', async t
   assert.equal(requests.length, 1);
   assert.deepEqual(failures, ['probe-timeout']);
 });
+
+test('a stalled signed window with usable blocks gets only one exact ordinary Range continuation', async t => {
+  const start = 42 * block, delivered = 3 * block;
+  for (const mode of ['seek', 'playing', 'again', 'denied', 'changed', 'partial', 'expiry', 'ready', 'ended', 'paused', 'error', 'cancel']) {
+    const state = {...video, seeking: mode === 'seek', paused: mode === 'paused' || mode === 'seek',
+      ended: mode === 'ended', readyState: mode === 'ready' ? 3 : 1, error: mode === 'error' ? {code: 2} : null};
+    let expired = false, stopped = 0, ticks = 0;
+    const timers = new Set(), failures = [], consumed = Promise.withResolvers(), retry = Promise.withResolvers();
+    const {open, read, requests} = setup(t, (row, n, signal) => {
+      if (n === 1) return indexResponse(row);
+      if (n === 3) {
+        if (mode === 'denied') row.status = 403;
+        if (mode === 'changed') row.headers.ETag = '"other"';
+      }
+      if (n === 2 || (n === 3 && mode === 'again')) {
+        const data = Buffer.from(row.body.subarray(0, (mode === 'partial' ? 0 : delivered) + 117));
+        data.fill(255, data.length - 117);
+        row.body = new ReadableStream({
+          start(c) {
+            c.enqueue(data);
+            if (mode === 'partial') consumed.resolve();
+            signal.addEventListener('abort', () => c.error(Error('aborted')), {once: true});
+          },
+          cancel() { stopped++; },
+        });
+      }
+    }, {
+      index: true, video: state, clock: timings(),
+      date: {now: () => expired ? 4102444795000 : Date.now()},
+      cancel: (_, n) => {
+        if (n === 3) consumed.resolve();
+        if (n === 6) retry.resolve();
+        return mode === 'cancel' && n === 3;
+      },
+      setTimer(fn, ms) {
+        if (ms !== 8000) return setTimeout(fn, ms);
+        timers.add(fn);
+        return fn;
+      },
+      clearTimer(id) { if (typeof id === 'function') timers.delete(id); else clearTimeout(id); },
+    });
+    const session = await open(signed, 'mp4', undefined, {onFailure: reason => failures.push(reason)});
+    const result = read(session, 'bytes=' + start + '-');
+    async function tick() {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(timers.size, 1, mode + ++ticks);
+      const [timeout] = timers;
+      timers.delete(timeout);
+      timeout();
+    }
+    await consumed.promise;
+    expired = mode === 'expiry';
+    if (mode !== 'cancel') await tick();
+    if (mode === 'again') { await retry.promise; await tick(); }
+    const response = await result;
+    const resume = ['seek', 'playing', 'again', 'denied', 'changed'].includes(mode);
+    assert.equal(stopped, resume ? 1 : 0, mode);
+    if (resume) {
+      assert.equal(requests[2].init.headers.Range, 'bytes=' + (start + delivered) + '-' + (72 * block - 1));
+      assert.equal(requests[2].init.headers['X-Violet-Window'], undefined);
+    } else {
+      assert.equal(requests.length, 2, mode);
+    }
+    if (mode === 'seek' || mode === 'playing') {
+      assert.equal(response.end, 'end');
+      assert.deepEqual(response.body, movie.subarray(start));
+      assert.deepEqual(failures, []);
+    } else if (mode === 'cancel') {
+      assert.equal(response.end, 'cancel');
+      assert.deepEqual(failures, []);
+    } else {
+      assert.equal(response.end, 'error', mode);
+      assert.deepEqual(failures, [{denied: 'denied', changed: 'invalid-range'}[mode] || 'range-timeout'], mode);
+      assert.equal(requests.length, resume ? 3 : 2, mode);
+    }
+  }
+});

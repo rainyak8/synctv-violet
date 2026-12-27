@@ -329,20 +329,30 @@
       const job = {first, start: first, limit, continuous, index, abort: new AbortController(), began: performance.now()};
       this.jobs.add(job);
       this.metrics.peak = Math.max(this.metrics.peak, this.jobs.size);
-      let timeout;
+      let timeout, input;
       const deadline = (ms, waitingFor) => {
         clearTimeout(timeout);
         timeout = setTimeout(() => {
           // A cold seek or the next H2 window can queue behind a slow fill.
           // Keep the same request for one more interval only if the demuxer
-          // needs that exact offset. Never extend an idle response body.
+          // needs that exact offset.
           const v = this.video;
-          const stalled = waitingFor === 'successor' && !v.paused && !v.ended &&
+          const stalled = !v.paused && !v.ended &&
             !v.error && v.readyState > 0 && v.readyState < 3;
-          if ((stalled || (waitingFor === 'seek' && v.seeking)) &&
+          if (((waitingFor === 'successor' && stalled) || (waitingFor === 'seek' && v.seeking)) &&
               !job.headers && !job.abort.signal.aborted && this.expiry > Date.now() + ms &&
               [...this.streams].some(s => s.index === first)) {
             deadline(ms);
+            return;
+          }
+          // End a stalled, already validated window like a broken body.
+          // The short-read path below can then request its missing suffix
+          // once, without losing the MP4 index or retrying a speculative GET.
+          if (waitingFor === 'body' && (stalled || (v.seeking && !v.error && !v.ended)) &&
+              job.first > first && job.first < limit && !job.abort.signal.aborted &&
+              this.expiry > Date.now() + ms && [...this.streams].some(s => s.index === job.first)) {
+            this.metrics.cancelled++;
+            input.cancel().catch(() => {});
             return;
           }
           job.timeout = true;
@@ -384,7 +394,7 @@
         const canWait = windowed && first > 0 && this.metrics.indexBytes > 0;
         if (options.window) job.pending = () => deadline(8000, canWait && 'successor');
         deadline(probe ? probeMs : canRescue || rescue ? 4000 : 8000, canWait && 'seek');
-        let input = await this.request(first * BLOCK, limit * BLOCK, job.abort.signal,
+        input = await this.request(first * BLOCK, limit * BLOCK, job.abort.signal,
           continuous || job.prefix, indexJob, windowed);
         job.headers = true;
         const views = job.refs ? [] : null;
@@ -414,7 +424,7 @@
             if (left <= 0) throw new ReaderError('probe-timeout');
             deadline(Math.min(1600, left));
           } else {
-            deadline(probe && !count ? 1600 : 8000);
+            deadline(probe && !count ? 1600 : 8000, windowed && canWait && 'body');
           }
           let result;
           try {
