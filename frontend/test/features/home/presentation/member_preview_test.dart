@@ -133,6 +133,31 @@ void main() {
     expect(opened, ['room_1']);
   });
 
+  testWidgets('reading room details keeps the same preview subscription', (
+    tester,
+  ) async {
+    final lead = room(
+      1,
+      shared: true,
+    ).copyWith(description: 'Our weekly screening. ' * 40);
+    await tester.pumpWidget(home(joined: [lead], featured: [lead]));
+    await tester.pumpAndSettle();
+    expect(public.hasListener, isTrue);
+    final initialChecks = checks.length;
+    for (var i = 0; i < 3; i++) {
+      await tester.tap(find.byIcon(Icons.info_outline_rounded));
+      await tester.pumpAndSettle();
+      expect(public.hasListener, isTrue);
+      await tester.tap(find.byIcon(Icons.close_rounded));
+      await tester.pumpAndSettle();
+    }
+    expect(opened, ['room_1']);
+    expect(checks, hasLength(initialChecks));
+    expect(member.hasListener, isFalse);
+    await tester.pumpWidget(const SizedBox());
+    expect(public.hasListener, isFalse);
+  });
+
   testWidgets('the lead and member rail share two watch slots', (tester) async {
     final first = room(1, shared: true);
     await tester.pumpWidget(

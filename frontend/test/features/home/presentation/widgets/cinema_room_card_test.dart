@@ -243,6 +243,114 @@ void main() {
     },
   );
 
+  testWidgets('only a clipped description adds a reading action', (
+    tester,
+  ) async {
+    final title = 'Friday screening ' * 5;
+    Widget card(String description) => _app(
+      SingleChildScrollView(
+        child: CinemaRoomCard(
+          spotlight: true,
+          roomName: title,
+          description: description,
+          joined: true,
+          onlineMemberCount: 8,
+          onlineGuestCount: 2,
+          placeholder: const ColoredBox(color: Colors.black),
+          onTap: () {},
+        ),
+      ),
+      height: 500,
+    );
+    for (final short in ['', 'Just one line']) {
+      await tester.pumpWidget(card(short));
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.info_outline_rounded), findsNothing);
+    }
+    final description = ('Our weekly screening. ' * 80).trim();
+    await tester.pumpWidget(card(description));
+    await tester.pumpAndSettle();
+    final info = find.byIcon(Icons.info_outline_rounded);
+    await tester.ensureVisible(info);
+    final primary = find.byType(AppOverlayActionButton);
+    Focus.of(tester.element(info)).requestFocus();
+    await tester.pumpAndSettle();
+    final original = tester.getRect(primary);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    final body = find.text(description);
+    final initial = tester.getTopLeft(body);
+    await tester.sendKeyEvent(LogicalKeyboardKey.pageDown);
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(body).dy, lessThan(initial.dy));
+    expect(tester.getRect(primary), original);
+    await tester.sendKeyEvent(LogicalKeyboardKey.pageUp);
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(body).dy, closeTo(initial.dy, .1));
+    await tester.pumpWidget(card('Now much shorter'));
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.close_rounded), findsNothing);
+    expect(info, findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('spotlight details read the current room without opening it', (
+    tester,
+  ) async {
+    var opens = 0;
+    var holds = 0;
+    const title = 'Friday screenings and discussion';
+    const description =
+        'A weekly pick for people who love great films. '
+        'Bring a friend and stay for a post-film discussion.';
+    Widget card({bool blocked = false}) => _app(
+      SingleChildScrollView(
+        child: CinemaRoomCard(
+          spotlight: true,
+          roomName: title,
+          description: description,
+          joined: true,
+          creatorBlocked: blocked,
+          onlineMemberCount: 8,
+          onlineGuestCount: 2,
+          placeholder: const ColoredBox(color: Colors.black),
+          onTap: () => opens++,
+          onLongPress: () => holds++,
+        ),
+      ),
+      height: 500,
+    );
+    await tester.pumpWidget(card());
+    await tester.pumpAndSettle();
+    final info = find.byIcon(Icons.info_outline_rounded);
+    final text = find.text(description);
+    await tester.ensureVisible(info);
+    Focus.of(tester.element(info)).requestFocus();
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(find.text(title)).maxLines, isNull);
+    expect(tester.widget<Text>(text).maxLines, isNull);
+    expect(tester.widget<Text>(text).overflow, TextOverflow.visible);
+    expect(find.byIcon(Icons.close_rounded), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(text).maxLines, 2);
+    await tester.ensureVisible(info);
+    await tester.tap(info);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(text);
+    await tester.pumpAndSettle();
+    await tester.tap(text);
+    await tester.longPress(text);
+    expect(opens, 0);
+    expect(holds, 0);
+    await tester.pumpWidget(card(blocked: true));
+    expect(info, findsNothing);
+    expect(tester.widget<Text>(text).maxLines, 2);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('the spotlight has just one keyboard entry for play', (
     tester,
   ) async {

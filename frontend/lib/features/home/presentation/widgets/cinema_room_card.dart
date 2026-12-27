@@ -1,6 +1,8 @@
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
+import 'package:flutter/services.dart';
 import 'package:synctv_app/l10n/l10n.dart';
 import 'package:synctv_app/src/generated/proto/client.pbenum.dart'
     as client_enum;
@@ -201,25 +203,17 @@ class CinemaRoomCard extends StatelessWidget {
                           .ROOM_DISCOVERY_ACCESS_SIGN_IN
                 ? l10n.signInToJoin
                 : l10n.joinRoom;
-            // The action button is the keyboard target. Keep the full stage
-            // tappable without adding a duplicate stop before the navigation.
-            return InkWell(
-              canRequestFocus: false,
-              excludeFromSemantics: onLongPress == null,
-              onTap: onTap,
-              onLongPress: onLongPress,
-              child: _Spotlight(
-                cover: cover,
-                sourceLabel: art?.sourceLabel,
-                room: this,
-                status: statusLabel,
-                unavailable: isUnavailable,
-                action: action,
-                favorite: favorite,
-                audience: audienceText,
-                audienceTooltip: audienceTooltip,
-                width: constraints.maxWidth,
-              ),
+            return _Spotlight(
+              cover: cover,
+              sourceLabel: art?.sourceLabel,
+              room: this,
+              status: statusLabel,
+              unavailable: isUnavailable,
+              action: action,
+              favorite: favorite,
+              audience: audienceText,
+              audienceTooltip: audienceTooltip,
+              width: constraints.maxWidth,
             );
           }
           final extra = (scale - 1).clamp(0.0, double.infinity);
@@ -872,7 +866,7 @@ class _RoomFrameState extends State<_RoomFrame> {
   }
 }
 
-class _Spotlight extends StatelessWidget {
+class _Spotlight extends StatefulWidget {
   const _Spotlight({
     required this.room,
     required this.cover,
@@ -898,7 +892,73 @@ class _Spotlight extends StatelessWidget {
   final double width;
 
   @override
+  State<_Spotlight> createState() => _SpotlightState();
+}
+
+class _SpotlightState extends State<_Spotlight> {
+  final _description = GlobalKey();
+  final _summary = GlobalKey();
+  final _scroll = ScrollController(keepScrollOffset: false);
+  bool _truncated = false;
+  double? _readingHeight;
+
+  bool get _expanded => _readingHeight != null;
+  bool get _canRead =>
+      widget.room.description.trim().isNotEmpty &&
+      widget.room.onTap != null &&
+      !widget.unavailable &&
+      !widget.room.creatorBlocked;
+
+  @override
+  void didUpdateWidget(_Spotlight oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_canRead ||
+        widget.width != oldWidget.width ||
+        widget.room.roomName != oldWidget.room.roomName ||
+        widget.room.description != oldWidget.room.description) {
+      _readingHeight = null;
+      _truncated = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  // Use the paragraphs Flutter already laid out. A short summary needs
+  // neither an extra button nor a second text measurement.
+  void _checkOverflow(Duration _) {
+    if (!mounted || _expanded || !_canRead) return;
+    final paragraph = _description.currentContext?.findRenderObject();
+    final truncated =
+        paragraph is RenderParagraph &&
+        paragraph.hasSize &&
+        paragraph.didExceedMaxLines;
+    if (_truncated != truncated) setState(() => _truncated = truncated);
+  }
+
+  void _toggle() {
+    final height = _expanded ? null : _summary.currentContext?.size?.height;
+    setState(() => _readingHeight = height);
+  }
+
+  void _page(int direction) {
+    if (!_scroll.hasClients) return;
+    final position = _scroll.position;
+    _scroll.jumpTo(
+      (position.pixels + direction * position.viewportDimension * .8).clamp(
+        position.minScrollExtent,
+        position.maxScrollExtent,
+      ),
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final room = widget.room;
+    final width = widget.width;
     final text = Theme.of(context).textTheme;
     final small = width < 520;
     final viewport = MediaQuery.sizeOf(context);
@@ -907,149 +967,201 @@ class _Spotlight extends StatelessWidget {
         ? context.l10n.unknownCreator
         : room.creatorName.trim();
     final description = room.description.trim();
+    final overflow = _expanded ? TextOverflow.visible : TextOverflow.ellipsis;
     final access = [
-      if (room.onTap == null || status != action) status,
+      if (room.onTap == null || widget.status != widget.action) widget.status,
       if (room.creatorBlocked) context.l10n.blockedCreator,
       if (room.details.isNotEmpty) room.details,
     ].join('   ·   ');
-    return CinemaBillboard(
-      backdrop: cover,
-      navigationInset: room.navigationInset,
-      credit: sourceLabel,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
+    if (!_expanded && _canRead) {
+      WidgetsBinding.instance.addPostFrameCallback(_checkOverflow);
+    }
+    final intro = <Widget>[
+      Row(
         children: [
-          if (access.isNotEmpty) ...[
-            Row(
-              children: [
-                if (unavailable || room.creatorBlocked)
-                  const Icon(Icons.block_rounded, color: Colors.white, size: 18)
-                else
-                  SizedBox(
-                    width: 3,
-                    height: 15,
-                    child: ColoredBox(
-                      color: Theme.of(context).colorScheme.primary,
-                    ),
-                  ),
-                const SizedBox(width: 9),
-                Flexible(
-                  child: Text(
-                    access,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: text.labelLarge?.copyWith(
-                      color: Colors.white,
-                      fontWeight: FontWeight.w600,
-                      letterSpacing: 0.8,
-                    ),
-                  ),
-                ),
-              ],
-            ),
+          if (widget.unavailable || room.creatorBlocked)
+            const Icon(Icons.block_rounded, color: Colors.white, size: 18)
+          else
             SizedBox(
-              height: short
-                  ? 6
-                  : small
-                  ? 9
-                  : 14,
+              width: 3,
+              height: 15,
+              child: ColoredBox(color: Theme.of(context).colorScheme.primary),
             ),
-          ],
-          Semantics(
-            header: true,
+          const SizedBox(width: 9),
+          Flexible(
             child: Text(
-              room.roomName,
+              access,
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
-              style: text.headlineLarge?.copyWith(
+              style: text.labelLarge?.copyWith(
                 color: Colors.white,
-                height: 1.12,
-                fontSize: short
-                    ? shortCinemaTitleSize(viewport)
-                    : (width * 0.058).clamp(32.0, 64.0),
-                letterSpacing: small ? -0.5 : -1.0,
-                fontWeight: FontWeight.w800,
-                shadows: const [Shadow(blurRadius: 8, color: Colors.black54)],
+                fontWeight: FontWeight.w600,
+                letterSpacing: 0.8,
               ),
             ),
           ),
-          SizedBox(
-            height: short
-                ? 10
-                : small
-                ? 12
-                : 18,
-          ),
-          Wrap(
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: 18,
-            runSpacing: 6,
+        ],
+      ),
+      SizedBox(
+        height: short
+            ? 6
+            : small
+            ? 9
+            : 14,
+      ),
+    ];
+    final title = Semantics(
+      header: true,
+      child: Text(
+        room.roomName,
+        maxLines: _expanded ? null : 2,
+        overflow: overflow,
+        style: text.headlineLarge?.copyWith(
+          color: Colors.white,
+          height: 1.12,
+          fontSize: short
+              ? shortCinemaTitleSize(viewport)
+              : (width * 0.058).clamp(32.0, 64.0),
+          letterSpacing: small ? -0.5 : -1.0,
+          fontWeight: FontWeight.w800,
+          shadows: const [Shadow(blurRadius: 8, color: Colors.black54)],
+        ),
+      ),
+    );
+    final metadata = <Widget>[
+      SizedBox(
+        height: short
+            ? 10
+            : small
+            ? 12
+            : 18,
+      ),
+      Wrap(
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 18,
+        runSpacing: 6,
+        children: [
+          Row(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  AppAvatar(
-                    name: creator,
-                    imageUrl: room.creatorAvatarUrl,
-                    radius: 11,
-                    backgroundColor: Colors.white24,
-                    foregroundColor: Colors.white,
-                    textStyle: text.labelMedium,
-                  ),
-                  const SizedBox(width: 8),
-                  Flexible(
-                    child: Text(
-                      creator,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: text.labelLarge?.copyWith(color: Colors.white),
-                    ),
-                  ),
-                ],
+              AppAvatar(
+                name: creator,
+                imageUrl: room.creatorAvatarUrl,
+                radius: 11,
+                backgroundColor: Colors.white24,
+                foregroundColor: Colors.white,
+                textStyle: text.labelMedium,
               ),
-              AppTooltip(
-                message: audienceTooltip,
-                child: AppBadge(
-                  label: Text(
-                    audience,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  icon: Icons.people_alt_outlined,
-                  iconSize: 16,
-                  textStyle: text.labelLarge,
-                  backgroundColor: Colors.transparent,
-                  color: Colors.white,
-                  padding: EdgeInsets.zero,
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  creator,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: text.labelLarge?.copyWith(color: Colors.white),
                 ),
               ),
             ],
           ),
-          if (description.isNotEmpty) ...[
-            SizedBox(
-              height: short
-                  ? 6
-                  : small
-                  ? 8
-                  : 16,
-            ),
-            Text(
-              description,
-              maxLines: short
-                  ? 1
-                  : small
-                  ? 2
-                  : 3,
-              overflow: TextOverflow.ellipsis,
-              style: text.bodyLarge?.copyWith(
-                fontSize: short || small ? 15 : 18,
-                height: 1.45,
-                color: Colors.white,
+          AppTooltip(
+            message: widget.audienceTooltip,
+            child: AppBadge(
+              label: Text(
+                widget.audience,
+                maxLines: _expanded ? null : 1,
+                overflow: overflow,
               ),
+              icon: Icons.people_alt_outlined,
+              iconSize: 16,
+              textStyle: text.labelLarge,
+              backgroundColor: Colors.transparent,
+              color: Colors.white,
+              padding: EdgeInsets.zero,
             ),
-          ],
-          if (room.onTap != null || favorite != null) ...[
+          ),
+        ],
+      ),
+    ];
+    final body = <Widget>[
+      if (description.isNotEmpty) ...[
+        SizedBox(
+          height: short
+              ? 6
+              : small
+              ? 8
+              : 16,
+        ),
+        Text(
+          description,
+          key: _description,
+          maxLines: _expanded
+              ? null
+              : short
+              ? 1
+              : small
+              ? 2
+              : 3,
+          overflow: overflow,
+          style: text.bodyLarge?.copyWith(
+            fontSize: short || small ? 15 : 18,
+            height: 1.45,
+            color: Colors.white,
+          ),
+        ),
+      ],
+    ];
+    final summary = Column(
+      key: _summary,
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (!_expanded && access.isNotEmpty) ...intro,
+        title,
+        // Keep the avatar mounted while the description uses this space.
+        Visibility(
+          key: const ValueKey('presence'),
+          visible: !_expanded,
+          maintainState: true,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: metadata,
+          ),
+        ),
+        ...body,
+      ],
+    );
+    final billboard = CinemaBillboard(
+      backdrop: widget.cover,
+      navigationInset: room.navigationInset,
+      credit: widget.sourceLabel,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (_readingHeight case final height?)
+            SizedBox(
+              height: height,
+              child: ScrollConfiguration(
+                behavior: ScrollConfiguration.of(context)
+                    .copyWith(scrollbars: false),
+                child: RawScrollbar(
+                  controller: _scroll,
+                  thumbVisibility: true,
+                  thumbColor: Colors.white54,
+                  radius: const Radius.circular(2),
+                  thickness: 3,
+                  child: AppSingleChildScrollView(
+                    controller: _scroll,
+                    padding: const EdgeInsets.only(right: 10),
+                    child: summary,
+                  ),
+                ),
+              ),
+            )
+          else
+            summary,
+          if (room.onTap != null || widget.favorite != null) ...[
             SizedBox(
               height: short
                   ? 14
@@ -1065,7 +1177,7 @@ class _Spotlight extends StatelessWidget {
                 if (room.onTap != null)
                   AppOverlayActionButton(
                     icon: Icons.play_arrow_rounded,
-                    label: action,
+                    label: widget.action,
                     onPressed: room.onTap,
                     minimumSize: const Size(148, 48),
                     padding: const EdgeInsets.symmetric(
@@ -1080,11 +1192,54 @@ class _Spotlight extends StatelessWidget {
                       fontWeight: FontWeight.w700,
                     ),
                   ),
-                ?favorite,
+                ?widget.favorite,
+                if (_canRead && _truncated)
+                  IconButtonTheme(
+                    data: IconButtonThemeData(
+                      style: IconButton.styleFrom(
+                        backgroundColor: Colors.white24,
+                        foregroundColor: Colors.white,
+                        hoverColor: Colors.white24,
+                        shape: const CircleBorder(),
+                      ),
+                    ),
+                    child: Semantics(
+                      expanded: _expanded,
+                      child: AppIconButton(
+                        tooltip: _expanded
+                            ? context.l10n.close
+                            : context.l10n.roomInformation,
+                        icon: _expanded
+                            ? Icons.close_rounded
+                            : Icons.info_outline_rounded,
+                        onPressed: _toggle,
+                        // Keep Escape for closing details when keyboard-focused.
+                        showTooltip: false,
+                      ),
+                    ),
+                  ),
               ],
             ),
           ],
         ],
+      ),
+    );
+    // While reading, an incidental tap or long press on the text must
+    // neither enter nor manage the room. Explicit controls remain active.
+    return CallbackShortcuts(
+      bindings: {
+        if (_expanded) ...{
+          const SingleActivator(LogicalKeyboardKey.escape): _toggle,
+          const SingleActivator(LogicalKeyboardKey.pageDown): () => _page(1),
+          const SingleActivator(LogicalKeyboardKey.pageUp): () => _page(-1),
+        },
+      },
+      child: InkWell(
+        canRequestFocus: false,
+        excludeFromSemantics: _expanded || room.onLongPress == null,
+        onTap: _expanded ? null : room.onTap,
+        onLongPress: _expanded ? null : room.onLongPress,
+        child: billboard,
       ),
     );
   }
