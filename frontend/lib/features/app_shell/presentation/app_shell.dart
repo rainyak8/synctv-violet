@@ -86,6 +86,7 @@ class _AppShellState extends State<AppShell> {
   bool _handlingAuthError = false;
   bool _logoutInProgress = false;
   bool _startRoomHandled = false;
+  Timer? _inviteFeedTimer;
 
   HomeGateway get _gateway => widget.dependencies.homeGateway;
 
@@ -118,6 +119,7 @@ class _AppShellState extends State<AppShell> {
     _taxonomyOperations.invalidate();
     _authErrorSubscription?.cancel();
     _startupUpdateCheckTimer?.cancel();
+    _inviteFeedTimer?.cancel();
     _roomSearchController.dispose();
     super.dispose();
   }
@@ -241,11 +243,13 @@ class _AppShellState extends State<AppShell> {
   }
 
   void _checkLoginAndLoadData() {
-    unawaited(_loadRooms());
+    final invite = widget.initialInvite ?? _startRoomId.trim();
+    final deferFeed = _isAccountSession && invite.isNotEmpty;
+    if (!deferFeed) unawaited(_loadRooms());
     if (_isAccountSession) {
       unawaited(_fetchUserInfo());
     }
-    _openStartRoomIfRequested();
+    _openStartRoomIfRequested(invite, deferFeed: deferFeed);
   }
 
   Future<void> _loadRoomTaxonomy({bool refresh = false}) {
@@ -320,17 +324,32 @@ class _AppShellState extends State<AppShell> {
     }
   }
 
-  void _openStartRoomIfRequested() {
-    final value = widget.initialInvite ?? _startRoomId.trim();
+  void _openStartRoomIfRequested(String value, {required bool deferFeed}) {
     if (_startRoomHandled || value.isEmpty) return;
     _startRoomHandled = true;
+    final generation = _roomLoadGeneration;
+    void loadFeedIfNeeded() {
+      if (deferFeed && mounted && generation == _roomLoadGeneration) {
+        unawaited(_loadRooms());
+      }
+    }
+
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
       final epoch = _homeStateEpoch.capture();
       try {
         final roomId = RoomInviteService.parse(value).roomId;
+        // A stalled lookup should not leave the rest of the app unusable.
+        if (deferFeed) {
+          _inviteFeedTimer = Timer(
+            const Duration(seconds: 2),
+            loadFeedIfNeeded,
+          );
+        }
         final room = await _gateway.getRoom(roomId);
+        _inviteFeedTimer?.cancel();
         if (mounted && _homeStateEpoch.isCurrent(epoch)) {
+          if (!room.joined) loadFeedIfNeeded();
           await _handleJoinRoom(room);
         }
       } catch (e) {
@@ -340,6 +359,11 @@ class _AppShellState extends State<AppShell> {
             context.l10n.openRoomFailed(e.toString()),
           );
         }
+      } finally {
+        // Successful navigation refreshes the feed when the viewer leaves.
+        // Restore it here for a cancelled, rejected or malformed invitation.
+        _inviteFeedTimer?.cancel();
+        loadFeedIfNeeded();
       }
     });
   }

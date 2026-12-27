@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' show ClientException;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:synctv_app/core/time/synced_clock.dart';
 import 'package:synctv_app/data/synctv_api/synctv_service.dart';
@@ -107,6 +108,63 @@ void main() {
     expect(SyncedClock.isSynced, isTrue);
     expect(SyncedClock.estimatedLatency, isNotNull);
   });
+
+  test('app and room can share the initial clock request', () async {
+    final started = Completer<void>();
+    final release = Completer<void>();
+    var requests = 0;
+    await serve((request) async {
+      requests++;
+      if (!started.isCompleted) started.complete();
+      await release.future;
+      await replyTime(request);
+    });
+    final app = SyncTvService.syncServerTime();
+    await started.future;
+    final room = SyncTvService.syncServerTime();
+    release.complete();
+    await Future.wait([app, room]);
+    expect(requests, 1);
+    expect(SyncedClock.isSynced, isTrue);
+    await SyncTvService.syncServerTime(refresh: true);
+    expect(requests, 2);
+  });
+
+  test(
+    'a previous endpoint cannot replace live transport capabilities',
+    () async {
+      final started = Completer<void>();
+      final release = Completer<void>();
+      await serve((request) async {
+        started.complete();
+        await release.future;
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(
+          jsonEncode({
+            'serverName': 'previous',
+            'serverId': 'previous',
+            'transports': [
+              {'kind': 1, 'path': '/ws/rooms/{roomId}'},
+            ],
+          }),
+        );
+        await request.response.close();
+      });
+      // The VM closes open connections on a server switch. A transport that
+      // has already buffered the old response can still deliver it instead.
+      final stale = SyncTvService.getServerInfo().then<void>(
+        (info) => expect(info.serverName, 'previous'),
+        onError: (Object e) => expect(e, isA<ClientException>()),
+      );
+      await started.future;
+      await serve((request) => reply(request, 'current'));
+      await SyncTvService.getServerInfo();
+      expect(SyncTvService.cachedRealtimeTransports, isEmpty);
+      release.complete();
+      await stale;
+      expect(SyncTvService.cachedRealtimeTransports, isEmpty);
+    },
+  );
 
   test('a failed refresh preserves calibration until a good reply', () async {
     var available = false;

@@ -67,6 +67,42 @@ void main() {
     expect(f.video.current, 1);
   }
 
+  for (final pending in [true, false]) {
+    testWidgets('late P2P settings keep HTTP playback (pending: $pending)', (
+      t,
+    ) async {
+      final f = _Room();
+      await open(t, f);
+      if (!pending) {
+        f.video.ready();
+        await step(t);
+      }
+      f.incoming.add(
+        RoomRealtimeMessage(
+          kind: RoomRealtimeMessageKind.roomSettings,
+          resourceObserveId: 'room_settings',
+          roomSettings: SyncTvRoomSettings(p2pMediaEnabled: false),
+        ),
+      );
+      await step(t);
+      expect(f.video.current, 1);
+      expect(f.video.log, isNot(contains('dispose1')));
+      if (pending) {
+        f.video.ready();
+        await step(t);
+      }
+      expect(player, findsOneWidget);
+      f.status('two');
+      await step(t);
+      expect(f.video.current, 2);
+      f.video.ready();
+      await step(t);
+      expect(f.commands, isEmpty);
+      await t.pumpWidget(const SizedBox());
+      await step(t, 21000);
+    });
+  }
+
   for (final scenario in ['retry', 'escape', 'back', 'next']) {
     testWidgets('fullscreen episode change supports $scenario', (t) async {
       final f = _Room();

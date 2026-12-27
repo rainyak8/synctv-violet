@@ -74,6 +74,7 @@ class SyncTvService {
   static SyncTvApiClient get _api => _runtime.api;
   static SyncTvDomainServices _domains = _createDomains();
   static int _serverTimeSyncRevision = 0;
+  static Future<void>? _pendingTimeSync;
   static bool _initialized = false;
 
   static Stream<void> get onAuthError => _runtime.onAuthError;
@@ -402,7 +403,9 @@ class SyncTvService {
   }
 
   static Future<ServerInfo> getServerInfo({bool refresh = false}) async {
+    final generation = _api.endpointGeneration;
     final info = await _domains.publicRooms.getServerInfo(refresh: refresh);
+    if (!_api.isEndpointGenerationCurrent(generation)) return info;
     _cachedRealtimeTransports = info.realtimeTransports;
     _cachedWebTransportCertificateHash = info.webTransportCertificateHash;
     return info;
@@ -446,7 +449,21 @@ class SyncTvService {
   }
 
   static Future<void> syncServerTime({bool refresh = false}) async {
-    if (!refresh && SyncedClock.isSynced) return;
+    if (!refresh) {
+      if (SyncedClock.isSynced) return;
+      final pending = _pendingTimeSync;
+      if (pending != null) return pending;
+    }
+    final request = _sampleServerTime();
+    _pendingTimeSync = request;
+    try {
+      await request;
+    } finally {
+      if (identical(request, _pendingTimeSync)) _pendingTimeSync = null;
+    }
+  }
+
+  static Future<void> _sampleServerTime() async {
     final revision = ++_serverTimeSyncRevision;
     final endpointGeneration = _api.endpointGeneration;
     try {
@@ -478,6 +495,7 @@ class SyncTvService {
 
   static void _invalidateServerTime() {
     _serverTimeSyncRevision++;
+    _pendingTimeSync = null;
     SyncedClock.reset();
   }
 

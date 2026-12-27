@@ -214,7 +214,14 @@ class SyncTvHomeGateway implements HomeGateway, SpotlightProvider {
 
   @override
   Future<SyncTvRoom> getRoom(String roomId) {
-    return SyncTvService.getRoomDiscovery(roomId);
+    final room = SyncTvService.getRoomDiscovery(roomId);
+    if (sessionIdentity is AccountSessionIdentity) {
+      // Resolve public transport capabilities alongside invite discovery.
+      // The room shares the cached or pending lookup and handles failures.
+      // Tickets and playback still require a successful join.
+      SyncTvService.getServerInfo().ignore();
+    }
+    return room;
   }
 
   @override

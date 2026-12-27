@@ -784,9 +784,20 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
 
   Future<void> _applyP2pPreference() async {
     if (!mounted || _isDisposing) return;
+    var reloadPlayback = false;
     await _p2pEngineOperations.run(() async {
       if (!mounted || _isDisposing) return;
       final currentEngine = _p2pMediaEngine;
+      // Settings and membership can arrive after the playback snapshot.
+      // Without an engine, active resources or a swarm offer, a preference
+      // change cannot reroute this player. Restarting it cancels the signed
+      // link lookup (or an in-flight seek) and opens the same HTTP file.
+      final offer =
+          _currentStatus?.entry?.selectedPlaybackUrlOption?.p2pDelivery;
+      reloadPlayback =
+          currentEngine != null ||
+          _activeP2pResources.isNotEmpty ||
+          (offer != null && offer.swarmId.isNotEmpty);
       final modeChanged =
           currentEngine != null &&
           currentEngine.securityMode != widget.p2pMediaPreferences.securityMode;
@@ -819,7 +830,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
         await currentEngine.dispose();
       }
     });
-    if (!mounted || _isDisposing) return;
+    if (!mounted || _isDisposing || !reloadPlayback) return;
     final status = _currentStatus;
     final rawUrl = status?.entry?.url ?? '';
     if (!mounted || rawUrl.isEmpty) return;
@@ -1036,7 +1047,8 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     // video_player remember its previous play state and replay it on resume.
     if (state == AppLifecycleState.paused) {
       _pausedBySystem =
-          !_pictureInPicture.active.value && !_playbackModeConfig.freeModeEnabled;
+          !_pictureInPicture.active.value &&
+          !_playbackModeConfig.freeModeEnabled;
       if (_pausedBySystem && !_isDisposing) {
         _playbackSyncGeneration++;
         _isSyncing = false;
@@ -1077,7 +1089,16 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
   }
 
   void _startDiagnosticsTimers() {
-    unawaited(_syncRoomServerTime());
+    // Invite navigation usually follows app startup within one round trip.
+    // Share that sample, but still refresh on entry after browsing for a while.
+    final syncedAt = SyncedClock.syncedAt;
+    unawaited(
+      _syncRoomServerTime(
+        refresh:
+            syncedAt != null &&
+            DateTime.now().difference(syncedAt) >= const Duration(seconds: 30),
+      ),
+    );
     _syncTimer = Timer.periodic(const Duration(seconds: 30), (_) {
       unawaited(_syncRoomServerTime());
     });
@@ -1126,11 +1147,14 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     _p2pMetricsSampledAt = now;
   }
 
-  Future<void> _syncRoomServerTime() async {
+  Future<void> _syncRoomServerTime({bool refresh = true}) async {
     if (_isDisposing || _serverTimeSyncInFlight) return;
     _serverTimeSyncInFlight = true;
     try {
-      await _sessionGateway.syncServerTime(refresh: true);
+      await _sessionGateway.syncServerTime(refresh: refresh);
+      if (!refresh && !SyncedClock.isSynced && mounted && !_isDisposing) {
+        await _sessionGateway.syncServerTime(refresh: true);
+      }
     } finally {
       _serverTimeSyncInFlight = false;
       if (!_isDisposing && mounted) setState(() {});
@@ -2287,7 +2311,8 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
             !_playbackModeConfig.freeModeEnabled &&
             !_pictureInPicture.active.value) &&
         canDriveRoomPlayer(
-          nativeInteractionPending: controller.nativeFullscreenInteractionPending,
+          nativeInteractionPending:
+              controller.nativeFullscreenInteractionPending,
           explicit: forceSeek || alignOnOpen,
           newRoomCommand: newRoomCommand,
           awaitingRoomClock: _awaitingRoomClock,
@@ -3313,7 +3338,8 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
                 pausing != null && pausing.isPlaying && !pausing.isBuffering
                 ? pausing.position
                 : null,
-            buffered: pausing?.buffered.map((r) => (r.start, r.end)) ?? const [],
+            buffered:
+                pausing?.buffered.map((r) => (r.start, r.end)) ?? const [],
             nativeInteractionPending:
                 controller.nativeFullscreenInteractionPending,
           );

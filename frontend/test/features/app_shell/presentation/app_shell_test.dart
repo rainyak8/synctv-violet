@@ -100,6 +100,46 @@ void main() {
     await tester.pump(const Duration(seconds: 5));
   });
 
+  testWidgets('member invite has priority over the hidden home feed', (
+    tester,
+  ) async {
+    final harness = await _pumpShell(
+      tester,
+      authenticated: true,
+      initialInvite: '/rooms/join?room_id=room_invited',
+      waitForHome: false,
+    );
+    final home = harness.home;
+    expect(home.roomLookups, ['room_invited']);
+    expect(home.discoveryPages, isEmpty);
+    expect(home.labelLoads, 0);
+    home.room.completeError(StateError('room no longer available'));
+    await tester.pumpAndSettle();
+    expect(home.discoveryPages, [1]);
+    expect(home.labelLoads, 1);
+    await tester.pump(const Duration(seconds: 5));
+    expect(home.roomLookups, ['room_invited']);
+  });
+
+  testWidgets('a stalled invite releases the feed once', (tester) async {
+    final harness = await _pumpShell(
+      tester,
+      authenticated: true,
+      initialInvite: '/rooms/join?room_id=room_invited',
+      waitForHome: false,
+    );
+    final home = harness.home;
+    await tester.pump(const Duration(milliseconds: 1900));
+    expect(home.discoveryPages, isEmpty);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(home.discoveryPages, [1]);
+    home.room.completeError(StateError('late failure'));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(home.discoveryPages, [1]);
+  });
+
   testWidgets('returning from account reloads discovery and blocked creators', (
     tester,
   ) async {
@@ -1165,6 +1205,7 @@ Future<
 _pumpShell(
   WidgetTester tester, {
   bool authenticated = false,
+  bool waitForHome = true,
   String? initialInvite,
   int userFetchFailures = 0,
   Completer<SyncTvUser>? pendingUser,
@@ -1213,7 +1254,7 @@ _pumpShell(
       ),
     ),
   );
-  await tester.pumpAndSettle();
+  if (waitForHome) await tester.pumpAndSettle();
   return (navigator: navigator, home: home, management: management);
 }
 
