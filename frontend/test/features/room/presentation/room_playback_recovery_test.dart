@@ -103,6 +103,28 @@ void main() {
     });
   }
 
+  testWidgets('a dormant swarm offer cannot restart the HTTP player', (
+    t,
+  ) async {
+    final f = _Room()..offerSwarm = true;
+    await open(t, f);
+    expect(f.p2p.enabled, isFalse);
+    f.incoming.add(
+      RoomRealtimeMessage(
+        kind: RoomRealtimeMessageKind.roomSettings,
+        roomSettings: SyncTvRoomSettings(p2pMediaEnabled: false),
+      ),
+    );
+    await step(t);
+    expect(f.video.current, 1);
+    f.video.ready();
+    await step(t);
+    expect(player, findsOneWidget);
+    expect(f.video.log, isNot(contains('dispose1')));
+    await t.pumpWidget(const SizedBox());
+    await step(t, 21000);
+  });
+
   for (final scenario in ['retry', 'escape', 'back', 'next']) {
     testWidgets('fullscreen episode change supports $scenario', (t) async {
       final f = _Room();
@@ -286,6 +308,7 @@ class _Room
   final video = _VideoPlatform();
   int version = 0;
   bool free = false;
+  bool offerSwarm = false;
   @override
   int get uploadedBytes => 0;
   @override
@@ -301,11 +324,29 @@ class _Room
   @override
   bool get isConnected => true;
   void status(String episode, {bool play = false, double time = 45.3}) {
+    final url = 'https://video.test/$episode.mp4';
     final entry = RoomMediaEntry(
       id: episode,
       name: 'Episode $episode',
-      url: 'https://video.test/$episode.mp4',
+      url: url,
       type: 'mp4',
+      selectedPlaybackMode: offerSwarm ? 'direct' : '',
+      playbackModes: [
+        if (offerSwarm)
+          SyncTvPlaybackModeOption(
+            key: 'direct',
+            urls: [
+              SyncTvPlaybackUrlOption(
+                url: url,
+                name: 'original',
+                p2pDelivery: const P2pResourceDelivery(
+                  swarmId: 'fixture',
+                  swarmTicket: 'offer',
+                ),
+              ),
+            ],
+          ),
+      ],
     );
     final next = SyncTvPlaybackStatus(
       entry: entry,

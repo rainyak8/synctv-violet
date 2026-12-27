@@ -789,7 +789,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       if (!mounted || _isDisposing) return;
       final currentEngine = _p2pMediaEngine;
       // Settings and membership can arrive after the playback snapshot.
-      // Without an engine, active resources or a swarm offer, a preference
+      // Without an engine, active resources or a usable offer, a preference
       // change cannot reroute this player. Restarting it cancels the signed
       // link lookup (or an in-flight seek) and opens the same HTTP file.
       final offer =
@@ -797,7 +797,11 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       reloadPlayback =
           currentEngine != null ||
           _activeP2pResources.isNotEmpty ||
-          (offer != null && offer.swarmId.isNotEmpty);
+          (widget.p2pMediaPreferences.enabled &&
+              _canUseP2pMedia &&
+              !_viewerQuality.usingRendition &&
+              offer != null &&
+              offer.swarmId.isNotEmpty);
       final modeChanged =
           currentEngine != null &&
           currentEngine.securityMode != widget.p2pMediaPreferences.securityMode;
