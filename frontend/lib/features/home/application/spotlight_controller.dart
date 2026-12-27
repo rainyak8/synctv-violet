@@ -223,14 +223,17 @@ class SpotlightController extends ChangeNotifier {
     if (_retries < delays.length - 1) _retries++;
     _debounce = Timer(Duration(seconds: delay), () async {
       if (!_valid(revision)) return;
+      final bool allowed;
       try {
-        final allowed = await _hasAccess();
-        if (!_valid(revision)) return;
-        if (!allowed) return _denied();
-        await _load(_target!, revision);
+        allowed = await _hasAccess();
       } catch (error) {
-        if (_transient(error)) _retry(revision);
+        if (!_valid(revision)) return;
+        if (_transient(error)) return _retry(revision);
+        return _denied();
       }
+      if (!_valid(revision)) return;
+      if (!allowed) return _denied();
+      await _load(_target!, revision);
     });
   }
 

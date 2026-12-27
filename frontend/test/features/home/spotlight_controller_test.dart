@@ -393,6 +393,94 @@ void main() {
     );
   }
 
+  Future<Completer<bool>> pendingRetryAccess(WidgetTester tester) async {
+    useAlist();
+    preview.frame = () => Stream.error(const PreviewUnavailable());
+    await tester.pumpWidget(preview.home());
+    preview.events.add(
+      _event('med_A', provider: SourceProvider.SOURCE_PROVIDER_ALIST),
+    );
+    await tester.pump(_settle);
+    final access = Completer<bool>();
+    preview.gate = access.future;
+    await tester.pump(const Duration(seconds: 5));
+    expect(preview.accessChecks, 2);
+    expect(preview.events.hasListener, isTrue);
+    expect(preview.playbackReads, 1);
+    return access;
+  }
+
+  testWidgets('retry access rejection releases the public watch immediately', (
+    tester,
+  ) async {
+    final access = await pendingRetryAccess(tester);
+    access.completeError(StateError('room access denied'));
+    await tester.pump();
+    expect(preview.events.hasListener, isFalse);
+    preview.events.add(_event('med_B'));
+    await tester.pump(const Duration(minutes: 5));
+    expect(preview.accessChecks, 2);
+    expect(preview.mediaReads, 1);
+    expect(preview.playbackReads, 1);
+    expect(find.byType(RawImage), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('stale retry access rejection cannot remove new artwork', (
+    tester,
+  ) async {
+    final access = await pendingRetryAccess(tester);
+    preview.gate = null;
+    preview.media = (id) async => _item(id);
+    preview.events.add(_event('med_B'));
+    await tester.pump(_settle);
+    await tester.pump();
+    final image = tester.widget<RawImage>(find.byType(RawImage)).image!;
+    access.completeError(StateError('old lookup failed'));
+    await tester.pump();
+    expect(preview.events.hasListener, isTrue);
+    expect(tester.widget<RawImage>(find.byType(RawImage)).image, same(image));
+    expect(image.debugDisposed, isFalse);
+    expect(preview.playbackReads, 1);
+    await tester.pumpWidget(const SizedBox());
+    expect(image.debugDisposed, isTrue);
+  });
+
+  testWidgets('retry access failure after backgrounding cannot deny a return', (
+    tester,
+  ) async {
+    final access = await pendingRetryAccess(tester);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    expect(preview.events.hasListener, isFalse);
+    preview.gate = null;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(preview.accessChecks, 3);
+    access.completeError(StateError('previous access check'));
+    await tester.pump();
+    expect(preview.events.hasListener, isTrue);
+    expect(preview.playbackReads, 1);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a transient retry access failure keeps the backoff', (
+    tester,
+  ) async {
+    final access = await pendingRetryAccess(tester);
+    preview.gate = null;
+    preview.frame = () => Stream.value((image: _image(), frameId: 'a' * 32));
+    access.completeError(TimeoutException('offline'));
+    await tester.pump();
+    expect(preview.events.hasListener, isTrue);
+    await tester.pump(const Duration(seconds: 129));
+    expect(preview.playbackReads, 1);
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump();
+    expect(preview.playbackReads, 2);
+    expect(find.byType(RawImage), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets(
     'a public AList response arriving after a privacy change is discarded',
     (tester) async {
