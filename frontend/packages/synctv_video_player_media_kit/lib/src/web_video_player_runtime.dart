@@ -557,6 +557,45 @@ class WebVideoPlayerRuntime
                 .getProperty<JSNumber?>('deviceMemory'.toJS)
                 ?.toDartDouble,
           );
+    const errorRetries = 2;
+    var denied = false;
+
+    // hls.js normally treats a status of zero as retryable only when
+    // navigator.onLine is false. A connection reset can leave it true.
+    // Use the existing one- and two-second backoffs when playback can
+    // cover the wait plus a second to resume the same fragment.
+    JSBoolean retryFragment(
+      JSAny? _,
+      JSNumber count,
+      JSBoolean timeout,
+      JSAny? response,
+      JSBoolean normal,
+    ) {
+      final attempt = count.toDartInt;
+      if (denied ||
+          !_isCurrentMediaGeneration(generation) ||
+          attempt < 0 ||
+          attempt >= errorRetries) {
+        return false.toJS;
+      }
+      if (normal.toDart || timeout.toDart || _readInt(response, 'code') != 0) {
+        return normal;
+      }
+      if (!_initialized || _video.seeking || _video.readyState < 2) {
+        return false.toJS;
+      }
+      final position = _video.currentTime;
+      final speed = _video.playbackRate;
+      final needed = (attempt == 0 ? 2 : 3) * (speed > 1 ? speed : 1);
+      final ranges = _video.buffered;
+      for (var i = 0; i < ranges.length; i++) {
+        if (ranges.start(i) <= position && ranges.end(i) - position >= needed) {
+          return true.toJS;
+        }
+      }
+      return false.toJS;
+    }
+
     final config = <String, Object?>{
       'enableWorker': true,
       'lowLatencyMode': !_mkvHls,
@@ -590,9 +629,11 @@ class WebVideoPlayerRuntime
                 'maxRetryDelayMs': 1000,
               },
               'errorRetry': {
-                'maxNumRetry': 2,
+                'maxNumRetry': errorRetries,
                 'retryDelayMs': 1000,
                 'maxRetryDelayMs': 4000,
+                if (rendition != null && policy == 'fragLoadPolicy')
+                  'shouldRetry': retryFragment.toJS,
               },
             },
           },
@@ -604,6 +645,20 @@ class WebVideoPlayerRuntime
     final events = constructor.getProperty<JSObject>('Events'.toJS);
     final fatalErrorPolicy = WebHlsFatalErrorPolicy();
     _bindEngineEvent(hls, events.getProperty<JSAny>('ERROR'.toJS), (_, data) {
+      if (denied) return;
+      final statusCode = _readInt(
+        _asObject(data)?.getProperty<JSAny?>('response'.toJS),
+        'code',
+      );
+      // All levels of a rendition use the same signed grant. Stop before
+      // hls.js can try another level after that grant has been rejected.
+      if (rendition != null &&
+          (statusCode == 401 || statusCode == 403 || statusCode == 410)) {
+        denied = true;
+        hls.callMethod<JSAny?>('stopLoad'.toJS);
+        _reportHlsFatal(data, statusCode: statusCode);
+        return;
+      }
       // hls.js emits ERROR as fatal only after its internal retries are
       // exhausted, so a fatal error still admits in-place recovery; rebuilding
       // the player (which also restarts the media from scratch) is the last
@@ -615,10 +670,6 @@ class WebVideoPlayerRuntime
       // manifest), so manifest failures recover via loadSource().
       if (_readBool(data, 'fatal') != true) return;
       final details = _readString(data, 'details');
-      final statusCode = _readInt(
-        _asObject(data)?.getProperty<JSAny?>('response'.toJS),
-        'code',
-      );
       // A rendition already had hls.js's internal retries. Let the room
       // player restore the original once, without a second retry loop here.
       if (rendition != null) {

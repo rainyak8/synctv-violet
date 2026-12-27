@@ -10,6 +10,75 @@ import 'package:media_kit/media_kit.dart';
 import 'package:synctv_video_player_media_kit/src/web_video_player_runtime.dart';
 import 'package:web/web.dart' as web;
 
+JSObject _fragmentRetry(JSObject config) => config
+    .getProperty<JSObject>('fragLoadPolicy'.toJS)
+    .getProperty<JSObject>('default'.toJS)
+    .getProperty<JSObject>('errorRetry'.toJS);
+
+bool _retry(
+  JSObject policy, {
+  int count = 0,
+  int? status = 0,
+  bool timeout = false,
+  bool normal = false,
+}) => policy.callMethodVarArgs<JSBoolean>('shouldRetry'.toJS, [
+  policy,
+  count.toJS,
+  timeout.toJS,
+  status == null ? null : {'code': status}.jsify(),
+  normal.toJS,
+]).toDart;
+
+void _checkBufferedRetries(JSObject config, web.HTMLVideoElement video) {
+  final retry = _fragmentRetry(config);
+  expect(retry.getProperty<JSNumber>('maxNumRetry'.toJS).toDartInt, 2);
+  expect(_retry(retry), isFalse);
+  expect(_retry(retry, status: 503, normal: true), isTrue);
+  void mock(String name, JSAny value) {
+    globalContext
+        .getProperty<JSObject>('Object'.toJS)
+        .callMethod<JSAny?>(
+          'defineProperty'.toJS,
+          video,
+          name.toJS,
+          {'configurable': true, 'value': value}.jsify(),
+        );
+  }
+
+  var start = 0.0;
+  var end = 20.0;
+  mock(
+    'buffered',
+    JSObject()
+      ..setProperty('length'.toJS, 1.toJS)
+      ..setProperty('start'.toJS, ((JSNumber _) => start.toJS).toJS)
+      ..setProperty('end'.toJS, ((JSNumber _) => end.toJS).toJS),
+  );
+  mock('readyState', 4.toJS);
+  mock('seeking', false.toJS);
+  video.playbackRate = 1.5;
+  video.dispatchEvent(web.Event('loadedmetadata'));
+  expect(_retry(retry), isTrue);
+  expect(_retry(retry, count: 1), isTrue);
+  expect(_retry(retry, count: 2), isFalse);
+  expect(_retry(retry, count: 2, normal: true), isFalse);
+  expect(_retry(retry, timeout: true), isFalse);
+  for (final status in [null, 401, 403, 410, 429, 503]) {
+    expect(_retry(retry, status: status), isFalse);
+  }
+  mock('seeking', true.toJS);
+  expect(_retry(retry), isFalse);
+  mock('seeking', false.toJS);
+  start = 1; // A buffered range ahead of the playhead does not count.
+  expect(_retry(retry), isFalse);
+  start = 0;
+  end = 3.5;
+  expect(_retry(retry), isTrue);
+  expect(_retry(retry, count: 1), isFalse);
+  end = 2.9;
+  expect(_retry(retry), isFalse);
+}
+
 void main() {
   test('rendition rewind is bounded on small and unknown devices', () {
     expect(renditionRewindSeconds(0.5), 24);
@@ -28,6 +97,7 @@ void main() {
     final handlers = <JSFunction>[];
     final callbacks = <String, JSFunction>{};
     late JSObject engine;
+    var stopped = 0;
     final errors = <Object>[];
     final constructor = ((JSObject config) {
       configs.add(config);
@@ -46,6 +116,12 @@ void main() {
           ((JSString url) => sources.add(url.toDart)).toJS,
         )
         ..setProperty('attachMedia'.toJS, ((JSAny media) {}).toJS)
+        ..setProperty(
+          'stopLoad'.toJS,
+          (() {
+            stopped++;
+          }).toJS,
+        )
         ..setProperty('destroy'.toJS, (() {}).toJS);
       return engine;
     }).toJS;
@@ -129,6 +205,10 @@ void main() {
         configs.last.getProperty<JSNumber?>('startLevel'.toJS)?.toDartInt,
         name == 'adaptive' ? 0 : isNull,
       );
+      _checkBufferedRetries(configs.last, video as web.HTMLVideoElement);
+      if (configs.length > 1) {
+        expect(_retry(_fragmentRetry(configs.first), normal: true), isFalse);
+      }
     }
     void failLoad(JSFunction handler, int code) {
       handler.callAsFunction(
@@ -153,5 +233,34 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     expect((errors.last as PlatformException).message, contains('http 403'));
     expect(sources, hasLength(3));
+    for (final status in [401, 403, 410]) {
+      await runtime.open(
+        Media(sources.first, extras: const {'formatHint': 'hls'}),
+      );
+      final before = errors.length;
+      final initial = stopped;
+      for (final fatal in [false, true]) {
+        handlers.last.callAsFunction(
+          null,
+          'error'.toJS,
+          {
+            'type': 'networkError',
+            'fatal': fatal,
+            'details': 'fragLoadError',
+            'response': {'code': status},
+          }.jsify(),
+        );
+      }
+      await Future<void>.delayed(Duration.zero);
+      expect(stopped, initial + 1);
+      expect(errors, hasLength(before + 1));
+      expect(
+        (errors.last as PlatformException).message,
+        contains('http $status'),
+      );
+      expect(_retry(_fragmentRetry(configs.last), normal: true), isFalse);
+    }
+    await runtime.dispose();
+    expect(_retry(_fragmentRetry(configs.last), normal: true), isFalse);
   });
 }
