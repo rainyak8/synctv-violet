@@ -85,7 +85,7 @@ function setup(t, alter = () => {}, flags = {}) {
         const receive = port2.onmessage;
         port2.onmessage = event => { receive(event); flags.advance(); };
       }
-      port1.postMessage({type: 'pull'});
+      if (!flags.holdPull?.(range)) port1.postMessage({type: 'pull'});
     });
   }
   return {open, read, requests, api: window.VioletReader};
@@ -1818,3 +1818,254 @@ test('a stalled signed window with usable blocks gets only one exact ordinary Ra
     }
   }
 });
+
+async function idleWindow(t, mode) {
+  const start = 42 * block, delivered = 3 * block;
+  const expiry = 4102444800000;
+  let now = expiry - 100000, cancel, stopped = 0;
+  const timers = new Map(), failures = [], controller = new AbortController();
+  const state = Object.assign(new EventTarget(), video, {readyState: 4, paused: true, seeking: false});
+  if (mode === 'register') {
+    const add = state.addEventListener.bind(state);
+    state.addEventListener = (...args) => { add(...args); controller.abort(); };
+  }
+  const consumed = Promise.withResolvers(), resumed = Promise.withResolvers();
+  const checking = Promise.withResolvers(), checked = Promise.withResolvers();
+  const {open, read, requests} = setup(t, (row, n, signal) => {
+    if (n === 1) {
+      indexResponse(row);
+      if (mode === 'finite-split') {
+        // A jump can cancel the gzip prefix before block 35 arrives.
+        const firstHalf = row.body.subarray(0, Math.floor(row.body.length / 2));
+        row.body = new ReadableStream({start(c) {
+          c.enqueue(firstHalf);
+          signal.addEventListener('abort', () => c.error(Error('aborted')), {once: true});
+        }});
+      }
+      return;
+    }
+    if (n === 3 && mode.startsWith('sw-')) {
+      checking.resolve();
+      if (mode === 'sw-denied') row.status = 403;
+      if (mode === 'sw-changed') row.headers.ETag = '"replacement"';
+      return checked.promise;
+    }
+    if (n === 3 && mode === 'denied') row.status = 403;
+    if (n === 3 && mode === 'changed') row.headers.ETag = '"other"';
+    if (n !== 2 && !(n === 3 && mode === 'again')) return;
+    const data = Buffer.from(row.body.subarray(0, delivered + 117));
+    data.fill(255, delivered);
+    row.body = new ReadableStream({
+      start(c) {
+        c.enqueue(data);
+        signal.addEventListener('abort', () => c.error(Error('aborted')), {once: true});
+      },
+      cancel() {
+        stopped++;
+        if (mode === 'before') controller.abort();
+      },
+    });
+  }, {
+    index: true, video: state, clock: timings(), date: {now: () => now},
+    onStream: (_, stop) => { cancel = stop; },
+    holdPull: range => mode === 'sw-idle' && range !== 'bytes=' + start + '-',
+    cancel(_, n) {
+      if (n === 3) consumed.resolve();
+      if (n === 6) resumed.resolve();
+      return false;
+    },
+    setTimer(fn, ms) { timers.set(fn, ms); return fn; },
+    clearTimer(fn) { timers.delete(fn); },
+  });
+  const session = await open(signed, 'mp4', controller.signal, {onFailure: reason => failures.push(reason)});
+  if (mode === 'finite-warm') {
+    for (let i = 0; i < 1000 && session.stats().cachedBlocks < 36; ++i) {
+      await new Promise(resolve => setTimeout(resolve, 1));
+    }
+    assert.equal(session.stats().cachedBlocks, 36);
+  }
+  const result = read(session, 'bytes=' + start + '-');
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  async function tick(ms) {
+    await settle();
+    const entry = [...timers].find(([,delay]) => delay === ms);
+    assert.ok(entry, mode + ' expected ' + ms + 'ms');
+    timers.delete(entry[0]);
+    now += ms;
+    entry[0]();
+    await settle();
+  }
+  const listeners = count => {
+    for (const type of ['play', 'seeking']) assert.equal(getEventListeners(state, type).length, count, mode);
+  };
+  await consumed.promise;
+  const prior = session.stats().cancelled;
+  if (mode === 'race') state.paused = false;
+  await tick(8000);
+  if (!['race', 'register', 'before'].includes(mode)) {
+    assert.equal(stopped, 1);
+    assert.deepEqual(failures, []);
+    assert.equal(session.stats().mode, 'ranges');
+    assert.equal(session.stats().cancelled, prior + 1);
+    assert.equal(requests.length, 2);
+    listeners(1);
+  }
+  if (mode.startsWith('finite')) {
+    const cancelFirst = cancel;
+    const pair = mode === 'finite-split' || mode === 'finite-warm';
+    const next = pair ? 35 * block : mode === 'finite' ? 86 * block : mode === 'finite-cross' ? start - block : 0;
+    const stop = mode === 'finite' ? next + 123 : start + delivered + 123;
+    const other = read(session, 'bytes=' + next + '-' + (stop - 1));
+    for (let i = 0; i < 20 && requests.length === 2; ++i) await settle();
+    assert.ok(requests.length > 2, mode + ' stalled behind an idle window');
+    assert.deepEqual((await other).body, movie.subarray(next, stop));
+    if (mode === 'finite') {
+      assert.equal(requests[2]?.init.headers.Range, 'bytes=' + next + '-' + (next + block - 1));
+      assert.equal(requests.length, 3);
+      listeners(1);
+      cancelFirst();
+    } else {
+      const offset = start + delivered;
+      const fromCache = mode === 'finite-cached' || mode === 'finite-warm';
+      if (fromCache) assert.equal(requests[2].init.headers.Range, 'bytes=' + next + '-' + next);
+      if (pair) {
+        const gap = mode === 'finite-warm' ? 36 * block : next;
+        assert.equal(requests[fromCache ? 3 : 2].init.headers.Range, 'bytes=' + gap + '-' + (start - 1));
+      }
+      const suffix = requests.findIndex(r => r.init.headers.Range === 'bytes=' + offset + '-' + (72 * block - 1));
+      assert.ok(suffix >= (fromCache ? 4 : 3));
+      assert.ok(requests[suffix - 1].init.headers.Range.endsWith('-' + (start - 1)));
+      listeners(0);
+    }
+    const original = await result;
+    if (mode !== 'finite') assert.deepEqual(original.body, movie.subarray(start));
+    assert.deepEqual(failures, []);
+    session.dispose();
+    await settle();
+    listeners(0);
+    assert.equal(timers.size, 0);
+    return;
+  }
+  if (mode.startsWith('sw-')) {
+    const cancelFirst = cancel;
+    if (mode === 'sw-after') {
+      state.seeking = true;
+      state.dispatchEvent(new Event('seeking'));
+      state.seeking = false;
+      await tick(32);
+    }
+    const first = start + delivered;
+    const next = mode === 'sw-prefix' ? start - block :
+      mode === 'sw-next' ? first + block : mode === 'sw-cache' ? first - block : first;
+    const range = 'bytes=' + next + '-' + (mode === 'sw-cache' ? first - 1 : '');
+    const other = read(session, range, mode === 'sw-head' ? 'HEAD' : 'GET');
+    await checking.promise;
+    assert.equal(requests[2].init.headers.Range, 'bytes=' + next + '-' + (mode === 'sw-prefix' ? start - 1 : next));
+    const advance = ['sw-same', 'sw-next', 'sw-after', 'sw-both', 'sw-prefix'].includes(mode);
+    const keep = mode === 'sw-both' || mode === 'sw-prefix';
+    if (advance && !keep) cancelFirst();
+    await settle();
+    assert.equal(requests.length, 3, mode);
+    const rejected = {'sw-denied': 'denied', 'sw-changed': 'invalid-range', 'sw-expired': 'expired'}[mode];
+    if (mode === 'sw-expired') now = expiry;
+    checked.resolve();
+    if (advance) {
+      for (let i = 0; i < 20 && requests.length === 3; ++i) await settle();
+      assert.ok(requests.length >= 4, mode + ' stayed parked');
+      assert.equal(requests[3].init.headers.Range, 'bytes=' + first + '-' + (72 * block - 1));
+      assert.equal(requests[3].init.headers['X-Violet-Window'], undefined);
+      assert.deepEqual((await other).body, movie.subarray(next));
+      if (keep) assert.deepEqual((await result).body, movie.subarray(start));
+      else assert.equal((await result).end, 'cancel');
+    } else {
+      if (mode === 'sw-idle') { await settle(); await settle(); cancel(); }
+      assert.equal((await other).end, mode === 'sw-idle' ? 'cancel' : rejected ? 'error' : 'end');
+      await settle();
+      assert.equal(requests.length, 3, mode);
+      if (!rejected) { listeners(1); cancelFirst(); }
+      await result;
+    }
+    assert.deepEqual(failures, rejected ? [rejected] : []);
+    session.dispose();
+    await settle();
+    listeners(0);
+    assert.equal(timers.size, 0, mode);
+    return;
+  }
+  if (mode === 'stale') {
+    state.dispatchEvent(new Event('play'));
+    state.dispatchEvent(new Event('seeking'));
+    await settle();
+    listeners(1);
+    assert.equal(requests.length, 2);
+  }
+  if (mode === 'close') controller.abort();
+  if (mode === 'cancel') cancel();
+  if (mode === 'seek-cancel' || mode === 'cached' || mode === 'near') {
+    state.seeking = true;
+    state.dispatchEvent(new Event('seeking'));
+    assert.equal(requests.length, 2);
+    if (mode === 'seek-cancel') cancel();
+    else {
+      if (mode === 'cached') state.seeking = false;
+      await tick(32);
+      if (mode === 'cached') {
+        listeners(1);
+        assert.equal(requests.length, 2);
+      }
+    }
+  }
+  if (mode === 'natural') await tick(92000);
+  if (['play', 'denied', 'expired', 'again', 'changed', 'cached', 'stale'].includes(mode)) {
+    now = mode === 'expired' ? expiry : now + 60000;
+    state.paused = false;
+    state.dispatchEvent(new Event('play'));
+  }
+  if (mode === 'again') { await resumed.promise; await tick(8000); }
+  const response = await result;
+  await settle();
+  listeners(0);
+  const noResume = ['register', 'before', 'cancel', 'close', 'seek-cancel', 'expired', 'natural'].includes(mode);
+  if (noResume) assert.equal(requests.length, 2, mode);
+  else {
+    assert.equal(requests[2].init.headers.Range, 'bytes=' + (start + delivered) + '-' + (72 * block - 1));
+    assert.equal(requests[2].init.headers['X-Violet-Window'], undefined);
+  }
+  if (['play', 'race', 'near', 'cached', 'stale'].includes(mode)) {
+    assert.equal(response.end, 'end');
+    assert.deepEqual(response.body, movie.subarray(start));
+    assert.deepEqual(failures, []);
+  } else if (['before', 'register', 'close', 'cancel', 'seek-cancel'].includes(mode)) {
+    assert.equal(response.end, ['cancel', 'seek-cancel'].includes(mode) ? 'cancel' : 'error');
+    assert.deepEqual(failures, []);
+  } else {
+    assert.equal(response.end, 'error');
+    assert.deepEqual(failures, [{denied: 'denied', changed: 'invalid-range', again: 'range-timeout'}[mode] || 'expired']);
+    assert.equal(requests.length, noResume ? 2 : 3);
+  }
+  assert.equal(session.stats().cancelled, prior + 1, mode);
+  session.dispose();
+  assert.equal(session.stats().cachedBlocks, 0);
+  assert.equal(timers.size, 0, mode);
+}
+
+test('an idle displayed frame waits for play or a pending seek and resumes at the first incomplete block', async t => {
+  for (const mode of ['play', 'race', 'near', 'cached', 'stale']) await idleWindow(t, mode);
+});
+
+test('an idle signed window stops on expiry, denial, replacement, or a second timeout', async t => {
+  for (const mode of ['expired', 'natural', 'denied', 'changed', 'again']) await idleWindow(t, mode);
+});
+
+test('cancelling during listener setup or a new seek leaves no idle timer or stale request', async t => {
+  for (const mode of ['before', 'register', 'close', 'cancel', 'seek-cancel']) await idleWindow(t, mode);
+});
+
+for (const mode of ['same', 'next', 'after', 'both', 'prefix', 'idle', 'head', 'cache', 'denied', 'changed', 'expired']) {
+  test('a second worker request during an idle window respects authorized demand ' + mode,
+    t => idleWindow(t, 'sw-' + mode));
+}
+
+for (const mode of ['finite', 'finite-cross', 'finite-cached', 'finite-split', 'finite-warm']) {
+  test('a finite range alongside a parked consumer can progress ' + mode, t => idleWindow(t, mode));
+}

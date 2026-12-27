@@ -202,6 +202,43 @@
       if (this.closed || (this.expiry && Date.now() >= this.expiry)) throw new ReaderError('expired');
     }
 
+    waitForPlayback(job) {
+      const video = this.video, signal = job.abort.signal;
+      return new Promise((resolve, reject) => {
+        let settle;
+        const done = () => {
+          job.wake = null;
+          clearTimeout(settle);
+          clearTimeout(expiry);
+          video.removeEventListener('play', activate);
+          video.removeEventListener('seeking', activate);
+          signal.removeEventListener('abort', wake);
+        };
+        const wake = () => { done(); resolve(); };
+        const activate = () => {
+          // A queued event may arrive after playback has paused again.
+          if (!video.seeking && video.paused && Date.now() < this.expiry) return;
+          if (!video.seeking || Date.now() >= this.expiry) return wake();
+          // A distant seek cancels this stream shortly after seeking.
+          // A seek within the native buffer can finish by itself.
+          clearTimeout(settle);
+          settle = setTimeout(() => {
+            if (!video.paused || video.seeking || Date.now() >= this.expiry) wake();
+          }, 32);
+        };
+        // The timer only releases a stale consumer. It never starts a GET.
+        const expiry = setTimeout(() => {
+          done();
+          reject(new ReaderError(Date.now() >= this.expiry ? 'expired' : 'range-timeout'));
+        }, Math.min(0x7fffffff, this.expiry - Date.now()));
+        job.wake = wake;
+        video.addEventListener('play', activate);
+        video.addEventListener('seeking', activate);
+        signal.addEventListener('abort', wake);
+        if (signal.aborted) wake();
+      });
+    }
+
     // A simple single Range works without custom provider headers. An opaque
     // response, a redirect or an inaccessible Content-Range is not sufficient.
     async request(start, end, signal, continuous = false, indexJob = null, windowed = false) {
@@ -332,6 +369,9 @@
       let timeout, input;
       const deadline = (ms, waitingFor) => {
         clearTimeout(timeout);
+        // Play can precede this timeout while the last few buffered frames
+        // still make readyState look healthy.
+        const pausedAtRead = waitingFor === 'body' && this.video.paused;
         timeout = setTimeout(() => {
           // A cold seek or the next H2 window can queue behind a slow fill.
           // Keep the same request for one more interval only if the demuxer
@@ -348,10 +388,13 @@
           // End a stalled, already validated window like a broken body.
           // The short-read path below can then request its missing suffix
           // once, without losing the MP4 index or retrying a speculative GET.
-          if (waitingFor === 'body' && (stalled || (v.seeking && !v.error && !v.ended)) &&
+          const pause = (v.paused || pausedAtRead) && !v.seeking && !v.error && !v.ended &&
+            v.readyState >= 3 && this.streams.size === 1;
+          if (waitingFor === 'body' && (pause || stalled || (v.seeking && !v.error && !v.ended)) &&
               job.first > first && job.first < limit && !job.abort.signal.aborted &&
               this.expiry > Date.now() + ms && [...this.streams].some(s => s.index === job.first)) {
             this.metrics.cancelled++;
+            job.parked = pause && this.streams.values().next().value;
             input.cancel().catch(() => {});
             return;
           }
@@ -442,6 +485,14 @@
             windowed = false;
             count -= used;
             used = 0;
+            if (job.parked && this.video.paused && !this.video.seeking) {
+              // Leave the pending consumer at the first incomplete block.
+              // Closing or changing streams aborts the job without a new GET.
+              input = null;
+              await this.waitForPlayback(job);
+              if (job.abort.signal.aborted) return;
+            }
+            job.parked = false;
             deadline(8000);
             input = await this.request(job.first * BLOCK, limit * BLOCK, job.abort.signal);
             continue;
@@ -720,7 +771,10 @@
       }
       let i = wanted;
       const horizon = Math.min(stop, i + width * lanes);
-      while (this.jobs.size < lanes && i < horizon) {
+      // A paused window has released its connection. A finite Range
+      // outside it can still fetch its own missing block.
+      const slots = this.h2 && this.jobs.values().next().value?.wake && !available(wanted) ? 2 : lanes;
+      while (this.jobs.size < slots && i < horizon) {
         while (i < horizon && available(i)) i++;
         if (i === horizon) break;
         const first = i++;
@@ -772,6 +826,13 @@
         pulling = true;
         try {
           const index = Math.floor(cursor / BLOCK);
+          // A second consumer can reach a paused window after either a
+          // membership probe or delivery of its own validated range.
+          if ((stream.auth || cursor > span[0]) && !this.cache.has(index)) {
+            for (const job of this.jobs) {
+              if (job.parked !== stream && job.first <= index && index < job.limit) job.wake?.();
+            }
+          }
           while (this.streams.has(stream)) {
             this.check();
             this.plan(cursor, end, cursor === span[0], reopened);
@@ -850,7 +911,7 @@
           }
         }
         job.abort.abort();
-        this.metrics.cancelled++;
+        if (!job.parked) this.metrics.cancelled++;
       }
       this.advance();
       if (!this.streams.size) this.idle = setTimeout(() => this.cache.clear(), 60000);
