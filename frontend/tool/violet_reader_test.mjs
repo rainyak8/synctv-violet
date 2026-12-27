@@ -181,6 +181,126 @@ test('validator changes after a compressed index cannot splice two versions', as
   assert.equal(request.body.length, 0);
 });
 
+const bareTag = '0123456789abcdef0123456789abcdef';
+const modified = 'Sun, 27 Dec 2026 01:02:03 GMT';
+const replaced = 'Sun, 27 Dec 2026 01:02:04 GMT';
+
+function versionHeaders(row, index, tag, date) {
+  if (index) {
+    indexResponse(row);
+    row.headers['X-Violet-Index-Validator'] = tag ?? date;
+    row.headers['X-Violet-Index-Stamp'] = tag ? 'etag-v1' : 'last-modified-v1';
+    if (date != null) row.headers['X-Violet-Index-Last-Modified'] = date;
+  } else {
+    if (tag == null) delete row.headers.ETag;
+    else row.headers.ETag = tag;
+    if (date != null) row.headers['Last-Modified'] = date;
+  }
+}
+
+test('signed indexes and ranges agree on both source headers without extra requests', async t => {
+  for (const [tag, date] of [[bareTag, modified], ['"quoted"', modified], [bareTag, null], [null, modified]]) {
+    const {open, read, requests} = setup(t, (row, n) => versionHeaders(row, n === 1, tag, date),
+      {index: true, clock: timings()});
+    const session = await open(signed);
+    assert(session);
+    const first = await read(session, 'bytes=0-');
+    assert.deepEqual(first.body, movie);
+    const count = requests.length;
+    assert.equal(requests[1].init.headers.Range.split('-')[0], 'bytes=' + 36 * block);
+    const cached = await read(session, 'bytes=17-53');
+    assert.deepEqual(cached.body, movie.subarray(17, 54));
+    assert.equal(requests.length, count + 1);
+    assert.equal(requests.at(-1).init.headers.Range, 'bytes=17-17');
+  }
+});
+
+test('unknown or contradictory compressed index stamps fail before mounting', async t => {
+  for (const [stamp, date] of [
+    ['etag-v2', modified], ['etag-v1, etag-v1', modified], ['', modified], [null, modified],
+    ['etag-v1', ''], ['last-modified-v1', null], ['last-modified-v1', replaced],
+  ]) {
+    const failures = [];
+    const {open, requests} = setup(t, row => {
+      indexResponse(row);
+      row.headers['X-Violet-Index-Validator'] = modified;
+      if (stamp != null) row.headers['X-Violet-Index-Stamp'] = stamp;
+      if (date != null) row.headers['X-Violet-Index-Last-Modified'] = date;
+    }, {index: true});
+    assert.equal(await open(signed, 'mp4', undefined, {onFailure: v => failures.push(v)}), null);
+    assert.deepEqual(failures, ['invalid-range']);
+    assert.equal(requests.length, 1);
+  }
+});
+
+test('a changed or missing source header stops both signed 206 and compressed index reads', async t => {
+  for (const index of [true, false]) {
+    for (const [tag, date, nextTag, nextDate] of [
+      [bareTag, modified, bareTag, replaced], [bareTag, modified, bareTag, null],
+      [bareTag, null, bareTag, modified], ['"quoted"', modified, '"quoted"', replaced],
+      [null, modified, modified, modified], [modified, modified, null, modified],
+    ]) {
+      const failures = [];
+      const {open, read, requests} = setup(t, (row, n) => {
+        if (n === 1) return versionHeaders(row, index, tag, date);
+        versionHeaders(row, false, nextTag, nextDate);
+        row.body = Buffer.alloc(row.body.length, 255);
+      }, {index, clock: timings()});
+      const session = await open(signed, 'mp4', undefined, {onFailure: v => failures.push(v)});
+      assert(session);
+      const result = await read(session, 'bytes=' + 42 * block + '-');
+      assert.equal(result.end, 'error');
+      assert.equal(result.body.length, 0);
+      assert.deepEqual(failures, ['invalid-range']);
+      assert.equal(session.stats().cachedBlocks, 0);
+      assert.equal(await open(signed), null);
+      assert.equal(requests.length, 2);
+    }
+  }
+});
+
+test('legacy indexes pin both headers on the first 206, including retries and cached rewinds', async t => {
+  for (const mode of ['window', 'resume', 'cached']) {
+    const failures = [];
+    let stream;
+    const {open, read, requests} = setup(t, (row, n, signal) => {
+      if (n === 1) {
+        indexResponse(row);
+        row.headers['X-Violet-Index-Validator'] = bareTag;
+        return;
+      }
+      versionHeaders(row, false, bareTag, n === 2 ? modified : replaced);
+      if (n > 2) row.body = Buffer.alloc(row.body.length, 255);
+      else if (mode === 'window') {
+        stream = steppedInput(row.body, signal, () => {});
+        row.body = stream.body;
+      } else if (mode === 'resume') row.body = row.body.subarray(0, 3 * block + 137);
+    }, {index: true, clock: timings(), advance: () => stream?.advance()});
+    const session = await open(signed, 'mp4', undefined, {onFailure: v => failures.push(v)});
+    const start = 42 * block;
+    const range = 'bytes=' + start + '-' + (mode === 'cached' ? start + block - 1 : '');
+    if (mode === 'cached') assert.deepEqual((await read(session, range)).body, movie.subarray(start, start + block));
+    const result = await read(session, range);
+    assert.equal(result.end, 'error', mode);
+    assert.deepEqual(result.body, movie.subarray(start, start + result.body.length));
+    assert.equal(requests.length, 3);
+    assert.equal(requests[1].init.headers['X-Violet-Window'], mode === 'cached' ? undefined : 'stream');
+    if (mode === 'cached') {
+      assert.equal(requests[1].init.headers.Range, range);
+      assert.equal(requests[2].init.headers.Range, 'bytes=' + start + '-' + start);
+      assert.equal(result.body.length, 0);
+    } else if (mode === 'resume') {
+      assert.equal(requests[2].init.headers.Range, 'bytes=' + 45 * block + '-' + (72 * block - 1));
+      assert.equal(requests[2].init.headers['X-Violet-Window'], undefined);
+    } else {
+      assert(requests[1].init.signal.aborted);
+      assert.equal(requests[2].init.headers['X-Violet-Window'], 'stream');
+    }
+    assert.deepEqual(failures, ['invalid-range']);
+    assert.equal(session.stats().cachedBlocks, 0);
+  }
+});
+
 test('only eligible file sessions use the range worker', async t => {
   const {open, requests} = setup(t);
   for (const url of [

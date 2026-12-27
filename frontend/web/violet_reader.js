@@ -200,7 +200,13 @@
         const range = /^bytes 0-(\d+)\/(\d+)$/.exec(h.get('x-violet-index-range') || '');
         const stop = Number(range?.[1]) + 1, total = Number(range?.[2]);
         const validator = h.get('x-violet-index-validator');
-        if (!res.body || !validator || h.get('x-violet-index-filter') !== 'delta4' ||
+        const stamp = h.get('x-violet-index-stamp');
+        const modified = h.get('x-violet-index-last-modified');
+        // Older servers return only the selected validator. New indexes
+        // distinguish an absent ETag from one that happens to match the date.
+        const validStamp = stamp === 'etag-v1' ? modified !== '' :
+          stamp === 'last-modified-v1' ? modified === validator : stamp === null && modified === null;
+        if (!res.body || !validator || !validStamp || h.get('x-violet-index-filter') !== 'delta4' ||
             h.has('content-range') || h.has('content-encoding') ||
             !Number.isSafeInteger(total) || stop >= total || stop < 12 * BLOCK ||
             stop > 4 * MiB || stop % BLOCK !== 0) {
@@ -209,6 +215,7 @@
         }
         this.size = total;
         this.validator = validator;
+        if (stamp) this.revision = {etag: stamp === 'etag-v1' ? validator : null, modified};
         indexJob.limit = stop / BLOCK;
         indexJob.index = true;
         indexJob.delta4 = true;
@@ -218,14 +225,16 @@
       }
       const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(h.get('content-range') || '');
       const total = Number(match?.[3]);
-      const validator = h.get('etag') || h.get('last-modified') || '';
+      const etag = h.get('etag'), modified = h.get('last-modified');
+      const validator = etag || modified || '';
       const stop = continuous ? total : Math.min(end, total);
       if (res.status !== 206 || !match || !res.body ||
           !Number.isSafeInteger(total) || total <= start ||
           +match[1] !== start || +match[2] !== stop - 1 ||
           (h.has('content-length') && +h.get('content-length') !== stop - start) ||
           (h.has('content-encoding') && h.get('content-encoding') !== 'identity') ||
-          (this.size && (this.size !== total || this.validator !== validator))) {
+          (this.size && (this.size !== total || this.validator !== validator)) ||
+          (this.revision && (this.revision.etag !== etag || this.revision.modified !== modified))) {
         res.body?.cancel().catch(() => {});
         if ([401, 403, 410].includes(res.status)) throw new ReaderError('denied');
         if ([429, 502, 503, 504].includes(res.status)) throw new ReaderError('busy');
@@ -234,6 +243,9 @@
       }
       this.size = total;
       this.validator = validator;
+      // A provider can reuse an ETag for a replacement of the same size.
+      // Pin both proxy headers on the first 206, including after a legacy index.
+      if (this.local) this.revision ??= {etag, modified};
       return res.body.getReader();
     }
 
