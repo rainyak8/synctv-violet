@@ -261,62 +261,70 @@ class _RoomCollaborationTabButton extends StatelessWidget {
     return AppTooltip(
       message: label,
       excludeFromSemantics: true,
-      child: Semantics(
-        role: SemanticsRole.tab,
-        selected: selected,
-        label: label,
-        enabled: enabled,
-        onTap: enabled ? onPressed : null,
-        child: ExcludeSemantics(
-          child: AppInkSurface(
-            onTap: enabled ? onPressed : null,
-            semanticLabel: label,
-            color: Colors.transparent,
-            borderRadius: BorderRadius.zero,
-            child: SizedBox.expand(
-              child: Stack(
-                children: [
-                  Center(
-                    child: showLabel
-                        ? Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 4),
-                            child: Text(
-                              label,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.labelLarge?.copyWith(
-                                color: color,
-                                fontSize: 14,
-                                fontWeight: selected
-                                    ? FontWeight.w700
-                                    : FontWeight.w500,
+      // The tooltip already tracks focus on its ink surface. Keep the tab's
+      // role and label on one node without adding a second traversal stop.
+      child: Builder(
+        builder: (context) => Semantics(
+          role: SemanticsRole.tab,
+          selected: selected,
+          label: label,
+          enabled: enabled,
+          focusable: enabled,
+          focused: Focus.of(context).hasFocus,
+          onTap: enabled ? onPressed : null,
+          child: ExcludeSemantics(
+            child: AppInkSurface(
+              onTap: enabled ? onPressed : null,
+              semanticLabel: label,
+              color: Colors.transparent,
+              borderRadius: BorderRadius.zero,
+              child: SizedBox.expand(
+                child: Stack(
+                  children: [
+                    Center(
+                      child: showLabel
+                          ? Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 4,
                               ),
+                              child: Text(
+                                label,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.labelLarge?.copyWith(
+                                  color: color,
+                                  fontSize: 14,
+                                  fontWeight: selected
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                ),
+                              ),
+                            )
+                          : Icon(icon, size: 22, color: color),
+                    ),
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                      child: IgnorePointer(
+                        child: Center(
+                          child: AppAnimatedPanelSurface(
+                            duration: MediaQuery.disableAnimationsOf(context)
+                                ? Duration.zero
+                                : const Duration(milliseconds: 160),
+                            width: selected ? 32 : 0,
+                            height: 3,
+                            color: theme.colorScheme.primary,
+                            borderRadius: const BorderRadius.vertical(
+                              top: Radius.circular(3),
                             ),
-                          )
-                        : Icon(icon, size: 22, color: color),
-                  ),
-                  Positioned(
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                    child: IgnorePointer(
-                      child: Center(
-                        child: AppAnimatedPanelSurface(
-                          duration: MediaQuery.disableAnimationsOf(context)
-                              ? Duration.zero
-                              : const Duration(milliseconds: 160),
-                          width: selected ? 32 : 0,
-                          height: 3,
-                          color: theme.colorScheme.primary,
-                          borderRadius: const BorderRadius.vertical(
-                            top: Radius.circular(3),
+                            child: const SizedBox.shrink(),
                           ),
-                          child: const SizedBox.shrink(),
                         ),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),

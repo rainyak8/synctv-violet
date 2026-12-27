@@ -1,4 +1,7 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synctv_app/features/room/presentation/room_screen.dart';
 import 'package:synctv_app/l10n/l10n.dart';
@@ -6,6 +9,64 @@ import 'package:synctv_app/l10n/l10n.dart';
 import '../../../test_app.dart';
 
 void main() {
+  for (final brightness in Brightness.values) {
+    testWidgets('tab focus follows keyboard navigation in ${brightness.name}', (
+      tester,
+    ) async {
+      final selected = <int>[];
+      const labels = ['Chat', 'Playlist', 'Members'];
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(brightness: brightness),
+          home: Scaffold(
+            body: MediaQuery(
+              data: MediaQueryData(
+                textScaler: TextScaler.linear(
+                  brightness == Brightness.dark ? 2 : 1,
+                ),
+              ),
+              child: RoomCollaborationTabBar(
+                labels: labels,
+                icons: const [Icons.chat, Icons.playlist_play, Icons.group],
+                selectedIndex: 0,
+                enabled: const [true, true, true],
+                onSelected: selected.add,
+              ),
+            ),
+          ),
+        ),
+      );
+      for (final label in labels) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pumpAndSettle();
+        for (final item in labels) {
+          final tab = find.bySemanticsLabel(item);
+          expect(tab, findsOneWidget);
+          final data = tester.getSemantics(tab).getSemanticsData();
+          expect(data.role, ui.SemanticsRole.tab);
+          expect(
+            data.flagsCollection.isFocused,
+            item == label ? ui.Tristate.isTrue : ui.Tristate.isFalse,
+            reason: item,
+          );
+          expect(
+            data.flagsCollection.isSelected,
+            item == 'Chat' ? ui.Tristate.isTrue : ui.Tristate.isFalse,
+          );
+          expect(data.hasAction(ui.SemanticsAction.tap), isTrue);
+        }
+      }
+      expect(selected, isEmpty);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(selected, [1]);
+    });
+  }
+
   testWidgets('collaboration tabs accept taps across the full tab area', (
     tester,
   ) async {
