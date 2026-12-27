@@ -38,6 +38,27 @@ class SyncTvRuntimeService {
   _authErrorsInFlight = {};
   int _serverSelectionRevision = 0;
   Future<void>? _initialization;
+  ({
+    int endpoint,
+    int session,
+    int revision,
+    Future<client.GetServerInfoResponse> future,
+  })?
+  _startupProbe;
+
+  /// A fresh browser profile and the room's transport planner both need
+  /// the same public server information. Share only the outstanding probe
+  /// for the fixed origin, never a response from server selection.
+  Future<client.GetServerInfoResponse>? get startupServerInfo {
+    final probe = _startupProbe;
+    if (probe == null ||
+        probe.revision != _serverSelectionRevision ||
+        probe.endpoint != _api.endpointGeneration ||
+        probe.session != session.generation) {
+      return null;
+    }
+    return probe.future;
+  }
 
   SyncTvApiClient get api => _api;
   Stream<void> get onAuthError => _authErrorController.stream
@@ -360,8 +381,21 @@ class SyncTvRuntimeService {
       allowInsecureTls: active.allowInsecureTls,
     );
     try {
-      final info = await _getServerInfo(serverClient)
-          .timeout(serverProbeTimeout);
+      final pending = _getServerInfo(serverClient).timeout(serverProbeTimeout);
+      if (endpoint == _singleServerEndpoint &&
+          _api.baseUrl == serverClient.baseUrl &&
+          !_api.allowInsecureTls &&
+          !serverClient.allowInsecureTls) {
+        _startupProbe = (
+          endpoint: _api.endpointGeneration,
+          session: session.generation,
+          revision: revision,
+          future: pending,
+        );
+      }
+      final info = await pending.whenComplete(() {
+        _startupProbe = null;
+      });
       final declaredServerId = info.serverId.trim();
       if (declaredServerId.isEmpty) return;
       if (revision != _serverSelectionRevision ||

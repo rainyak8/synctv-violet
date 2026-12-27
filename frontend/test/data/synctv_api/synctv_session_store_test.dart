@@ -2,9 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:synctv_app/contracts/account_models.dart';
 import 'package:synctv_app/data/synctv_api/synctv_api_client.dart';
+import 'package:synctv_app/data/synctv_api/synctv_domain_services.dart';
 import 'package:synctv_app/data/synctv_api/synctv_runtime_service.dart';
 import 'package:synctv_app/data/synctv_api/synctv_session_store.dart';
 import 'package:synctv_app/src/generated/proto/client.pb.dart' as client;
@@ -703,10 +706,105 @@ void main() {
     await runtime.init().timeout(const Duration(seconds: 1));
 
     expect(runtime.activeServer?.endpoint, endpoint);
+    expect(runtime.startupServerInfo, isNull);
     expect(probeStarted.isCompleted, isTrue);
     expect(probeResponse.isCompleted, isFalse);
     probeResponse.complete(client.GetServerInfoResponse());
     await Future<void>.delayed(Duration.zero);
+  });
+
+  group('fixed origin server discovery', () {
+    const origin = 'https://app.example.com';
+
+    test('the room shares only the outstanding public profile probe', () async {
+      final result = Completer<client.GetServerInfoResponse>();
+      var probes = 0;
+      final runtime = SyncTvRuntimeService(
+        singleServerEndpoint: origin,
+        serverInfoProbe: (_) {
+          probes++;
+          return result.future;
+        },
+      );
+      await runtime.init();
+      addTearDown(runtime.api.close);
+      expect(runtime.startupServerInfo, isNotNull);
+      var requests = 0;
+      final clientApi = SyncTvApiClient(
+        baseUrl: origin,
+        session: runtime.session,
+        httpClient: MockClient((request) async {
+          expect(request.url.path, '/api/public/server-info');
+          expect(request.headers.containsKey('authorization'), isFalse);
+          requests++;
+          return http.Response(
+            '{"serverId":"first","serverName":"refreshed"}',
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }),
+      );
+      addTearDown(clientApi.close);
+      final rooms = SyncTvDomainServices(
+        api: clientApi,
+        sessionStore: runtime.sessionStore,
+      ).publicRooms;
+      final first = rooms.getServerInfo(
+        startupProbe: runtime.startupServerInfo,
+      );
+      final second = rooms.getServerInfo(
+        startupProbe: runtime.startupServerInfo,
+      );
+      expect(probes, 1);
+      expect(requests, 0);
+      final refreshed = await rooms.getServerInfo(
+        refresh: true,
+        startupProbe: runtime.startupServerInfo,
+      );
+      expect(refreshed.serverName, 'refreshed');
+      expect(requests, 1);
+      result.complete(
+        client.GetServerInfoResponse(serverId: 'first', serverName: 'startup'),
+      );
+      expect((await first).serverName, 'startup');
+      expect((await second).serverName, 'startup');
+      expect((await rooms.getServerInfo()).serverName, 'refreshed');
+      expect(runtime.startupServerInfo, isNull);
+      expect(runtime.activeServer?.declaredServerId, 'first');
+      expect(requests, 1);
+    });
+
+    for (final cause in ['endpoint', 'session', 'selection', 'failure']) {
+      test('discard the pending probe on $cause', () async {
+        final result = Completer<client.GetServerInfoResponse>();
+        final runtime = SyncTvRuntimeService(
+          singleServerEndpoint: origin,
+          serverInfoProbe: (_) => result.future,
+        );
+        await runtime.init();
+        addTearDown(runtime.api.close);
+        expect(runtime.startupServerInfo, isNotNull);
+        switch (cause) {
+          case 'endpoint':
+            runtime.api.configureServer(
+              'https://other.example.com',
+              allowInsecureTls: false,
+            );
+          case 'session':
+            runtime.session.updateAccountTokens(accessToken: 'example');
+          case 'selection':
+            await runtime.setBaseUrl(origin);
+          case 'failure':
+            result.completeError(TimeoutException('offline'));
+            await Future<void>.delayed(Duration.zero);
+        }
+        expect(runtime.startupServerInfo, isNull);
+        if (!result.isCompleted) {
+          result.complete(client.GetServerInfoResponse());
+        }
+        await Future<void>.delayed(Duration.zero);
+      });
+    }
   });
 
   test(

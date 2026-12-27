@@ -404,7 +404,10 @@ class SyncTvService {
 
   static Future<ServerInfo> getServerInfo({bool refresh = false}) async {
     final generation = _api.endpointGeneration;
-    final info = await _domains.publicRooms.getServerInfo(refresh: refresh);
+    final info = await _domains.publicRooms.getServerInfo(
+      refresh: refresh,
+      startupProbe: _runtime.startupServerInfo,
+    );
     if (!_api.isEndpointGenerationCurrent(generation)) return info;
     _cachedRealtimeTransports = info.realtimeTransports;
     _cachedWebTransportCertificateHash = info.webTransportCertificateHash;

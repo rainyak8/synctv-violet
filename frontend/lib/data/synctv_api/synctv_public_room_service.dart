@@ -48,12 +48,15 @@ class SyncTvPublicRoomDomainService {
     );
   }
 
-  Future<ServerInfo> getServerInfo({bool refresh = false}) async {
+  Future<ServerInfo> getServerInfo({
+    bool refresh = false,
+    Future<client.GetServerInfoResponse>? startupProbe,
+  }) async {
     return _cache.get<ServerInfo>(
       'public:server-info',
       ttl: const Duration(minutes: 5),
       refresh: refresh,
-      loader: _fetchServerInfo,
+      loader: () => _fetchServerInfo(refresh ? null : startupProbe),
     );
   }
 
@@ -105,10 +108,12 @@ class SyncTvPublicRoomDomainService {
     );
   }
 
-  Future<ServerInfo> _fetchServerInfo() async {
-    final response = await _api.publicService.getServerInfo(
-      client.GetServerInfoRequest(),
-    );
+  Future<ServerInfo> _fetchServerInfo(
+    Future<client.GetServerInfoResponse>? startupProbe,
+  ) async {
+    final response =
+        await (startupProbe ??
+            _api.publicService.getServerInfo(client.GetServerInfoRequest()));
     final webTransportHash = response.transports
         .where(
           (capability) =>
