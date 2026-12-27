@@ -13,6 +13,8 @@ import 'package:synctv_app/features/home/presentation/widgets/cinema_billboard.d
 /// An already decoded, authorized image. Its owner controls its lifetime.
 typedef SpotlightArtwork = ({ui.Image image, String sourceLabel});
 
+const _spotlightActionColor = Color(0xcc39393b);
+
 class CinemaRoomCard extends StatelessWidget {
   final bool spotlight;
   final double navigationInset;
@@ -102,6 +104,13 @@ class CinemaRoomCard extends StatelessWidget {
 
     final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
     final art = !isUnavailable && !creatorBlocked ? artwork : null;
+    final synopsis = description.trim();
+    final canRead =
+        !spotlight &&
+        !isUnavailable &&
+        !creatorBlocked &&
+        onTap != null &&
+        synopsis.isNotEmpty;
     final backdrop = _RoomCover(
       roomName: roomName,
       navigationInset: navigationInset,
@@ -115,7 +124,9 @@ class CinemaRoomCard extends StatelessWidget {
         : IconButtonTheme(
             data: IconButtonThemeData(
               style: IconButton.styleFrom(
-                backgroundColor: spotlight ? Colors.white24 : Colors.black54,
+                backgroundColor: spotlight
+                    ? _spotlightActionColor
+                    : Colors.black54,
                 foregroundColor: Colors.white,
                 hoverColor: Colors.white24,
                 shape: const CircleBorder(),
@@ -131,7 +142,7 @@ class CinemaRoomCard extends StatelessWidget {
             ),
           );
     final badgeBackground = theme.colorScheme.surface.withValues(alpha: 0.93);
-    final header = Positioned(
+    Widget header(bool active) => Positioned(
       left: 10,
       right: 10,
       top: 10,
@@ -169,6 +180,33 @@ class CinemaRoomCard extends StatelessWidget {
               ],
             ),
           ),
+          if (canRead && (active || MediaQuery.sizeOf(context).width < 900))
+            IconButtonTheme(
+              data: IconButtonThemeData(
+                style: IconButton.styleFrom(
+                  backgroundColor: Colors.black54,
+                  foregroundColor: Colors.white,
+                  shape: const CircleBorder(),
+                ),
+              ),
+              child: AppIconButton(
+                tooltip: l10n.roomInformation,
+                icon: Icons.info_outline,
+                onPressed: () => showAppDialog<void>(
+                  context: context,
+                  builder: (dialogContext) => AppDialog(
+                    title: Text(roomName),
+                    body: Text(synopsis),
+                    actions: [
+                      AppActionButton(
+                        label: l10n.close,
+                        onPressed: () => Navigator.of(dialogContext).pop(),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
           if (favorite != null) ...[const SizedBox(width: 6), favorite],
         ],
       ),
@@ -217,7 +255,7 @@ class CinemaRoomCard extends StatelessWidget {
             );
           }
           final extra = (scale - 1).clamp(0.0, double.infinity);
-          final compact = constraints.maxHeight < 260 + extra * 64;
+          final compact = constraints.maxHeight < 226 + extra * 64;
           // Keep the room action distinct from the bookmark and the access
           // warning. The latter two must remain legible at large text sizes.
           final showCue =
@@ -251,14 +289,16 @@ class CinemaRoomCard extends StatelessWidget {
                 _CompactRoomCard(
                   roomName: roomName,
                   wide: constraints.maxWidth >= 420 && scale <= 1.25,
-                  description: roomForDescription ? description : '',
+                  description: active && roomForDescription && canRead
+                      ? synopsis
+                      : '',
                   creatorName: creatorName,
                   audienceText: audienceText,
                   audienceTooltip: audienceTooltip,
                   stackMetadata:
                       scale > 1.5 && constraints.maxHeight >= 110 * scale,
                 ),
-                header,
+                header(active),
               ],
             );
           }
@@ -272,7 +312,7 @@ class CinemaRoomCard extends StatelessWidget {
                   borderRadius: radius,
                   child: Stack(
                     fit: StackFit.expand,
-                    children: [cover, ?cue, header],
+                    children: [cover, ?cue, header(active)],
                   ),
                 ),
               ),
@@ -302,17 +342,6 @@ class CinemaRoomCard extends StatelessWidget {
                       ),
                       label: audienceText,
                       tooltip: audienceTooltip,
-                    ),
-                    // Reserve a line even when no description is present so
-                    // adjacent posters and their titles share a baseline.
-                    const SizedBox(height: 6),
-                    Text(
-                      description.trim(),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
                     ),
                   ],
                 ),
@@ -399,7 +428,7 @@ class _PosterCue extends StatelessWidget {
   Widget build(BuildContext context) => IgnorePointer(
     child: ExcludeSemantics(
       child: Align(
-        alignment: compact ? const Alignment(0, -0.24) : Alignment.center,
+        alignment: compact ? const Alignment(0, -0.30) : Alignment.center,
         child: AnimatedOpacity(
           duration: MediaQuery.disableAnimationsOf(context)
               ? Duration.zero
@@ -481,7 +510,7 @@ class _CompactRoomCard extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
                 style: theme.textTheme.titleMedium?.copyWith(
                   color: Colors.white,
-                  fontSize: wide ? 21 : 17,
+                  fontSize: wide ? 21 : 18,
                   fontWeight: FontWeight.w700,
                   height: 1.18,
                 ),
@@ -506,7 +535,7 @@ class _CompactRoomCard extends StatelessWidget {
                 stacked: stackMetadata,
                 label: audienceText,
                 tooltip: audienceTooltip,
-                color: Colors.white,
+                color: Colors.white70,
                 creator: Row(
                   children: [
                     const Icon(
@@ -663,7 +692,11 @@ class _RoomCover extends StatelessWidget {
                 gradient: RadialGradient(
                   center: Alignment(0.58, 0),
                   radius: 0.84,
-                  colors: [Color(0xff59212c), Color(0xff24151f), Colors.black],
+                  colors: [
+                    Color(0xff46373e),
+                    Color(0xff1b171b),
+                    Color(0xff09090a),
+                  ],
                 ),
               ),
               child: Padding(
@@ -1022,8 +1055,8 @@ class _SpotlightState extends State<_Spotlight> {
           fontSize: short
               ? shortCinemaTitleSize(viewport)
               : (width * 0.058).clamp(32.0, 64.0),
-          letterSpacing: small ? -0.5 : -1.0,
-          fontWeight: FontWeight.w800,
+          letterSpacing: small ? -0.4 : -1.25,
+          fontWeight: FontWeight.w700,
           shadows: const [Shadow(blurRadius: 8, color: Colors.black54)],
         ),
       ),
@@ -1048,7 +1081,7 @@ class _SpotlightState extends State<_Spotlight> {
                 name: creator,
                 imageUrl: room.creatorAvatarUrl,
                 radius: 11,
-                backgroundColor: Colors.white24,
+                backgroundColor: const Color(0xd6353535),
                 foregroundColor: Colors.white,
                 textStyle: text.labelMedium,
               ),
@@ -1058,7 +1091,9 @@ class _SpotlightState extends State<_Spotlight> {
                   creator,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: text.labelLarge?.copyWith(color: Colors.white),
+                  style: text.labelLarge?.copyWith(
+                    color: Colors.white.withValues(alpha: .85),
+                  ),
                 ),
               ),
             ],
@@ -1105,7 +1140,7 @@ class _SpotlightState extends State<_Spotlight> {
           style: text.bodyLarge?.copyWith(
             fontSize: short || small ? 15 : 18,
             height: 1.45,
-            color: Colors.white,
+            color: Colors.white.withValues(alpha: .9),
           ),
         ),
       ],
@@ -1180,8 +1215,8 @@ class _SpotlightState extends State<_Spotlight> {
                     label: widget.action,
                     onPressed: room.onTap,
                     minimumSize: const Size(148, 48),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 22,
+                    padding: EdgeInsets.symmetric(
+                      horizontal: width < 360 ? 12 : 22,
                       vertical: 12,
                     ),
                     foregroundColor: Colors.black,
@@ -1197,7 +1232,7 @@ class _SpotlightState extends State<_Spotlight> {
                   IconButtonTheme(
                     data: IconButtonThemeData(
                       style: IconButton.styleFrom(
-                        backgroundColor: Colors.white24,
+                        backgroundColor: _spotlightActionColor,
                         foregroundColor: Colors.white,
                         hoverColor: Colors.white24,
                         shape: const CircleBorder(),

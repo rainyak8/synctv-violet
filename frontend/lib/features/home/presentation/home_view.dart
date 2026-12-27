@@ -112,9 +112,12 @@ class HomeViewCallbacks {
   final ValueChanged<int> goToPage;
 }
 
-bool _searchInHeader(BuildContext context) =>
-    MediaQuery.sizeOf(context).width >= 1180 &&
-    MediaQuery.textScalerOf(context).scale(16) <= 18;
+bool _singleRowHeader(BuildContext context) {
+  final viewport = MediaQuery.sizeOf(context);
+  final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
+  return isShortCinemaViewport(viewport) && scale <= 1.3 ||
+      viewport.width >= 660 && scale <= 1.125;
+}
 
 const _discoveryProgressHeight = 2.0;
 
@@ -133,6 +136,13 @@ class HomeView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final search = _RoomSearch(
+      key: _RoomSearchKey(searchController),
+      state: state,
+      callbacks: callbacks,
+      searchController: searchController,
+    );
+    final singleRow = _singleRowHeader(context);
     // Blend the navigation into the first poster. Flutter resolves the
     // opaque colour again as soon as the vertical feed scrolls underneath.
     final overlay =
@@ -156,7 +166,7 @@ class HomeView extends StatelessWidget {
         title: _HomeHeader(
           state: state,
           callbacks: callbacks,
-          searchController: searchController,
+          search: singleRow ? search : null,
         ),
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(_discoveryProgressHeight),
@@ -172,6 +182,7 @@ class HomeView extends StatelessWidget {
         state: state,
         callbacks: callbacks,
         searchController: searchController,
+        search: singleRow ? null : search,
       ),
     );
   }
@@ -181,12 +192,12 @@ class _HomeHeader extends StatelessWidget {
   const _HomeHeader({
     required this.state,
     required this.callbacks,
-    required this.searchController,
+    required this.search,
   });
 
   final HomeViewState state;
   final HomeViewCallbacks callbacks;
-  final TextEditingController searchController;
+  final Widget? search;
 
   @override
   Widget build(BuildContext context) {
@@ -198,13 +209,11 @@ class _HomeHeader extends StatelessWidget {
         final availableWidth = constraints.maxWidth / textScale;
         final compact = availableWidth < 1100;
         final extraCompact = availableWidth < 560;
+        final inset =
+            cinemaInset(MediaQuery.sizeOf(context).width) -
+            NavigationToolbar.kMiddleSpacing;
         return Padding(
-          padding: EdgeInsets.symmetric(
-            // AppBar already insets the title by NavigationToolbar.kMiddleSpacing.
-            horizontal:
-                cinemaInset(MediaQuery.sizeOf(context).width) -
-                NavigationToolbar.kMiddleSpacing,
-          ),
+          padding: EdgeInsets.symmetric(horizontal: inset),
           child: Row(
             children: [
               Expanded(
@@ -223,8 +232,8 @@ class _HomeHeader extends StatelessWidget {
                         semanticsLabel: l10n.appTitle,
                         style: theme.textTheme.titleLarge?.copyWith(
                           color: theme.colorScheme.primary,
-                          fontSize: extraCompact ? 24 : 31,
-                          letterSpacing: -0.85,
+                          fontSize: extraCompact ? 24 : 30,
+                          letterSpacing: 0.5,
                           fontWeight: FontWeight.w900,
                         ),
                       ),
@@ -232,16 +241,18 @@ class _HomeHeader extends StatelessWidget {
                   ),
                 ),
               ),
-              if (_searchInHeader(context))
+              if (search != null) ...[
+                const SizedBox(width: 10),
                 SizedBox(
-                  width: 390,
-                  child: _RoomSearch(
-                    state: state,
-                    callbacks: callbacks,
-                    searchController: searchController,
-                  ),
+                  width:
+                      (constraints.maxWidth -
+                              inset * 2 -
+                              (extraCompact ? 244 : 344))
+                          .clamp(194.0, 406.0),
+                  child: search,
                 ),
-              if (!state.isAccount || !extraCompact) ...[
+              ],
+              if (!extraCompact || !state.isAccount && search == null) ...[
                 AppIconButton(
                   tooltip: l10n.serverSettings,
                   onPressed: callbacks.openServerSettings,
@@ -284,6 +295,8 @@ class _HomeHeader extends StatelessWidget {
                     onPressed: callbacks.openCreateRoom,
                     icon: Icons.add_rounded,
                     label: l10n.createRoom,
+                    style: AppActionButtonStyle.outlined,
+                    foregroundColor: theme.colorScheme.onSurface,
                   ),
                 SizedBox(width: compact ? 8 : 12),
                 _AccountMenu(
@@ -291,7 +304,7 @@ class _HomeHeader extends StatelessWidget {
                   callbacks: callbacks,
                   compact: compact,
                 ),
-              ] else if (availableWidth < 340)
+              ] else if (availableWidth < 340 || search != null && extraCompact)
                 AppIconButton(
                   tooltip: l10n.login,
                   onPressed: callbacks.openLogin,
@@ -511,11 +524,13 @@ class _DiscoveryBody extends StatefulWidget {
     required this.state,
     required this.callbacks,
     required this.searchController,
+    required this.search,
   });
 
   final HomeViewState state;
   final HomeViewCallbacks callbacks;
   final TextEditingController searchController;
+  final Widget? search;
 
   @override
   State<_DiscoveryBody> createState() => _DiscoveryBodyState();
@@ -706,7 +721,7 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
         : _spotlights(
             featured,
             joined,
-            // A large-text hero can push search and categories several screens
+            // A large-text hero can push categories several screens
             // down a phone. Keep these rooms in their browsable rails instead.
             allowCatalogHero: MediaQuery.textScalerOf(context).scale(16) <= 32,
           );
@@ -770,43 +785,75 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
         (joined.isEmpty || state.isLoading) &&
         results.isEmpty;
     final welcome = showEmpty && !state.isLoading && !hasFilters;
+    final search = widget.search;
+    final searchHeight = search == null
+        ? 0.0
+        : 58.0 +
+              (MediaQuery.textScalerOf(context).scale(22) - 22).clamp(
+                0.0,
+                double.infinity,
+              );
+    final overImage = navigationInset > 0;
+    final leadInset = navigationInset + (overImage ? searchHeight : 0);
+    final lead = spotlights.isNotEmpty
+        ? _SpotlightRooms(
+            key: _leadKey,
+            navigationInset: leadInset,
+            rooms: spotlights.values.toList(growable: false),
+            previews: previews,
+            onUnavailable: _releasePreview,
+            hasRails:
+                featuredRooms.isNotEmpty ||
+                joinedRooms.isNotEmpty ||
+                results.isNotEmpty,
+            state: state,
+            callbacks: callbacks,
+          )
+        : welcome
+        ? _WelcomeBillboard(
+            state: state,
+            callbacks: callbacks,
+            navigationInset: leadInset,
+          )
+        : SizedBox(height: leadInset);
     final feed = AppRefreshIndicator(
-      edgeOffset: navigationInset,
+      edgeOffset: navigationInset + searchHeight,
       onRefresh: callbacks.refresh,
       child: CustomScrollView(
         physics: const AlwaysScrollableScrollPhysics(),
-        // On phones the search field lives inside this scrollable. onDrag would let
-        // the adjustResize jolt while the field is being tapped count as a
-        // drag and close the keyboard right after it opens.
+        // Keep the keyboard open as the viewport resizes or results scroll.
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
         slivers: [
-          // Keep a stable slot before the controls. Changing the search query
-          // must not replace the search field or dismiss the mobile keyboard.
           SliverToBoxAdapter(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                spotlights.isNotEmpty
-                    ? _SpotlightRooms(
-                        key: _leadKey,
-                        navigationInset: navigationInset,
-                        rooms: spotlights.values.toList(growable: false),
-                        previews: previews,
-                        onUnavailable: _releasePreview,
-                        hasRails:
-                            featuredRooms.isNotEmpty ||
-                            joinedRooms.isNotEmpty ||
-                            results.isNotEmpty,
-                        state: state,
-                        callbacks: callbacks,
-                      )
-                    : welcome
-                    ? _WelcomeBillboard(
-                        state: state,
-                        callbacks: callbacks,
-                        navigationInset: navigationInset,
-                      )
-                    : SizedBox(height: navigationInset),
+                // Keep search at the same height with or without a poster.
+                // A second row scrolls away so it cannot cover room details.
+                Stack(
+                  fit: StackFit.passthrough,
+                  children: [
+                    Padding(
+                      padding: EdgeInsets.only(
+                        top: overImage ? 0 : searchHeight,
+                      ),
+                      child: lead,
+                    ),
+                    if (search != null)
+                      Positioned(
+                        top: navigationInset + 4,
+                        left: horizontalPadding,
+                        right: horizontalPadding,
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 520),
+                            child: search,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
                 Padding(
                   padding: EdgeInsets.fromLTRB(
                     horizontalPadding,
@@ -817,14 +864,13 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      _RoomControls(
-                        state: state,
-                        callbacks: callbacks,
-                        searchController: searchController,
-                      ),
-                      SizedBox(
-                        height: AppBreakpoints.isCompact(context) ? 14 : 22,
-                      ),
+                      if (state.categories.isNotEmpty ||
+                          state.pageCount > 1) ...[
+                        _RoomControls(state: state, callbacks: callbacks),
+                        SizedBox(
+                          height: AppBreakpoints.isCompact(context) ? 14 : 22,
+                        ),
+                      ],
                       if (state.loadError != null) ...[
                         _DiscoveryError(
                           state: state,
@@ -835,14 +881,6 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
                               results.isEmpty,
                         ),
                         const SizedBox(height: 20),
-                      ],
-                      if (featuredRooms.isNotEmpty) ...[
-                        _FeaturedRooms(
-                          rooms: featuredRooms,
-                          state: state,
-                          callbacks: callbacks,
-                        ),
-                        const SizedBox(height: 24),
                       ],
                       if (joinedRooms.isNotEmpty) ...[
                         // A shorter list or a resized viewport can clamp
@@ -871,6 +909,14 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
                               ),
                             ),
                           ),
+                        ),
+                        const SizedBox(height: 24),
+                      ],
+                      if (featuredRooms.isNotEmpty) ...[
+                        _FeaturedRooms(
+                          rooms: featuredRooms,
+                          state: state,
+                          callbacks: callbacks,
                         ),
                         const SizedBox(height: 24),
                       ],
@@ -916,7 +962,7 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
                       crossAxisCount: columns,
                       mainAxisExtent: _scaledRoomHeight(
                         context,
-                        coverHeight + 116,
+                        coverHeight + 80,
                       ),
                       crossAxisSpacing: 16,
                       mainAxisSpacing: 16,
@@ -1360,7 +1406,7 @@ class _FeaturedRooms extends StatelessWidget {
           : shortRow
           ? ((width + 12) / rooms.length - 12).clamp(280.0, 640.0)
           : ((width - 36) / 4).clamp(280.0, 360.0);
-      final baseHeight = (itemWidth * 0.55).clamp(216.0, 252.0);
+      final baseHeight = (itemWidth * 0.62 + 7).clamp(186.0, 231.0);
       return _HorizontalRoomRail(
         title: context.l10n.featuredRooms,
         height: _scaledRoomHeight(context, baseHeight),
@@ -1518,8 +1564,15 @@ class _CategoryStripState extends State<_CategoryStrip> {
   );
 }
 
+// Keep the same focus node and debounce timer as search moves into the
+// navigation row on rotation. The controller belongs to this home screen.
+class _RoomSearchKey extends GlobalObjectKey<_RoomSearchState> {
+  const _RoomSearchKey(super.value);
+}
+
 class _RoomSearch extends StatefulWidget {
   const _RoomSearch({
+    super.key,
     required this.state,
     required this.callbacks,
     required this.searchController,
@@ -1534,7 +1587,6 @@ class _RoomSearch extends StatefulWidget {
 
 class _RoomSearchState extends State<_RoomSearch> {
   Timer? _searchDebounce;
-  bool _editing = false;
 
   HomeViewState get state => widget.state;
   HomeViewCallbacks get callbacks => widget.callbacks;
@@ -1546,19 +1598,6 @@ class _RoomSearchState extends State<_RoomSearch> {
     if (oldWidget.searchController != searchController ||
         oldWidget.state.identity != state.identity) {
       _searchDebounce?.cancel();
-    } else if (_editing &&
-        oldWidget.state.isLoading &&
-        oldWidget.state.rooms.isEmpty &&
-        !state.isLoading &&
-        !_searchInHeader(context)) {
-      // A late billboard can push the active field behind the mobile keyboard.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || !_editing || state.isLoading) return;
-        Scrollable.ensureVisible(
-          context,
-          alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
-        );
-      });
     }
   }
 
@@ -1608,97 +1647,124 @@ class _RoomSearchState extends State<_RoomSearch> {
         state.selectedCategoryId.isNotEmpty || state.selectedLabelCount > 0;
     final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
     final desktop = AppBreakpoints.widthOf(context) >= 960 && scale <= 1.4;
-    return Row(
-      children: [
-        Expanded(
-          child: Focus(
-            canRequestFocus: false,
-            onKeyEvent: _searchKey,
-            onFocusChange: (value) => _editing = value,
-            child: AppSearchField(
-              controller: searchController,
-              hintText: context.l10n.searchRooms,
-              onChanged: _scheduleSearch,
-              onSubmitted: _submitSearch,
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact = constraints.maxWidth < (hasTaxonomyFilters ? 314 : 250);
+        final labels = state.selectedLabelCount == 0
+            ? context.l10n.labels
+            : context.l10n.selectedLabels(state.selectedLabelCount);
+        return Row(
+          children: [
+            Expanded(
+              child: Focus(
+                canRequestFocus: false,
+                onKeyEvent: _searchKey,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: Theme.of(context).scaffoldBackgroundColor
+                        .withValues(alpha: 0.78),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: AppSearchField(
+                    controller: searchController,
+                    hintText: context.l10n.searchRooms,
+                    onChanged: _scheduleSearch,
+                    onSubmitted: _submitSearch,
+                  ),
+                ),
+              ),
             ),
-          ),
-        ),
-        const SizedBox(width: 8),
-        if (desktop && state.selectedLabelCount > 0)
-          ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 144),
-            child: AppActionButton(
-              label: context.l10n.selectedLabels(state.selectedLabelCount),
-              icon: Icons.sell_outlined,
-              style: AppActionButtonStyle.tonal,
-              onPressed: state.isLoadingTaxonomy
-                  ? null
-                  : callbacks.openLabelFilter,
-            ),
-          )
-        else
-          AppIconButton(
-            tooltip: state.selectedLabelCount == 0
-                ? context.l10n.labels
-                : context.l10n.selectedLabels(state.selectedLabelCount),
-            icon: Icons.sell_outlined,
-            selected: state.selectedLabelCount > 0,
-            onPressed: state.isLoadingTaxonomy
-                ? null
-                : callbacks.openLabelFilter,
-            style: state.selectedLabelCount > 0
-                ? AppIconButtonStyle.filled
-                : AppIconButtonStyle.ghost,
-          ),
-        if (hasTaxonomyFilters)
-          AppIconButton(
-            tooltip: context.l10n.clearRoomTaxonomyFilters,
-            icon: Icons.filter_alt_off_rounded,
-            onPressed: callbacks.clearFilters,
-          ),
-        AppIconButton(
-          tooltip: context.l10n.refresh,
-          onPressed: state.isLoading ? null : () => callbacks.refresh(),
-          icon: Icons.refresh_rounded,
-        ),
-      ],
+            const SizedBox(width: 8),
+            // With display cutouts or an active filter, the clear action can
+            // otherwise leave less than a character between the two field icons.
+            if (compact)
+              MenuAnchor(
+                menuChildren: [
+                  MenuItemButton(
+                    leadingIcon: const Icon(Icons.sell_outlined),
+                    onPressed: state.isLoadingTaxonomy
+                        ? null
+                        : callbacks.openLabelFilter,
+                    child: Text(labels),
+                  ),
+                  if (hasTaxonomyFilters)
+                    MenuItemButton(
+                      leadingIcon: const Icon(Icons.filter_alt_off_rounded),
+                      onPressed: callbacks.clearFilters,
+                      child: Text(context.l10n.clearRoomTaxonomyFilters),
+                    ),
+                  MenuItemButton(
+                    leadingIcon: const Icon(Icons.refresh_rounded),
+                    onPressed: state.isLoading ? null : callbacks.refresh,
+                    child: Text(context.l10n.refresh),
+                  ),
+                ],
+                builder: (context, controller, _) => AppIconButton(
+                  tooltip: context.l10n.moreActions,
+                  icon: Icons.more_vert_rounded,
+                  selected: hasTaxonomyFilters,
+                  onPressed: () => controller.isOpen
+                      ? controller.close()
+                      : controller.open(),
+                ),
+              )
+            else ...[
+              if (desktop && state.selectedLabelCount > 0)
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 144),
+                  child: AppActionButton(
+                    label: labels,
+                    icon: Icons.sell_outlined,
+                    style: AppActionButtonStyle.tonal,
+                    onPressed: state.isLoadingTaxonomy
+                        ? null
+                        : callbacks.openLabelFilter,
+                  ),
+                )
+              else
+                AppIconButton(
+                  tooltip: labels,
+                  icon: Icons.sell_outlined,
+                  selected: state.selectedLabelCount > 0,
+                  onPressed: state.isLoadingTaxonomy
+                      ? null
+                      : callbacks.openLabelFilter,
+                  style: state.selectedLabelCount > 0
+                      ? AppIconButtonStyle.filled
+                      : AppIconButtonStyle.ghost,
+                ),
+              if (hasTaxonomyFilters)
+                AppIconButton(
+                  tooltip: context.l10n.clearRoomTaxonomyFilters,
+                  icon: Icons.filter_alt_off_rounded,
+                  onPressed: callbacks.clearFilters,
+                ),
+              AppIconButton(
+                tooltip: context.l10n.refresh,
+                onPressed: state.isLoading ? null : () => callbacks.refresh(),
+                icon: Icons.refresh_rounded,
+              ),
+            ],
+          ],
+        );
+      },
     );
   }
 }
 
 class _RoomControls extends StatelessWidget {
-  const _RoomControls({
-    required this.state,
-    required this.callbacks,
-    required this.searchController,
-  });
+  const _RoomControls({required this.state, required this.callbacks});
 
   final HomeViewState state;
   final HomeViewCallbacks callbacks;
-  final TextEditingController searchController;
 
   @override
   Widget build(BuildContext context) {
-    final header = _searchInHeader(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (!header)
-          Align(
-            alignment: Alignment.centerLeft,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 520),
-              child: _RoomSearch(
-                state: state,
-                callbacks: callbacks,
-                searchController: searchController,
-              ),
-            ),
-          ),
-        if (state.categories.isNotEmpty) ...[
-          if (!header) const SizedBox(height: 8),
+        if (state.categories.isNotEmpty)
           _CategoryStrip(state: state, callbacks: callbacks),
-        ],
         if (state.pageCount > 1) ...[
           const SizedBox(height: 8),
           AppPaginationBar(
@@ -1735,16 +1801,30 @@ class _RoomEmptyState extends StatelessWidget {
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     if (state.isLoading && state.rooms.isEmpty) {
-      return _DiscoveryNotice(
-        icon: const AppLoadingIndicator(),
-        message: l10n.loading,
-        actions: [
-          AppActionButton(
-            onPressed: callbacks.openServerSettings,
-            icon: Icons.dns_outlined,
-            label: l10n.server,
-            style: AppActionButtonStyle.tonal,
+      final theme = Theme.of(context);
+      // The navigation bar already indicates progress. Keep these static
+      // and decorative while the first rooms are unknown.
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 16,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Semantics(
+                liveRegion: true,
+                child: Text(l10n.loading, style: theme.textTheme.titleMedium),
+              ),
+              AppActionButton(
+                onPressed: callbacks.openServerSettings,
+                icon: Icons.dns_outlined,
+                label: l10n.server,
+                style: AppActionButtonStyle.text,
+              ),
+            ],
           ),
+          const SizedBox(height: 16),
+          const _DiscoverySkeleton(),
         ],
       );
     }
@@ -1772,6 +1852,49 @@ class _RoomEmptyState extends StatelessWidget {
       ],
     );
   }
+}
+
+class _DiscoverySkeleton extends StatelessWidget {
+  const _DiscoverySkeleton();
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+      final width = constraints.maxWidth;
+      final columns = (width / 260).floor().clamp(1, 5);
+      final color = Theme.of(context).colorScheme.onSurface;
+      Widget block(double height, {double opacity = .06}) => Container(
+        height: height,
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: opacity),
+          borderRadius: BorderRadius.circular(6),
+        ),
+      );
+      return ExcludeSemantics(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            block(
+              (_billboardHeight(context, hasRails: true) - 94).clamp(120, 420),
+            ),
+            const SizedBox(height: 28),
+            SizedBox(width: 112, child: block(18, opacity: .1)),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                for (var i = 0; i < columns; i++) ...[
+                  if (i != 0) const SizedBox(width: 12),
+                  Expanded(
+                    child: block((width / columns * .56).clamp(120, 224)),
+                  ),
+                ],
+              ],
+            ),
+          ],
+        ),
+      );
+    },
+  );
 }
 
 bool _unavailable(SyncTvRoom room) =>

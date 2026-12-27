@@ -69,6 +69,10 @@ class CinemaBillboard extends StatelessWidget {
       final short = isShortCinemaViewport(MediaQuery.sizeOf(context));
       final safe = short ? MediaQuery.paddingOf(context) : EdgeInsets.zero;
       final wide = width >= 800 || short;
+      final tallCopy =
+          width < 360 ||
+          width >= 600 ||
+          MediaQuery.textScalerOf(context).scale(16) > 20;
       final theme = Theme.of(context);
       // Reserve the same line before and after a late image arrives.
       final creditHeight = MediaQuery.textScalerOf(context).scale(12) * 1.1;
@@ -97,27 +101,29 @@ class CinemaBillboard extends StatelessWidget {
                       begin: Alignment.topCenter,
                       end: Alignment.bottomCenter,
                       colors: [
-                        Color(0xed050505),
+                        Color(0xef070708),
                         Color(0xb8000000),
                         Color(0x00000000),
                       ],
-                      stops: [0, 0.33, 1],
+                      stops: [0, 0.5, 1],
                     ),
                   ),
                 ),
               ),
             ),
           if (wide)
-            const Positioned.fill(
+            Positioned.fill(
               child: DecoratedBox(
                 decoration: BoxDecoration(
                   gradient: LinearGradient(
-                    colors: [
-                      Color(0xe6000000),
-                      Color(0xc2000000),
+                    colors: const [
+                      Color(0xef080809),
+                      Color(0xc4070708),
                       Color(0x00000000),
                     ],
-                    stops: [0, 0.35, 0.75],
+                    stops: short
+                        ? const [0, 0.62, 0.84]
+                        : const [0, 0.54, 0.76],
                   ),
                 ),
               ),
@@ -130,10 +136,14 @@ class CinemaBillboard extends StatelessWidget {
                   end: Alignment.bottomCenter,
                   colors: [
                     const Color(0x00000000),
-                    wide ? const Color(0x62000000) : const Color(0xbc000000),
+                    wide ? const Color(0x56000000) : const Color(0xb9000000),
                     edge,
                   ],
-                  stops: wide ? const [0.42, 0.78, 1] : const [0.13, 0.53, 1],
+                  stops: wide
+                      ? const [0.46, 0.81, 1]
+                      : tallCopy
+                      ? const [0.1, 0.35, 1]
+                      : const [0.21, 0.48, 1],
                 ),
               ),
             ),
@@ -165,7 +175,7 @@ class CinemaBillboard extends StatelessWidget {
                         ? 16
                         : wide
                         ? 60
-                        : height * 0.34),
+                        : height * (width < 360 ? 0.18 : 0.28)),
                 inset.clamp(safe.right, double.infinity),
                 bottom.clamp(creditHeight + 6, double.infinity) + safe.bottom,
               ),

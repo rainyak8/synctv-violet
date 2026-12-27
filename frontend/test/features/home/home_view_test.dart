@@ -9,6 +9,8 @@ import 'package:synctv_app/contracts/account_models.dart';
 import 'package:synctv_app/src/generated/proto/client.pbenum.dart' as client;
 import 'package:synctv_app/features/home/presentation/widgets/cinema_billboard.dart';
 import 'package:synctv_app/features/home/presentation/widgets/cinema_room_card.dart';
+import 'package:synctv_app/l10n/l10n.dart';
+import 'package:synctv_app/theme/app_theme.dart';
 
 import '../../test_app.dart';
 
@@ -789,6 +791,161 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Created by me'), findsOneWidget);
+  });
+
+  for (final size in const [
+    Size(320, 568),
+    Size(390, 844),
+    Size(568, 320),
+    Size(844, 390),
+    Size(768, 1024),
+    Size(1366, 768),
+  ]) {
+    testWidgets('search stays in place as the room feed changes at $size', (
+      tester,
+    ) async {
+      await setViewport(tester, size);
+      final search = find.byType(AppSearchField);
+      final editor = find.byType(EditableText);
+      final loading = homeShowcaseState(
+        rooms: const [],
+        featuredRooms: const [],
+        joinedRooms: const [],
+        categories: const [],
+        isLoading: true,
+      );
+      HomeViewState empty({String? error}) => homeShowcaseState(
+        rooms: const [],
+        featuredRooms: const [],
+        joinedRooms: const [],
+        loadError: error,
+      );
+      await tester.pumpWidget(HomeShowcaseApp(state: loading));
+      final initial = tester.getRect(search);
+      final focus = tester.widget<EditableText>(editor).focusNode;
+      expect(search.hitTestable(), findsOneWidget);
+      for (final state in [
+        homeShowcaseState(),
+        homeShowcaseState(isLoading: true),
+        empty(error: 'failed'),
+        loading,
+        empty(),
+        homeShowcaseState(
+          rooms: homeShowcaseRooms.take(2).toList(),
+          featuredRooms: const [],
+        ),
+      ]) {
+        await tester.pumpWidget(HomeShowcaseApp(state: state));
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(tester.getRect(search).top, closeTo(initial.top, 8));
+        expect(search.hitTestable(), findsOneWidget);
+        expect(tester.widget<EditableText>(editor).focusNode, same(focus));
+        expect(tester.takeException(), isNull);
+      }
+    });
+  }
+
+  testWidgets('rotation preserves the focused query and one pending search', (
+    tester,
+  ) async {
+    await setViewport(tester, const Size(390, 844));
+    final searches = <String>[];
+    await tester.pumpWidget(
+      HomeShowcaseApp(callbacks: homeShowcaseCallbacks(onSearch: searches.add)),
+    );
+    final field = find.byType(EditableText);
+    await tester.enterText(field, 'cinema');
+    await tester.pump(const Duration(milliseconds: 100));
+    final editor = tester.widget<EditableText>(field);
+    tester.view.physicalSize = const Size(844, 390);
+    await tester.pump();
+    expect(
+      tester.widget<EditableText>(field).focusNode,
+      same(editor.focusNode),
+    );
+    expect(editor.focusNode.hasFocus, isTrue);
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(searches, ['cinema']);
+    tester.view.physicalSize = const Size(390, 844);
+    await tester.pumpAndSettle();
+    expect(editor.focusNode.hasFocus, isTrue);
+    expect(editor.controller.text, 'cinema');
+    expect(searches, ['cinema']);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('create room keeps readable colors in both navigation themes', (
+    tester,
+  ) async {
+    await setViewport(tester, const Size(1366, 768));
+    final search = TextEditingController();
+    addTearDown(search.dispose);
+    for (final theme in [AppTheme.dark, AppTheme.light]) {
+      await tester.pumpWidget(
+        MaterialApp(
+          locale: const Locale('en'),
+          supportedLocales: AppLocalizations.supportedLocales,
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          theme: theme,
+          home: HomeView(
+            state: homeShowcaseState(),
+            callbacks: homeShowcaseCallbacks(),
+            searchController: search,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final label = find.descendant(
+        of: find.byType(AppPageBar),
+        matching: find.text('Create room'),
+      );
+      final element = tester.element(label);
+      final ink = DefaultTextStyle.of(element).style.color!;
+      final fill = element.findAncestorWidgetOfExactType<Material>()?.color;
+      final background = Color.alphaBlend(
+        fill ?? Colors.transparent,
+        theme.scaffoldBackgroundColor,
+      );
+      final a = Color.alphaBlend(ink, background).computeLuminance() + .05;
+      final b = background.computeLuminance() + .05;
+      expect(a > b ? a / b : b / a, greaterThanOrEqualTo(4.5));
+    }
+  });
+
+  testWidgets('cutout landscape keeps room filters and the query usable', (
+    tester,
+  ) async {
+    await setViewport(tester, const Size(480, 320));
+    tester.view.padding = const FakeViewPadding(
+      left: 47,
+      right: 47,
+      bottom: 21,
+    );
+    await tester.pumpWidget(
+      HomeShowcaseApp(state: homeShowcaseState(selectedCategoryId: 'movies')),
+    );
+    await tester.enterText(find.byType(EditableText), 'news');
+    await tester.pumpAndSettle();
+    expect(tester.getSize(find.byType(EditableText)).width, greaterThan(22));
+    await tester.tap(byAppTooltip('More actions'));
+    await tester.pumpAndSettle();
+    for (final action in [
+      'Labels',
+      'Clear category and label filters',
+      'Refresh',
+    ]) {
+      expect(
+        find.widgetWithText(MenuItemButton, action).hitTestable(),
+        findsOneWidget,
+      );
+    }
+    await tester.tap(find.widgetWithText(MenuItemButton, 'Refresh'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<EditableText>(find.byType(EditableText)).controller.text,
+      'news',
+    );
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('a late first room keeps the focused search above the keyboard', (

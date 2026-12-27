@@ -121,6 +121,71 @@ void main() {
   });
 
   testWidgets(
+    'a room preview reveals its description without moving the rail',
+    (tester) async {
+      const synopsis = 'Documentaries from the deep ocean.';
+      await tester.pumpWidget(
+        _app(
+          MediaQuery(
+            data: const MediaQueryData(size: Size(1366, 768)),
+            child: _card(onTap: () {}, description: synopsis),
+          ),
+          height: 186,
+        ),
+      );
+      final card = find.byType(CinemaRoomCard);
+      final initial = tester.getRect(card);
+      expect(find.text(synopsis), findsNothing);
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: const Offset(500, 400));
+      addTearDown(mouse.removePointer);
+      await mouse.moveTo(tester.getCenter(card));
+      await tester.pumpAndSettle();
+      expect(find.text(synopsis), findsOneWidget);
+      expect(tester.getRect(card), initial);
+      await mouse.moveTo(const Offset(500, 400));
+      await tester.pumpAndSettle();
+      expect(find.text(synopsis), findsNothing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pumpAndSettle();
+      expect(find.text(synopsis), findsOneWidget);
+      expect(tester.getRect(card), initial);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('touch details on the rail never enter or favorite a room', (
+    tester,
+  ) async {
+    var opens = 0;
+    var stars = 0;
+    final description = ('A full room description. ' * 40).trim();
+    Widget card({bool blocked = false}) => _app(
+      _card(
+        joined: true,
+        creatorBlocked: blocked,
+        description: description,
+        onTap: () => opens++,
+        onFavoritePressed: () => stars++,
+      ),
+      height: 184,
+    );
+    await tester.pumpWidget(card());
+    final info = find.byIcon(Icons.info_outline);
+    await tester.tap(info);
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(AppDialog, description), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AppDialog), findsNothing);
+    expect(opens, 0);
+    expect(stars, 0);
+    await tester.pumpWidget(card(blocked: true));
+    expect(info, findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
     'phone artwork keeps a wide frame above the action and drops it immediately',
     (tester) async {
       final recorder = ui.PictureRecorder();
