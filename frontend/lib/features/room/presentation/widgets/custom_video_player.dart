@@ -4778,49 +4778,59 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     );
   }
 
-  Widget _buildPlayerHeader() {
+  Widget _buildPlayerHeader({required bool fitInlineTitle}) {
     final replacingTitle = _cueInHeader && _hasCue;
     final diagnostics = widget.diagnosticsBuilder?.call(context);
     return LayoutBuilder(
-      builder: (context, bounds) => Row(
-        children: [
-          if (widget.isFullScreen)
-            BackButton(
-              color: Colors.white,
-              onPressed: widget.onToggleFullScreen,
-            ),
-          if (replacingTitle)
-            const Spacer()
-          else
-            Expanded(
-              child: Text(
-                widget.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                  color: Colors.white,
-                  fontSize: bounds.maxWidth < 520
-                      ? 15
-                      : bounds.maxWidth < 820
-                      ? 18
-                      : 21,
-                  fontWeight: FontWeight.w600,
-                  shadows: const [Shadow(color: Colors.black87, blurRadius: 5)],
+      builder: (context, bounds) {
+        final titleSize = bounds.maxWidth < 520
+            ? 15.0
+            : bounds.maxWidth < 820
+            ? 18.0
+            : 21.0;
+        return Row(
+          children: [
+            if (widget.isFullScreen)
+              BackButton(
+                color: Colors.white,
+                onPressed: widget.onToggleFullScreen,
+              ),
+            if (replacingTitle)
+              const Spacer()
+            else
+              Expanded(
+                child: Text(
+                  widget.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textScaler: fitInlineTitle
+                      ? MediaQuery.textScalerOf(context)
+                            .clamp(maxScaleFactor: 24 / titleSize)
+                      : null,
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    color: Colors.white,
+                    fontSize: titleSize,
+                    height: fitInlineTitle ? 1.15 : null,
+                    fontWeight: FontWeight.w600,
+                    shadows: const [
+                      Shadow(color: Colors.black87, blurRadius: 5),
+                    ],
+                  ),
                 ),
               ),
-            ),
-          if (diagnostics != null && !replacingTitle) ...[
-            const SizedBox(width: 8),
-            ConstrainedBox(
-              constraints: BoxConstraints(
-                maxWidth: bounds.maxWidth * 0.48,
-                maxHeight: 40,
+            if (diagnostics != null && !replacingTitle) ...[
+              const SizedBox(width: 8),
+              ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: bounds.maxWidth * 0.48,
+                  maxHeight: fitInlineTitle ? 28 : 40,
+                ),
+                child: FittedBox(fit: BoxFit.scaleDown, child: diagnostics),
               ),
-              child: FittedBox(fit: BoxFit.scaleDown, child: diagnostics),
-            ),
+            ],
           ],
-        ],
-      ),
+        );
+      },
     );
   }
 
@@ -4829,6 +4839,9 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     final videoValue = widget.controller.value;
     final canDoubleTap =
         !_isDesktopMode && widget.canControlPlayback && !widget.isLive;
+    // Large type still has to fit the 36px inline header above the captions.
+    final fitInlineTitle =
+        !widget.isFullScreen && MediaQuery.textScalerOf(context).scale(15) > 16;
     final safe = MediaQuery.paddingOf(context);
     final temporarilyMuted =
         widget.browserAutoplay?.isTemporarilyMuted(widget.controller) == true;
@@ -4948,7 +4961,11 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                         right: 0,
                         child: AppPanelSurface(
                           padding: EdgeInsets.only(
-                            top: safe.top + (widget.isFullScreen ? 6 : 12),
+                            top:
+                                safe.top +
+                                (widget.isFullScreen || fitInlineTitle
+                                    ? 6
+                                    : 12),
                             bottom: 14,
                             left: safe.left + (widget.isFullScreen ? 8 : 20),
                             right: safe.right + (temporarilyMuted ? 62 : 18),
@@ -4966,7 +4983,9 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                             ],
                             stops: [0, 0.50, 1],
                           ),
-                          child: _buildPlayerHeader(),
+                          child: _buildPlayerHeader(
+                            fitInlineTitle: fitInlineTitle,
+                          ),
                         ),
                       ),
 

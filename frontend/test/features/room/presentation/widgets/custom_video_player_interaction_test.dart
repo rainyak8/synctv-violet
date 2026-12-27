@@ -1107,8 +1107,9 @@ void main() {
       final focus = tester.getSemantics(shortcut);
       for (var i = 0; i < 20; i++) {
         if (focus.getSemanticsData().flagsCollection.isFocused ==
-            Tristate.isTrue)
+            Tristate.isTrue) {
           break;
+        }
         await tester.sendKeyEvent(LogicalKeyboardKey.tab);
         await tester.pump();
         await tester.pump();
@@ -1824,6 +1825,28 @@ void main() {
         expect(controller.pauseCalls, 0);
       },
     );
+
+    testWidgets('room rotation keeps a large title above bilingual captions', (
+      tester,
+    ) async {
+      tester.platformDispatcher.textScaleFactorTestValue = 1.65;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await mount(
+        tester,
+        size: const Size(320, 180),
+        playing: false,
+        captions: true,
+        captionText:
+            '下一班火车要等到天亮以后，我们可以先在候车室里避一避雨。\n'
+            'The next train leaves after dawn. We can wait for the rain to stop inside the station.',
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+      final title = tester.getRect(find.text('The Midnight Express'));
+      final caption = tester.getRect(find.byKey(const Key('playback_caption')));
+      expect(title.bottom, lessThanOrEqualTo(caption.top));
+      expect(caption.height, greaterThanOrEqualTo(42));
+      expect(caption.bottom, lessThanOrEqualTo(tester.getRect(track).top));
+    });
 
     testWidgets('compact seek and quality controls leave captions readable', (
       tester,

@@ -295,6 +295,7 @@ class TextInputArea extends StatefulWidget {
 class _TextInputAreaState extends State<TextInputArea> {
   bool _hasText = false;
   late final FocusNode _focusNode;
+  Orientation? _orientation;
   final List<ChatMentionInfo> _mentions = <ChatMentionInfo>[];
   String _mentionQuery = '';
   int _mentionTokenStart = -1;
@@ -306,6 +307,33 @@ class _TextInputAreaState extends State<TextInputArea> {
     _focusNode = FocusNode();
     _hasText = widget.textController.text.trim().isNotEmpty;
     widget.textController.addListener(_onTextChanged);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (widget.conversationType != 'synctv') return;
+    final previous = _orientation;
+    _orientation = MediaQuery.orientationOf(context);
+    if (previous == null ||
+        previous == _orientation ||
+        !_focusNode.hasPrimaryFocus) {
+      return;
+    }
+    // Rotation can move the editor below the viewport without changing the
+    // selection. Reveal it after layout without moving the horizontal tabs.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_focusNode.hasPrimaryFocus) return;
+      final editor = context.findRenderObject();
+      final scroll = Scrollable.maybeOf(context, axis: Axis.vertical);
+      if (editor == null || !editor.attached || scroll == null) return;
+      unawaited(
+        scroll.position.ensureVisible(
+          editor,
+          alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+        ),
+      );
+    });
   }
 
   @override

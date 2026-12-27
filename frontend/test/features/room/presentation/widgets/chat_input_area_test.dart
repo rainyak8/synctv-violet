@@ -8,6 +8,57 @@ import 'package:synctv_app/l10n/app_localizations.dart';
 import '../../../../test_app.dart';
 
 void main() {
+  for (final active in [true, false]) {
+    testWidgets('room rotation reveals only a focused draft, active=$active', (
+      tester,
+    ) async {
+      tester.view
+        ..devicePixelRatio = 1
+        ..physicalSize = const Size(390, 844);
+      addTearDown(tester.view.reset);
+      final scroll = ScrollController();
+      addTearDown(scroll.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          builder: buildThemedTestApp,
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: SingleChildScrollView(
+              controller: scroll,
+              child: Column(
+                children: [
+                  const SizedBox(height: 720),
+                  _ChatInputHarness(onSend: () async {}),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      final field = find.byType(TextFormField);
+      await tester.enterText(field, '周末 19:30');
+      await tester.pumpAndSettle();
+      if (!active) {
+        _focusNode(tester, field).unfocus();
+        await tester.pumpAndSettle();
+      }
+      expect(scroll.offset, 0);
+      tester.view.physicalSize = const Size(844, 390);
+      await tester.pumpAndSettle();
+      expect(_focusNode(tester, field).hasFocus, active);
+      final draft = tester.widget<EditableText>(find.byType(EditableText));
+      expect(draft.controller.text, '周末 19:30');
+      if (active) {
+        expect(tester.getRect(field).bottom, lessThanOrEqualTo(390));
+        expect(tester.getRect(field).top, greaterThanOrEqualTo(0));
+        expect(field.hitTestable(), findsOneWidget);
+      } else {
+        expect(scroll.offset, 0);
+      }
+    });
+  }
+
   for (final submitMethod in _SubmitMethod.values) {
     testWidgets(
       'keeps the message field focused after ${submitMethod.name} send',
