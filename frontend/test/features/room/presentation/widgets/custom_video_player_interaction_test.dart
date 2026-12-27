@@ -1014,6 +1014,8 @@ void main() {
       bool live = false,
       bool desktop = false,
       bool chinese = false,
+      VoidCallback? reload,
+      ValueChanged<Duration>? onSeek,
     }) => MaterialApp(
       locale: Locale(chinese ? 'zh' : 'en'),
       builder: buildThemedTestApp,
@@ -1025,6 +1027,8 @@ void main() {
         subtitleSource: const _EmptySubtitleSource(),
         title: 'Weekend movie',
         playbackResourceIdentity: entry,
+        onReloadPlayback: reload,
+        onUserSeek: onSeek,
         canControlPlayback: control,
         isLive: live,
         interactionMode: desktop
@@ -1041,6 +1045,172 @@ void main() {
     }
 
     final options = find.byKey(const Key('playback_wait_options'));
+    testWidgets(
+      'paused wait offers a local choice without taking playback control',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(280, 158));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        controller.value = controller.value.copyWith(
+          position: Duration.zero,
+          isPlaying: false,
+          isBuffering: true,
+        );
+        await tester.pumpWidget(app(control: false, chinese: true));
+        await tester.pump(const Duration(milliseconds: 399));
+        expect(find.text('缓冲中'), findsNothing);
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(find.text('缓冲中'), findsOneWidget);
+        expect(find.bySemanticsLabel('缓冲中'), findsOneWidget);
+        await tester.pump(const Duration(milliseconds: 7599));
+        expect(options, findsNothing);
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(options.hitTestable(), findsOneWidget);
+        expect(tester.getSize(options).height, greaterThanOrEqualTo(44));
+        expect(
+          tester.getRect(options).overlaps(tester.getRect(find.text('缓冲中'))),
+          isFalse,
+        );
+        expect(action, findsNothing);
+        await tester.tap(options);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(selected, isEmpty);
+        final smooth = find.byKey(const Key('playback_quality_smooth'));
+        await tester.ensureVisible(smooth);
+        await tester.pump();
+        await tester.tap(smooth);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(selected, [ViewerQuality.smooth]);
+        expect(controller.playCalls, 0);
+        expect(controller.pauseCalls, 0);
+        expect(controller.seekPositions, isEmpty);
+        buffering(false);
+        await tester.pump();
+        expect(options, findsNothing);
+        expect(find.text('缓冲中'), findsNothing);
+      },
+    );
+
+    testWidgets('paused wait keeps focus on the active quality choice', (
+      tester,
+    ) async {
+      controller.value = controller.value.copyWith(
+        isPlaying: false,
+        isBuffering: true,
+      );
+      await tester.pumpWidget(app(desktop: true, chinese: true));
+      await tester.pump(const Duration(seconds: 8));
+      await tester.pump();
+      final shortcut = find.bySemanticsLabel('画质');
+      expect(shortcut, findsOneWidget);
+      final focus = tester.getSemantics(shortcut);
+      for (var i = 0; i < 20; i++) {
+        if (focus.getSemanticsData().flagsCollection.isFocused ==
+            Tristate.isTrue)
+          break;
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pump();
+        await tester.pump();
+      }
+      expect(
+        focus.getSemanticsData().flagsCollection.isFocused,
+        Tristate.isTrue,
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      for (final label in ['原画', '自动', '流畅 480p']) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pump();
+        await tester.pump();
+        final item = find.bySemanticsLabel(label);
+        expect(item, findsOneWidget);
+        final data = tester.getSemantics(item).getSemanticsData();
+        expect(data.flagsCollection.isFocused, Tristate.isTrue, reason: label);
+        expect(data.hasAction(SemanticsAction.tap), isTrue);
+      }
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(selected, [ViewerQuality.smooth]);
+      expect(controller.playCalls, 0);
+      expect(controller.seekPositions, isEmpty);
+    });
+
+    testWidgets(
+      'pending wait starts after release and ignores a replaced seek',
+      (tester) async {
+        final reported = <Duration>[];
+        controller.value = controller.value.copyWith(isPlaying: false);
+        final gate = controller.pendingSeek = Completer<void>();
+        await tester.pumpWidget(app(onSeek: reported.add));
+        final slider = tester.widget<Slider>(
+          find.descendant(
+            of: find.byKey(const Key('playback_progress_slider')),
+            matching: find.byType(Slider),
+          ),
+        );
+        slider.onChangeStart!(slider.value);
+        buffering(true);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 10));
+        expect(options, findsNothing);
+        buffering(false);
+        slider.onChangeEnd!(78000);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 7999));
+        expect(options, findsNothing);
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(options.hitTestable(), findsOneWidget);
+        expect(action, findsNothing);
+        expect(find.byKey(const Key('playback_seek_target')), findsOneWidget);
+        expect(reported, isEmpty);
+        await tester.tap(options);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.tap(find.byKey(const Key('playback_quality_smooth')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(selected, [ViewerQuality.smooth]);
+        controller = createPlayer();
+        await tester.pumpWidget(
+          app(quality: ViewerQuality.smooth, onSeek: reported.add),
+        );
+        gate.complete();
+        await tester.pump();
+        expect(options, findsNothing);
+        expect(reported, isEmpty);
+        expect(controller.seekPositions, isEmpty);
+      },
+    );
+
+    testWidgets('paused wait exposes retry only while the source is stalled', (
+      tester,
+    ) async {
+      var attempts = 0;
+      controller.value = controller.value.copyWith(
+        isPlaying: false,
+        isBuffering: true,
+      );
+      await tester.pumpWidget(app(quality: null, reload: () => attempts++));
+      await tester.pump(const Duration(seconds: 8));
+      expect(options.hitTestable(), findsOneWidget);
+      expect(find.text('Buffering'), findsOneWidget);
+      expect(find.text('Retry'), findsOneWidget);
+      final retry = tester.widget<AppOverlayActionButton>(options).onPressed!;
+      await tester.tap(options);
+      await tester.pump();
+      expect(attempts, 1);
+      buffering(false);
+      await tester.pump();
+      retry();
+      expect(attempts, 1);
+      expect(options, findsNothing);
+      expect(controller.playCalls, 0);
+      expect(controller.seekPositions, isEmpty);
+    });
+
     for (final desktop in [true, false]) {
       testWidgets(
         'extended initial buffering opens only local choices on ${desktop ? 'desktop' : 'touch'}',

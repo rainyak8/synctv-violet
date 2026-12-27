@@ -459,12 +459,9 @@ class _PlayerOverflowActionRow extends StatelessWidget {
       ),
     );
     if (trailing != null) return row;
-    return Semantics(
-      button: true,
-      enabled: onPressed != null,
-      label: label,
-      onTap: onPressed,
-      child: ExcludeSemantics(child: row),
+    // Keep the InkWell's live focus and tap state with the visible label.
+    return MergeSemantics(
+      child: Semantics(button: true, enabled: onPressed != null, child: row),
     );
   }
 }
@@ -1407,9 +1404,10 @@ class _PictureInPicturePlaybackSurfaceState
 }
 
 class _PlaybackCue extends StatelessWidget {
-  const _PlaybackCue({this.label, this.icon});
+  const _PlaybackCue({this.label, this.icon, this.waiting = false});
   final String? label;
   final IconData? icon;
+  final bool waiting;
 
   @override
   Widget build(BuildContext context) => IgnorePointer(
@@ -1422,7 +1420,7 @@ class _PlaybackCue extends StatelessWidget {
           borderRadius: BorderRadius.circular(label == null ? 24 : 6),
         ),
         child: Padding(
-          padding: label == null
+          padding: label == null && !waiting
               ? const EdgeInsets.all(12)
               : const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
           child: Row(
@@ -1432,11 +1430,24 @@ class _PlaybackCue extends StatelessWidget {
                 Icon(icon, color: Colors.white, size: 20)
               else
                 AppLoadingIndicator(
-                  size: label == null ? AppLoadingSize.md : AppLoadingSize.sm,
+                  size: label == null && !waiting
+                      ? AppLoadingSize.md
+                      : AppLoadingSize.sm,
                   centered: false,
                   color: AppColors.primaryDark,
-                  semanticLabel: context.l10n.loadingVideo,
+                  semanticLabel: waiting
+                      ? context.l10n.playerStateBuffering
+                      : context.l10n.loadingVideo,
                 ),
+              if (waiting) ...[
+                const SizedBox(width: 8),
+                ExcludeSemantics(
+                  child: Text(
+                    context.l10n.playerStateBuffering,
+                    style: const TextStyle(color: Colors.white, fontSize: 14),
+                  ),
+                ),
+              ],
               if (label != null) ...[
                 const SizedBox(width: 8),
                 if (icon == null) ...[
@@ -2131,26 +2142,33 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
 
   bool get _showWaitOptions {
     final value = widget.controller.value;
-    return value.isBuffering &&
+    // A paused seek can wait for its frame long after metadata is ready.
+    // Offer local options only after the pointer is released.
+    return (value.isBuffering || _awaitingSeek) &&
         value.isInitialized &&
-        value.isPlaying &&
         !value.hasError &&
         !value.isCompleted &&
         !widget.isLive &&
         _stallTimer == null &&
         !_isDragging &&
-        !_isSliderDragging &&
+        (!_isSliderDragging || _awaitingSeek) &&
         !_isVerticalDragging &&
-        _pendingUserSeek != _seekGeneration &&
         (widget.viewerQuality != null ||
             widget.onUseProxy != null ||
-            (widget.usingOpenListProxy && widget.onReloadPlayback != null));
+            widget.onReloadPlayback != null);
   }
 
   Widget _buildWaitAction(EdgeInsets safe, {Timer? stall}) {
     final zh = Localizations.localeOf(context).languageCode == 'zh';
+    final retry =
+        stall == null &&
+        widget.viewerQuality == null &&
+        widget.onUseProxy == null &&
+        !widget.usingOpenListProxy;
     final label = stall != null
         ? (zh ? '切至流畅' : 'Use 480p')
+        : retry
+        ? context.l10n.retry
         : widget.viewerQuality != null
         ? (zh ? '画质' : 'Quality')
         : (zh ? '线路' : 'Source');
@@ -2177,40 +2195,44 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
             child: ConstrainedBox(
               constraints: BoxConstraints(
                 maxWidth: max(0, bounds.maxWidth / 2 - 32),
+                // The caption band can begin at y=44 on a compact screen.
+                maxHeight: 44,
               ),
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Builder(
-                  builder: (anchor) => AppOverlayActionButton(
-                    key: stall == null
-                        ? const Key('playback_wait_options')
-                        : const Key('playback_switch_smooth'),
-                    onPressed: () {
-                      if (stall != null) {
-                        _switchToSmooth(stall);
-                      } else if (mounted &&
-                          anchor.mounted &&
-                          _showWaitOptions) {
-                        unawaited(
-                          _openOverflowMenu(anchor, const [], waiting: true),
-                        );
+              child: Builder(
+                builder: (anchor) => AppOverlayActionButton(
+                  key: stall == null
+                      ? const Key('playback_wait_options')
+                      : const Key('playback_switch_smooth'),
+                  onPressed: () {
+                    if (stall != null) {
+                      _switchToSmooth(stall);
+                    } else if (mounted && anchor.mounted && _showWaitOptions) {
+                      if (retry) {
+                        widget.onReloadPlayback?.call();
+                        return;
                       }
-                    },
-                    label: label,
-                    icon: stall == null
-                        ? Icons.tune_rounded
-                        : bounds.maxWidth >= 480
-                        ? Icons.speed_rounded
-                        : null,
-                    foregroundColor: Colors.white,
-                    backgroundColor: const Color(0xe0222222),
-                    borderRadius: 5,
-                    minimumSize: const Size(98, 44),
-                    textStyle: Theme.of(context).textTheme.labelLarge?.copyWith(
-                      color: Colors.white,
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                    ),
+                      unawaited(
+                        _openOverflowMenu(anchor, const [], waiting: true),
+                      );
+                    }
+                  },
+                  label: label,
+                  fitLabel: true,
+                  icon: retry
+                      ? Icons.refresh_rounded
+                      : stall == null
+                      ? Icons.tune_rounded
+                      : bounds.maxWidth >= 480
+                      ? Icons.speed_rounded
+                      : null,
+                  foregroundColor: Colors.white,
+                  backgroundColor: const Color(0xe0222222),
+                  borderRadius: 5,
+                  minimumSize: const Size(98, 44),
+                  textStyle: Theme.of(context).textTheme.labelLarge?.copyWith(
+                    color: Colors.white,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
               ),
@@ -4706,7 +4728,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
   bool get _cueInHeader =>
       _currentSubtitle.isNotEmpty ||
       (!_isDragging &&
-          _seekTarget != null &&
+          (_seekTarget != null || !widget.controller.value.isPlaying) &&
           !_isDesktopMode &&
           (!widget.isFullScreen || MediaQuery.sizeOf(context).height < 380));
 
@@ -4718,6 +4740,8 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
           final cue = _isDragging
               ? _PlaybackCue(label: _dragLabel, icon: _dragIcon)
               : _PlaybackCue(
+                  waiting:
+                      _seekTarget == null && !widget.controller.value.isPlaying,
                   label: _seekTarget == null
                       ? null
                       : _formatDuration(_seekTarget!),
@@ -5411,6 +5435,8 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                       widget.controller,
                       widget.playbackResourceIdentity,
                       widget.viewerQuality?.selected,
+                      videoValue.isPlaying,
+                      _seekGeneration,
                     )),
                     child: _buildWaitAction(safe),
                   ),
