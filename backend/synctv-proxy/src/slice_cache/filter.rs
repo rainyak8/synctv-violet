@@ -24,7 +24,7 @@ use crate::{
     send_with_redirect_validation_with_control_and_timeout,
 };
 
-use super::etag::{CachedResourceMeta, WindowVersion};
+use super::etag::WindowVersion;
 use super::head;
 use super::passthrough::{
     StreamThroughRequest, stream_existing_response_with_status, stream_head_through_with_status,
@@ -468,39 +468,10 @@ async fn stream_original_range_with_learned_meta(
     .response;
 
     if resp.status() == StatusCode::PARTIAL_CONTENT
-        && let Some(total_size) = head::parse_total_size_from_content_range(&resp)?
+        && head::parse_total_size_from_content_range(&resp)?.is_some()
     {
-        cache.put_resource_meta(
-            url,
-            provider_headers,
-            CachedResourceMeta {
-                status: Some(resp.status().as_u16()),
-                etag: resp
-                    .headers()
-                    .get("etag")
-                    .and_then(|v| v.to_str().ok())
-                    .map(ToString::to_string),
-                last_modified: resp
-                    .headers()
-                    .get("last-modified")
-                    .and_then(|v| v.to_str().ok())
-                    .map(ToString::to_string),
-                total_size: Some(total_size),
-                supports_ranges: true,
-                content_type: resp
-                    .headers()
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok())
-                    .map(ToString::to_string),
-                content_encoding: resp
-                    .headers()
-                    .get("content-encoding")
-                    .and_then(|v| v.to_str().ok())
-                    .map(ToString::to_string),
-                validated_at: std::time::SystemTime::now(),
-                last_accessed: std::time::SystemTime::now(),
-            },
-        );
+        let meta = head::resource_meta_from_response(resp.status(), resp.headers());
+        cache.learn_suffix_meta(url, provider_headers, meta).await;
     }
 
     stream_existing_response_with_status(resp, CacheStatus::Bypass)

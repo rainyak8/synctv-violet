@@ -368,6 +368,9 @@ impl SliceCache {
                     self.resource_validators(&resource) == validators,
                     "Resource changed during merged read"
                 );
+                if first && validators.is_none() {
+                    self.discard_detached_slices(&resource).await;
+                }
                 let data = pending.split_to(length).freeze();
                 remaining -= length;
                 self.backend

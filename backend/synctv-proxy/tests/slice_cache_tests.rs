@@ -6021,3 +6021,242 @@ async fn background_revalidation_gives_up_when_the_upstream_stalls_after_headers
     release.send(()).expect("release the stalled response");
     listener.abort();
 }
+
+mod slice_versions {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const BARE: &str = "0123456789abcdef0123456789abcdef";
+    const OLD: &str = "Sun, 27 Dec 2026 00:00:00 GMT";
+    const NEW: &str = "Sun, 27 Dec 2026 00:01:00 GMT";
+    const WIDTH: usize = 128 * 1024;
+
+    fn config() -> SliceCacheConfig {
+        SliceCacheConfig {
+            slice_size: WIDTH,
+            ..Default::default()
+        }
+    }
+
+    async fn versioned_origin(tag: &'static str) -> (MockServer, Arc<AtomicBool>) {
+        let origin = MockServer::start().await;
+        let changed = Arc::new(AtomicBool::new(false));
+        let updated = changed.clone();
+        Mock::given(method("GET"))
+            .respond_with(move |req: &Request| {
+                let (first, last) = req.headers["range"]
+                    .to_str()
+                    .unwrap()
+                    .strip_prefix("bytes=")
+                    .unwrap()
+                    .split_once('-')
+                    .unwrap();
+                let (start, end) = (
+                    first.parse::<usize>().unwrap(),
+                    last.parse::<usize>().unwrap(),
+                );
+                let (date, value) = if updated.load(Ordering::SeqCst) {
+                    (NEW, 2)
+                } else {
+                    (OLD, 1)
+                };
+                ResponseTemplate::new(206)
+                    .insert_header("Content-Range", format!("bytes {start}-{end}/1048576"))
+                    .insert_header("ETag", tag)
+                    .insert_header("Last-Modified", date)
+                    .set_body_bytes(vec![value; end - start + 1])
+            })
+            .mount(&origin)
+            .await;
+        (origin, changed)
+    }
+
+    async fn byte(cache: &SliceCache, url: &str, range: &str, date: &str, value: u8) {
+        let response = proxy_slice(cache, Some(range), url, &HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()["last-modified"], date);
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            &[value][..]
+        );
+    }
+
+    #[tokio::test]
+    async fn changed_date_invalidates_single_slices_and_merged_windows() {
+        for tag in ["W/\"video\"", "unquoted", BARE] {
+            for next in ["bytes=131072-131072", "bytes=0-393215"] {
+                let (origin, change) = versioned_origin(tag).await;
+                let cache = slice_cache_for_mock(config(), &origin);
+                let url = mock_public_url(&origin, "/p/movie.mp4");
+                byte(&cache, &url, "bytes=0-0", OLD, 1).await;
+                change.store(true, Ordering::SeqCst);
+                assert!(
+                    proxy_slice(&cache, Some(next), &url, &HashMap::new())
+                        .await
+                        .is_err()
+                );
+                assert_eq!(cache.backend().entry_count(), 0);
+                byte(&cache, &url, "bytes=0-0", NEW, 2).await;
+                byte(&cache, &url, "bytes=0-0", NEW, 2).await;
+                assert_eq!(origin.received_requests().await.unwrap().len(), 3);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_suffix_must_not_replace_newer_metadata() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let cache = SliceCache::new_with_client_and_ssrf_guard(
+            SliceCacheConfig {
+                slice_size: 1,
+                ..config()
+            },
+            reqwest::Client::builder()
+                .no_proxy()
+                .resolve("cdn.example.com", address)
+                .build()
+                .unwrap(),
+            synctv_common::ssrf::SsrfGuard::builder()
+                .extra_allowed_host("cdn.example.com".to_owned())
+                .build(),
+        )
+        .unwrap();
+        let url = format!("http://cdn.example.com:{}/p/movie.mp4", address.port());
+        let reply = |at: u8, date: &str, value: u8| {
+            format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {at}-{at}/2\r\nETag: {BARE}\r\nLast-Modified: {date}\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{value}"
+            )
+        };
+        let serve = async {
+            let (mut late, _) = listener.accept().await.unwrap();
+            read_test_http_request(&mut late).await;
+            let newer = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_test_http_request(&mut stream).await;
+                stream.write_all(reply(0, NEW, 2).as_bytes()).await.unwrap();
+            };
+            tokio::join!(newer, byte(&cache, &url, "bytes=0-0", NEW, b'2'));
+            late.write_all(reply(1, OLD, 1).as_bytes()).await.unwrap();
+        };
+        Box::pin(tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(serve, byte(&cache, &url, "bytes=-1", OLD, b'1'));
+        }))
+        .await
+        .unwrap();
+        drop(listener);
+        byte(&cache, &url, "bytes=0-0", NEW, b'2').await;
+    }
+
+    #[tokio::test]
+    async fn a_new_file_version_cannot_relabel_slices_loaded_from_disk() {
+        let (origin, change) = versioned_origin(BARE).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let create = || {
+            SliceCache::try_new_with_client_and_ssrf_guard(
+                SliceCacheConfig {
+                    backend: CacheBackendConfig::File {
+                        cache_dir: tmp.path().to_path_buf(),
+                        dir_levels: (2, 2),
+                    },
+                    ..config()
+                },
+                mock_client(&origin),
+                synctv_common::ssrf::SsrfGuard::builder()
+                    .extra_allowed_host("cdn.example.com".to_owned())
+                    .build(),
+            )
+        };
+        let url = mock_public_url(&origin, "/p/movie.mp4");
+        let cache = create().await.unwrap();
+        byte(&cache, &url, "bytes=131072-131072", OLD, 1).await;
+        drop(cache);
+        change.store(true, Ordering::SeqCst);
+        let cache = create().await.unwrap();
+        assert_eq!(cache.backend().entry_count(), 1);
+        byte(&cache, &url, "bytes=0-0", NEW, 2).await;
+        byte(&cache, &url, "bytes=131072-131072", NEW, 2).await;
+    }
+
+    #[tokio::test]
+    async fn head_switching_from_strong_tag_to_new_date_drops_old_bytes() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("ETag", "\"old\"")
+                    .insert_header("Last-Modified", OLD)
+                    .insert_header("Content-Range", "bytes 0-0/1")
+                    .set_body_bytes(vec![1]),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Last-Modified", NEW)
+                    .insert_header("Content-Length", "1")
+                    .insert_header("Accept-Ranges", "bytes"),
+            )
+            .mount(&server)
+            .await;
+        let cache = slice_cache_for_mock(
+            SliceCacheConfig {
+                segment_ttl: Duration::ZERO,
+                ..config()
+            },
+            &server,
+        );
+        let url = mock_public_url(&server, "/p/movie.mp4");
+        byte(&cache, &url, "bytes=0-0", OLD, 1).await;
+        let headers = HashMap::new();
+        let key = SliceCache::compute_cache_key(&url, &headers, 0);
+        assert!(cache.backend().get(&key).await.is_some());
+        let head = proxy_head_slice_enabled_with_control(&cache, true, None, &url, &headers, None)
+            .await
+            .unwrap();
+        assert_eq!(head.headers().get("Last-Modified").unwrap(), NEW);
+        assert!(cache.backend().get(&key).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_expired_weak_tag_and_date_cannot_mask_a_denial() {
+        let server = MockServer::start().await;
+        let loaded = AtomicBool::new(false);
+        Mock::given(method("GET"))
+            .respond_with(move |req: &Request| {
+                if req.headers.contains_key("if-none-match")
+                    || req.headers.contains_key("if-modified-since")
+                {
+                    return ResponseTemplate::new(304);
+                }
+                if loaded.swap(true, Ordering::SeqCst) {
+                    return ResponseTemplate::new(403);
+                }
+                ResponseTemplate::new(206)
+                    .insert_header("ETag", "W/\"video\"")
+                    .insert_header("Last-Modified", OLD)
+                    .insert_header("Content-Range", "bytes 0-0/1")
+                    .set_body_bytes(vec![1])
+            })
+            .mount(&server)
+            .await;
+        let cache = slice_cache_for_mock(
+            SliceCacheConfig {
+                segment_ttl: Duration::ZERO,
+                ..config()
+            },
+            &server,
+        );
+        let url = mock_public_url(&server, "/p/movie.mp4");
+        byte(&cache, &url, "bytes=0-0", OLD, 1).await;
+        let next = proxy_slice(&cache, Some("bytes=0-0"), &url, &HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(next.status(), StatusCode::FORBIDDEN);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+}

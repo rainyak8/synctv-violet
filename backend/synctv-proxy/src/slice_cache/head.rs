@@ -156,7 +156,7 @@ pub(super) struct HeadFetchContext<'a> {
     pub(super) client: &'a reqwest::Client,
     pub(super) ssrf_guard: &'a synctv_common::ssrf::SsrfGuard,
     pub(super) segment_ttl: Duration,
-    pub(super) meta: &'a Arc<dashmap::DashMap<String, CachedResourceMeta>>,
+    pub(super) cache: &'a super::store::SliceCache,
     pub(super) meta_key: String,
     pub(super) meta_lock: SliceLock,
 }
@@ -236,7 +236,7 @@ pub(super) async fn get_or_fetch_head_resource_with_control(
     request_control: Option<&ExecutionControl>,
     upstream_header_timeout: Option<Duration>,
 ) -> Result<HeadResourceResult, anyhow::Error> {
-    if let Some(meta) = get_resource_meta(ctx.meta, &ctx.meta_key)
+    if let Some(meta) = ctx.cache.get_resource_meta_by_key(&ctx.meta_key)
         && let Some((status, headers)) = cached_head_headers(&meta, range_header, ctx.segment_ttl)
     {
         return Ok(HeadResourceResult {
@@ -260,7 +260,7 @@ pub(super) async fn get_or_fetch_head_resource_with_control(
         ctx.meta_lock.lock().await
     };
 
-    if let Some(meta) = get_resource_meta(ctx.meta, &ctx.meta_key)
+    if let Some(meta) = ctx.cache.get_resource_meta_by_key(&ctx.meta_key)
         && let Some((status, headers)) = cached_head_headers(&meta, range_header, ctx.segment_ttl)
     {
         return Ok(HeadResourceResult {
@@ -290,11 +290,9 @@ pub(super) async fn get_or_fetch_head_resource_with_control(
     let headers = resp.headers().clone();
 
     if status.is_success() {
-        put_resource_meta(
-            ctx.meta,
-            ctx.meta_key,
-            resource_meta_from_head_response(status, &headers),
-        );
+        ctx.cache
+            .record_head_meta(ctx.meta_key, resource_meta_from_response(status, &headers))
+            .await;
     }
 
     Ok(HeadResourceResult {
@@ -304,29 +302,7 @@ pub(super) async fn get_or_fetch_head_resource_with_control(
     })
 }
 
-fn get_resource_meta(
-    meta: &dashmap::DashMap<String, CachedResourceMeta>,
-    meta_key: &str,
-) -> Option<CachedResourceMeta> {
-    match meta.get_mut(meta_key) {
-        Some(mut entry) => {
-            entry.last_accessed = std::time::SystemTime::now();
-            Some(entry.clone())
-        }
-        _ => None,
-    }
-}
-
-fn put_resource_meta(
-    meta: &dashmap::DashMap<String, CachedResourceMeta>,
-    meta_key: String,
-    resource_meta: CachedResourceMeta,
-) {
-    meta.insert(meta_key, resource_meta);
-    super::store::cleanup_stale_resource_meta(meta, super::store::MAX_META_ENTRIES);
-}
-
-fn resource_meta_from_head_response(
+pub(super) fn resource_meta_from_response(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
 ) -> CachedResourceMeta {

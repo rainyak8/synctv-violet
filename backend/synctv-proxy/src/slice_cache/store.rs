@@ -12,7 +12,7 @@ mod full_response;
 mod read_ahead;
 mod window;
 
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,7 +29,7 @@ use crate::{
 use super::backend::{CacheBackend, SliceCacheBackend};
 use super::bounds::{aligned_request, response_extent};
 use super::config::{CacheBackendConfig, SliceCacheConfig};
-use super::etag::{CachedResourceMeta, StoredEntry, paired_stamp};
+use super::etag::{CachedResourceMeta, StoredEntry, paired_stamp, strong_etag};
 use super::head::HeadFetchContext;
 use super::keys::{resource_meta_key, slice_cache_key};
 use super::maintenance::{MetaEvictionCandidate, UpdatingKeyGuard, ratio_u64};
@@ -126,33 +126,31 @@ impl ResourceValidators {
         if matches!((self.total, current.total), (Some(a), Some(b)) if a != b) {
             return true;
         }
-        // HEAD may omit validators. A new ETag cannot establish that
-        // slices previously validated by date alone belong to this tag.
+        // A HEAD can omit validators. If it switches between an ETag and
+        // a date alone, do not revalidate existing bytes with the new key.
         match (&self.tag, &current.tag) {
             (Some(old_tag), Some(new_tag)) => {
                 old_tag != new_tag
-                    || paired_date_changed(old_tag, self.date.as_deref(), current.date.as_deref())
+                    || secondary_date_changed(
+                        old_tag,
+                        self.date.as_deref(),
+                        current.date.as_deref(),
+                    )
             }
-            (Some(old_tag), None) => self
-                .date
-                .as_deref()
-                .is_some_and(|date| paired_stamp(old_tag, date)),
+            (Some(old_tag), None) => !strong_etag(old_tag) || current.date.is_some(),
             (None, Some(_)) => true,
             (None, None) => current.date.is_some() && self.date != current.date,
         }
     }
 }
 
-fn paired_date_changed(tag: &str, old: Option<&str>, new: Option<&str>) -> bool {
-    old != new
-        && [old, new]
-            .into_iter()
-            .flatten()
-            .any(|date| paired_stamp(tag, date))
+fn secondary_date_changed(tag: &str, old: Option<&str>, new: Option<&str>) -> bool {
+    old != new && !strong_etag(tag)
 }
 
 /// Per-key Mutex to prevent thundering herd on the same slice.
 type SliceLock = Arc<Mutex<()>>;
+type DetachedSlices = Arc<std::sync::Mutex<Option<HashMap<String, Vec<String>>>>>;
 
 struct SliceRangeRequest {
     request: reqwest::RequestBuilder,
@@ -251,6 +249,9 @@ pub struct SliceCache {
     /// Keys currently being updated (STALE/UPDATING support).
     updating_keys: Arc<dashmap::DashSet<String>>,
     read_ahead: read_ahead::ReadAhead,
+    // At restart or metadata eviction, some slices may outlive the validators
+    // that describe them. Index those keys once, never on a healthy cache hit.
+    detached: DetachedSlices,
     /// Counter for periodic stale lock cleanup.
     lock_ops: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -487,6 +488,7 @@ impl SliceCache {
             meta: Arc::new(dashmap::DashMap::new()),
             updating_keys: Arc::new(dashmap::DashSet::new()),
             read_ahead: read_ahead::ReadAhead::default(),
+            detached: Arc::default(),
             lock_ops: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -556,6 +558,10 @@ impl SliceCache {
             self.backend.remove(&key).await;
         }
         self.meta.clear();
+        *self
+            .detached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         // In-flight requests still own their locks and refresh registrations.
         self.cleanup_stale_locks();
 
@@ -623,7 +629,11 @@ impl SliceCache {
         provider_headers: &ProviderHeaders,
     ) -> Option<CachedResourceMeta> {
         let mk = Self::meta_key(url, provider_headers);
-        match self.meta.get_mut(&mk) {
+        self.get_resource_meta_by_key(&mk)
+    }
+
+    pub(super) fn get_resource_meta_by_key(&self, key: &str) -> Option<CachedResourceMeta> {
+        match self.meta.get_mut(key) {
             Some(mut entry) => {
                 entry.last_accessed = std::time::SystemTime::now();
                 Some(entry.clone())
@@ -632,13 +642,22 @@ impl SliceCache {
         }
     }
 
-    pub(super) fn put_resource_meta(
+    pub(super) async fn learn_suffix_meta(
         &self,
         url: &str,
         provider_headers: &ProviderHeaders,
         meta: CachedResourceMeta,
     ) {
         let mk = Self::meta_key(url, provider_headers);
+        // A cold suffix request bypasses the slice cache. Its response may
+        // arrive after a concurrent read has already learned another version.
+        let Ok(_guard) = self.resource_meta_lock(&mk).try_lock_owned() else {
+            return;
+        };
+        if self.meta.contains_key(&mk) {
+            return;
+        }
+        self.discard_detached_slices(&mk).await;
         self.put_resource_meta_by_key(mk, meta);
     }
 
@@ -684,15 +703,14 @@ impl SliceCache {
         upstream_header_timeout: Option<Duration>,
     ) -> Result<HeadResourceResult, anyhow::Error> {
         let meta_key = Self::meta_key(url, provider_headers);
-        let previous_validators = self.resource_validators(&meta_key);
-        let result = super::head::get_or_fetch_head_resource_with_control(
+        super::head::get_or_fetch_head_resource_with_control(
             HeadFetchContext {
                 client: &self.client,
                 ssrf_guard: &self.ssrf_guard,
                 segment_ttl: self.config.segment_ttl,
-                meta: &self.meta,
+                cache: self,
                 meta_lock: self.resource_meta_lock(&meta_key),
-                meta_key: meta_key.clone(),
+                meta_key,
             },
             url,
             provider_headers,
@@ -700,18 +718,34 @@ impl SliceCache {
             request_control,
             upstream_header_timeout,
         )
-        .await?;
-        // Slices are revalidated against the resource metadata. When a HEAD
-        // learns other validators, they are stale, and a later 304 would keep
-        // serving the old bytes as fresh. Drop them and keep the metadata.
-        if result.cache_status == CacheStatus::Miss
-            && let Some(previous) = previous_validators
-            && let Some(current) = self.resource_validators(&meta_key)
-            && previous.changed_after_head(&current)
-        {
-            self.drop_resource_slices(&meta_key).await;
+        .await
+    }
+
+    // The caller owns the metadata lock. Discard incompatible bytes before
+    // publishing the new metadata, so a later HEAD cannot evict a newer fill.
+    pub(super) async fn record_head_meta(&self, key: String, meta: CachedResourceMeta) {
+        if let Some(previous) = self.resource_validators(&key) {
+            if previous.changed_after_head(&ResourceValidators::from_meta(&meta)) {
+                self.read_ahead.forget(&key);
+                self.drop_resource_slices(&key).await;
+            }
+        } else {
+            self.discard_detached_slices(&key).await;
         }
-        Ok(result)
+        self.put_resource_meta_by_key(key, meta);
+    }
+
+    // Disk reads may yield to a newer fill after capturing the metadata.
+    fn same_metadata(&self, key: &str, previous: Option<&CachedResourceMeta>) -> bool {
+        match (previous, self.meta.get(key)) {
+            (Some(prior), Some(now)) => {
+                now.etag == prior.etag
+                    && now.last_modified == prior.last_modified
+                    && now.total_size == prior.total_size
+            }
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     fn resource_validators(&self, meta_key: &str) -> Option<ResourceValidators> {
@@ -819,7 +853,9 @@ impl SliceCache {
             self.cached_meta_and_total_size(&meta_key, fetch.known_total_size);
 
         // Fast path: check cache without locking.
-        if let Some(entry) = self.backend.get(&key).await {
+        if let Some(entry) = self.backend.get(&key).await
+            && self.same_metadata(&meta_key, cached_meta.as_ref())
+        {
             if !entry.is_expired()
                 && let Some(total_size) = effective_total_size
             {
@@ -835,7 +871,7 @@ impl SliceCache {
                 && entry.is_stale(self.config.stale_max_age)
                 && !cached_meta
                     .as_ref()
-                    .is_some_and(CachedResourceMeta::has_paired_stamp)
+                    .is_some_and(CachedResourceMeta::requires_fresh_range)
                 && let Some(total_size) = effective_total_size
             {
                 let status = if let Some(registration) =
@@ -885,7 +921,11 @@ impl SliceCache {
             .await?;
         let (cached_meta, effective_total_size) =
             self.cached_meta_and_total_size(meta_key, known_total_size);
-        let existing = self.backend.get(key).await;
+        let existing = self
+            .backend
+            .get(key)
+            .await
+            .filter(|_| self.same_metadata(meta_key, cached_meta.as_ref()));
         if let Some(entry) = &existing
             && !entry.is_expired()
             && let Some(total_size) = effective_total_size
@@ -905,7 +945,7 @@ impl SliceCache {
         let validators = cached_meta.as_ref().filter(|meta| {
             has_entry
                 && (meta.etag.is_some() || meta.last_modified.is_some())
-                && !meta.has_paired_stamp()
+                && !meta.requires_fresh_range()
         });
         let request =
             self.build_slice_range_request(url, provider_headers, slice_index, validators)?;
@@ -1051,6 +1091,9 @@ impl SliceCache {
         );
         let fetched =
             Self::fetched_slice_from_meta(total_size, Some(&meta), data.clone(), cache_status);
+        if current.is_none() {
+            self.discard_detached_slices(meta_key).await;
+        }
         self.put_resource_meta_by_key(meta_key.to_owned(), meta);
         self.backend
             .put(key, StoredEntry::new(data, self.config.segment_ttl))
@@ -1161,13 +1204,13 @@ impl SliceCache {
         if let Some((Some(existing_etag), modified)) = &existing_validators {
             match &resp_etag {
                 Some(new_etag) if new_etag == existing_etag => {
-                    if paired_date_changed(
+                    if secondary_date_changed(
                         existing_etag,
                         modified.as_deref(),
                         resp_last_modified.as_deref(),
                     ) {
                         self.invalidate_resource(meta_key).await;
-                        anyhow::bail!("Last-Modified mismatch for unquoted ETag");
+                        anyhow::bail!("Last-Modified mismatch for non-strong ETag");
                     }
                 }
                 Some(new_etag) => {
@@ -1222,6 +1265,45 @@ impl SliceCache {
         ))
     }
 
+    // Must run under the per-resource metadata lock before the first
+    // publication. Keep the list until removal finishes, including on cancel.
+    async fn discard_detached_slices(&self, resource: &str) {
+        let keys = {
+            let mut detached = self
+                .detached
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            detached
+                .get_or_insert_with(|| {
+                    let mut missing = HashMap::<String, Vec<String>>::new();
+                    for key in self.backend.keys_with_prefix("") {
+                        if let Some((prefix, _)) = key.split_once('-')
+                            && !self.meta.contains_key(prefix)
+                        {
+                            missing.entry(prefix.to_owned()).or_default().push(key);
+                        }
+                    }
+                    missing
+                })
+                .get(resource)
+                .cloned()
+        };
+        if let Some(keys) = keys {
+            self.read_ahead.forget(resource);
+            for key in keys {
+                self.backend.remove(&key).await;
+            }
+            if let Some(resources) = self
+                .detached
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+            {
+                resources.remove(resource);
+            }
+        }
+    }
+
     /// Removes the cached slices of a resource and keeps its metadata.
     async fn drop_resource_slices(&self, resource: &str) -> bool {
         let prefix = format!("{resource}-");
@@ -1244,7 +1326,14 @@ impl SliceCache {
     }
 
     pub(super) fn cleanup_stale_meta_with_limit(&self, max_meta_entries: usize) {
-        cleanup_stale_resource_meta(&self.meta, max_meta_entries);
+        if self.meta.len() > max_meta_entries {
+            let mut detached = self
+                .detached
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cleanup_stale_resource_meta(&self.meta, max_meta_entries);
+            *detached = None;
+        }
     }
 
     /// Remove stale metadata entries to prevent unbounded growth of the

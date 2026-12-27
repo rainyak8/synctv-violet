@@ -33,6 +33,7 @@ pub(super) enum WindowVersion {
     Etag(String),
     Modified(String),
     Paired { tag: String, date: String },
+    Weak { tag: String, date: Option<String> },
     Unversioned,
 }
 
@@ -42,6 +43,7 @@ impl WindowVersion {
             (Some(tag), Some(date)) if paired_stamp(&tag, &date) => {
                 Some(Self::Paired { tag, date })
             }
+            (Some(tag), date) if !strong_etag(&tag) => Some(Self::Weak { tag, date }),
             (Some(tag), _) => Some(Self::Etag(tag)),
             (None, Some(date)) if !date.trim().is_empty() => Some(Self::Modified(date)),
             (None, None) => Some(Self::Unversioned),
@@ -53,7 +55,7 @@ impl WindowVersion {
         match self {
             Self::Etag(tag) => strong_etag(tag),
             Self::Modified(_) => true,
-            Self::Paired { .. } | Self::Unversioned => false,
+            Self::Paired { .. } | Self::Weak { .. } | Self::Unversioned => false,
         }
     }
 
@@ -62,6 +64,7 @@ impl WindowVersion {
             Self::Etag(tag) => etag == Some(tag),
             Self::Modified(date) => etag.is_none() && modified == Some(date),
             Self::Paired { tag, date } => etag == Some(tag) && modified == Some(date),
+            Self::Weak { tag, date } => etag == Some(tag) && modified == date.as_deref(),
             Self::Unversioned => etag.is_none() && modified.is_none(),
         }
     }
@@ -96,11 +99,8 @@ pub struct CachedResourceMeta {
 }
 
 impl CachedResourceMeta {
-    pub(super) fn has_paired_stamp(&self) -> bool {
-        self.etag
-            .as_deref()
-            .zip(self.last_modified.as_deref())
-            .is_some_and(|(tag, date)| paired_stamp(tag, date))
+    pub(super) fn requires_fresh_range(&self) -> bool {
+        self.last_modified.is_some() && self.etag.as_deref().is_some_and(|tag| !strong_etag(tag))
     }
 }
 

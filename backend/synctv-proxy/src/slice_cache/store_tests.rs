@@ -253,3 +253,39 @@ async fn head_and_abandoned_fill_locks_are_swept_without_successful_writes() -> 
     assert!(u64::try_from(cache.lock_count())? <= LOCK_CLEANUP_INTERVAL);
     Ok(())
 }
+
+#[tokio::test]
+async fn evicting_metadata_does_not_let_new_metadata_adopt_old_bytes() -> TestResult {
+    let cache = test_cache()?;
+    let key = SliceCache::meta_key("https://cdn.example.com/a.mp4", &ProviderHeaders::new());
+    let slice = slice_cache_key(&key, 0);
+    let metadata = |date: &str| CachedResourceMeta {
+        status: Some(206),
+        etag: Some("0123456789abcdef0123456789abcdef".into()),
+        last_modified: Some(date.into()),
+        total_size: Some(3),
+        supports_ranges: true,
+        content_type: None,
+        content_encoding: None,
+        validated_at: std::time::SystemTime::now(),
+        last_accessed: std::time::SystemTime::now(),
+    };
+    cache
+        .record_head_meta(key.clone(), metadata("Sun, 27 Dec 2026 00:00:00 GMT"))
+        .await;
+    cache
+        .backend
+        .put(
+            &slice,
+            StoredEntry::new(Bytes::from_static(b"old"), Duration::from_mins(1)),
+        )
+        .await?;
+    cache.cleanup_stale_meta_with_limit(0);
+    assert_eq!(cache.meta_count(), 0);
+    assert!(cache.backend.get(&slice).await.is_some());
+    cache
+        .record_head_meta(key, metadata("Sun, 27 Dec 2026 00:01:00 GMT"))
+        .await;
+    assert!(cache.backend.get(&slice).await.is_none());
+    Ok(())
+}
