@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:ui' show PointerDeviceKind;
+import 'dart:ui' show PointerDeviceKind, SemanticsAction, Tristate;
 
 import 'package:flutter/gestures.dart'
     show PointerScrollEvent, kSecondaryMouseButton;
@@ -695,30 +695,35 @@ void main() {
       reported = [];
     });
 
-    Widget app({String entry = 'A', bool enabled = true, bool pip = false}) =>
-        MaterialApp(
-          builder: buildThemedTestApp,
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          home: pip
-              ? PictureInPicturePlaybackSurface(
-                  controller: controller,
-                  danmakuController: danmaku,
-                  emptyState: const SizedBox.shrink(),
-                  canControlPlayback: enabled,
-                  playbackResourceIdentity: entry,
-                  onSeek: reported.add,
-                )
-              : CustomVideoPlayer(
-                  controller: controller,
-                  volumePreferences: _volumePreferences(),
-                  subtitleSource: const _EmptySubtitleSource(),
-                  title: 'Movie',
-                  playbackResourceIdentity: entry,
-                  canControlPlayback: enabled,
-                  onUserSeek: reported.add,
-                ),
-        );
+    Widget app({
+      String entry = 'A',
+      bool enabled = true,
+      bool pip = false,
+      ThemeData? theme,
+    }) => MaterialApp(
+      theme: theme,
+      builder: buildThemedTestApp,
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: pip
+          ? PictureInPicturePlaybackSurface(
+              controller: controller,
+              danmakuController: danmaku,
+              emptyState: const SizedBox.shrink(),
+              canControlPlayback: enabled,
+              playbackResourceIdentity: entry,
+              onSeek: reported.add,
+            )
+          : CustomVideoPlayer(
+              controller: controller,
+              volumePreferences: _volumePreferences(),
+              subtitleSource: const _EmptySubtitleSource(),
+              title: 'Movie',
+              playbackResourceIdentity: entry,
+              canControlPlayback: enabled,
+              onUserSeek: reported.add,
+            ),
+    );
 
     Slider timeline(WidgetTester tester, {bool pip = false}) => tester.widget(
       pip
@@ -901,6 +906,40 @@ void main() {
         expect(reported, [const Duration(seconds: 90)]);
       },
     );
+
+    testWidgets('a touch gesture survives a theme change but not a new movie', (
+      tester,
+    ) async {
+      final target = find.byKey(const Key('playback_seek_target'));
+      Future<TestGesture> scrub() async {
+        final gesture = await tester.startGesture(const Offset(200, 200));
+        await gesture.moveBy(const Offset(30, 0));
+        await gesture.moveBy(const Offset(70, 0));
+        await tester.pump();
+        expect(target, findsOneWidget);
+        return gesture;
+      }
+
+      await tester.pumpWidget(app(theme: ThemeData.light()));
+      final first = await scrub();
+      final position = timeline(tester).value;
+      await tester.pumpWidget(app(theme: ThemeData.dark()));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(timeline(tester).value, position);
+      expect(reported, isEmpty);
+      await first.up();
+      await tester.pump();
+      expect(reported, [Duration(milliseconds: position.round())]);
+
+      final second = await scrub();
+      await tester.pumpWidget(app(entry: 'B', theme: ThemeData.dark()));
+      await second.moveBy(const Offset(30, 0));
+      await second.up();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(target, findsNothing);
+      expect(reported, [Duration(milliseconds: position.round())]);
+      expect(controller.seekPositions, reported);
+    });
 
     testWidgets('changing the entry while dragging discards the old release', (
       tester,
@@ -1497,6 +1536,7 @@ void main() {
       String captionText = 'Subtitle',
       ValueChanged<Duration>? onSeek,
       VoidCallback? onFullScreen,
+      TextDirection? direction,
     }) async {
       await tester.binding.setSurfaceSize(size);
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -1524,7 +1564,10 @@ void main() {
       addTearDown(controller.dispose);
       await tester.pumpWidget(
         MaterialApp(
-          builder: buildThemedTestApp,
+          builder: direction == null
+              ? buildThemedTestApp
+              : (_, child) =>
+                    Directionality(textDirection: direction, child: child!),
           localizationsDelegates: AppLocalizations.localizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
           home: CustomVideoPlayer(
@@ -1766,6 +1809,183 @@ void main() {
         expect(controller.pauseCalls, 0);
         expect(controller.seekPositions, isEmpty);
       });
+    }
+
+    for (final size in const [Size(320, 180), Size(568, 320)]) {
+      testWidgets('swiping across transport buttons never seeks at $size', (
+        tester,
+      ) async {
+        final fullscreen = size.width > 320;
+        tester.view.devicePixelRatio = 1;
+        if (fullscreen) {
+          tester.view.padding = const FakeViewPadding(
+            left: 44,
+            right: 34,
+            bottom: 20,
+          );
+        }
+        addTearDown(tester.view.reset);
+        final reports = <Duration>[];
+        final controller = await mount(
+          tester,
+          size: size,
+          playing: false,
+          fullScreen: fullscreen,
+          onSeek: reports.add,
+        );
+        final play = find.byKey(const Key('playback_play_pause_button'));
+        final next = find.byKey(const Key('playback_next_button'));
+        final start = slider(tester).value;
+        final touch = await tester.startGesture(tester.getCenter(play));
+        await touch.moveBy(const Offset(24, 0));
+        await touch.moveTo(tester.getCenter(next));
+        await tester.pump();
+        expect(slider(tester).value, start);
+        expect(find.byKey(const Key('playback_seek_target')), findsNothing);
+        await touch.up();
+        await tester.pump();
+        expect(controller.seekPositions, isEmpty);
+        expect(reports, isEmpty);
+        expect(controller.playCalls, 0);
+        expect(controller.pauseCalls, 0);
+
+        final initialVolumeChanges = controller.volumes.length;
+        await tester.drag(
+          find.byKey(const Key('playback_fullscreen_button')),
+          const Offset(0, -80),
+        );
+        await tester.pump();
+        expect(controller.volumes, hasLength(initialVolumeChanges));
+        expect(reports, isEmpty);
+
+        // The rail directly above the buttons still owns its entire drag.
+        await tester.drag(track, const Offset(48, 0));
+        await tester.pump();
+        expect(controller.seekPositions, hasLength(1));
+        expect(reports, controller.seekPositions);
+      });
+    }
+
+    testWidgets('only a long press on the picture opens the playback menu', (
+      tester,
+    ) async {
+      final controller = await mount(tester, playing: false);
+      final menu = find.text('Copy debug information');
+      await tester.longPress(
+        find.byKey(const Key('playback_play_pause_button')),
+      );
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(menu, findsNothing);
+      await tester.longPressAt(const Offset(120, 80));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(menu, findsOneWidget);
+      expect(controller.seekPositions, isEmpty);
+    });
+
+    for (final direction in TextDirection.values) {
+      testWidgets(
+        'a held rail follows the finger through release in $direction',
+        (tester) async {
+          tester.view.devicePixelRatio = 1;
+          tester.view.padding = const FakeViewPadding(
+            left: 44,
+            right: 34,
+            bottom: 20,
+          );
+          addTearDown(tester.view.reset);
+          final reports = <Duration>[];
+          final controller = await mount(
+            tester,
+            size: const Size(568, 320),
+            playing: false,
+            direction: direction,
+            fullScreen: true,
+            onSeek: reports.add,
+          );
+          final rail = tester.getRect(track);
+          Offset at(double t) {
+            final fraction = direction == TextDirection.rtl ? 1 - t : t;
+            return Offset(
+              rail.left + 12 + fraction * (rail.width - 24),
+              rail.center.dy,
+            );
+          }
+
+          final touch = await tester.startGesture(at(.25));
+          await tester.pump(const Duration(milliseconds: 185));
+          expect(slider(tester).value, closeTo(1800000, 1));
+          await touch.moveTo(at(.75));
+          await tester.pump();
+          expect(slider(tester).value, closeTo(5400000, 1));
+          controller.value = controller.value.copyWith(
+            position: const Duration(seconds: 35),
+          );
+          await tester.pump();
+          expect(slider(tester).value, closeTo(5400000, 1));
+          await touch.moveTo(at(.50));
+          await tester.pump();
+          expect(slider(tester).value, closeTo(3600000, 1));
+          expect(controller.seekPositions, isEmpty);
+          expect(reports, isEmpty);
+          await touch.up();
+          await tester.pump();
+          expect(controller.seekPositions, [const Duration(hours: 1)]);
+          expect(reports, controller.seekPositions);
+        },
+      );
+    }
+
+    testWidgets(
+      'a direct rail tap after a cancelled hold uses only the new point',
+      (tester) async {
+        final reports = <Duration>[];
+        final controller = await mount(
+          tester,
+          onSeek: reports.add,
+          playing: false,
+        );
+        final center = tester.getCenter(track);
+        final touch = await tester.startGesture(center);
+        await tester.pump(const Duration(milliseconds: 180));
+        await touch.moveBy(const Offset(-84, 0));
+        await tester.pump();
+        await touch.cancel();
+        await tester.pump();
+        expect(reports, isEmpty);
+        expect(slider(tester).value, controller.value.position.inMilliseconds);
+        await tester.tapAt(center);
+        await tester.pump();
+        expect(reports, [const Duration(hours: 1)]);
+        expect(controller.seekPositions, reports);
+      },
+    );
+
+    for (final finish in ['release', 'drag and release', 'drag and cancel']) {
+      testWidgets(
+        'a picture hold keeps the menu separate from playback on $finish',
+        (tester) async {
+          final reports = <Duration>[];
+          final controller = await mount(
+            tester,
+            onSeek: reports.add,
+            playing: false,
+          );
+          final hold = await tester.startGesture(const Offset(120, 80));
+          await tester.pump(const Duration(milliseconds: 650));
+          if (finish != 'release') await hold.moveBy(const Offset(96, 0));
+          if (finish == 'drag and cancel') {
+            await hold.cancel();
+          } else {
+            await hold.up();
+          }
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(find.text('Copy debug information'), findsOneWidget);
+          expect(reports, isEmpty);
+          expect(controller.seekPositions, isEmpty);
+          expect(controller.playCalls, 0);
+          expect(controller.pauseCalls, 0);
+        },
+      );
     }
 
     for (final surface in ['movie', 'title', 'slider']) {
@@ -2135,6 +2355,37 @@ void main() {
       sliderControl.onChangeEnd!(4023150);
       await tester.pump();
       expect(controller.seekPositions, [const Duration(milliseconds: 4023150)]);
+    });
+
+    testWidgets('each mobile player Tab stop exposes one focused action', (
+      tester,
+    ) async {
+      final controller = await mount(tester, playing: false);
+      for (final label in [
+        'Playback progress',
+        'Previous video',
+        'Play',
+        'Next video',
+        'More actions',
+        'Fullscreen',
+      ]) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pump();
+        await tester.pump();
+        final action = find.bySemanticsLabel(label);
+        expect(action, findsOneWidget);
+        final data = tester.getSemantics(action).getSemanticsData();
+        expect(data.flagsCollection.isFocused, Tristate.isTrue, reason: label);
+        if (label == 'Playback progress') {
+          expect(data.value, '21:39 / 02:00:00');
+          expect(data.hasAction(SemanticsAction.increase), isTrue);
+          expect(data.hasAction(SemanticsAction.decrease), isTrue);
+        } else {
+          expect(data.hasAction(SemanticsAction.tap), isTrue);
+        }
+      }
+      expect(controller.seekPositions, isEmpty);
+      expect(controller.playCalls, 0);
     });
 
     testWidgets('keyboard focus keeps mobile transport actions visible', (

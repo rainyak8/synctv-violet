@@ -283,15 +283,10 @@ class _PlayerIconButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // Expose the tooltip as the button's own semantics: IconButton swallows
-    // labels declared on descendant nodes, so wrap instead of nest.
-    Widget button = Semantics(
-      container: true,
-      button: true,
-      enabled: onPressed != null,
-      onTap: onPressed,
-      label: tooltip,
-      child: ExcludeSemantics(
+    // Keep the native button's focus and tap semantics with its single label.
+    Widget button = MergeSemantics(
+      child: Semantics(
+        label: tooltip,
         child: IconButton(
           onPressed: onPressed,
           padding: padding,
@@ -1777,6 +1772,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
 
   // Slider Drag State
   bool _isSliderDragging = false;
+  bool _sliderFollowsPointer = false;
   double _sliderDragValue = 0.0;
   int _seekGeneration = 0;
   int? _pendingUserSeek;
@@ -3218,6 +3214,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     final canSeek = widget.canControlPlayback && duration > Duration.zero;
     const step = Duration(seconds: 5);
     return Semantics(
+      container: true,
       slider: true,
       enabled: canSeek,
       label: context.l10n.playbackProgress,
@@ -3234,55 +3231,56 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
       ),
       onIncrease: canSeek ? () => unawaited(_seekRelative(step)) : null,
       onDecrease: canSeek ? () => unawaited(_seekRelative(-step)) : null,
-      child: ExcludeSemantics(
-        child: SizedBox(
-          height: _timelineHeight,
-          child: _TimelinePreview(
-            canSeek: canSeek,
-            dragging: _isSliderDragging && !_awaitingSeek,
-            duration: duration,
-            current: value.position,
-            target: position,
-            visible: _showControls,
-            // On a short inline video the preview would cover the caption.
-            // The transport clock already previews the destination.
-            showPreview:
-                _currentSubtitle.isEmpty ||
-                _isDesktopMode ||
-                widget.isFullScreen,
-            onKeyEvent: (_, event) {
-              if (event is! KeyDownEvent ||
-                  !canSeek ||
-                  HardwareKeyboard.instance.isControlPressed ||
-                  HardwareKeyboard.instance.isAltPressed ||
-                  HardwareKeyboard.instance.isMetaPressed) {
-                return KeyEventResult.ignored;
-              }
-              final key = event.logicalKey;
-              if (key == LogicalKeyboardKey.space) {
-                unawaited(_togglePlayPause());
-              } else if (key == LogicalKeyboardKey.arrowLeft ||
-                  key == LogicalKeyboardKey.arrowRight) {
-                final forward =
-                    (key == LogicalKeyboardKey.arrowRight) ==
-                    (Directionality.of(context) == TextDirection.ltr);
-                unawaited(_seekRelative(forward ? step : -step));
-              } else {
-                return KeyEventResult.ignored;
-              }
-              _navigatingControls = true;
-              _showDesktopControls();
-              return KeyEventResult.handled;
-            },
-            child: AppSlider(
-              key: const Key('playback_progress_slider'),
-              value: position.inMilliseconds.clamp(0, limit).toDouble(),
-              max: limit,
-              secondaryTrackValue: _bufferedUntil(value),
-              onChangeStart: canSeek ? _handleProgressChangeStart : null,
-              onChanged: canSeek ? _handleProgressChanged : null,
-              onChangeEnd: canSeek ? _handleProgressChangeEnd : null,
-            ),
+      child: SizedBox(
+        height: _timelineHeight,
+        child: _TimelinePreview(
+          canSeek: canSeek,
+          dragging: _isSliderDragging && !_awaitingSeek,
+          duration: duration,
+          current: value.position,
+          target: position,
+          visible: _showControls,
+          onPointerDrag: (fraction) {
+            if (!_isSliderDragging || _awaitingSeek) return;
+            _sliderFollowsPointer = true;
+            setState(() => _sliderDragValue = limit * fraction);
+          },
+          // On a short inline video the preview would cover the caption.
+          // The transport clock already previews the destination.
+          showPreview:
+              _currentSubtitle.isEmpty || _isDesktopMode || widget.isFullScreen,
+          onKeyEvent: (_, event) {
+            if (event is! KeyDownEvent ||
+                !canSeek ||
+                HardwareKeyboard.instance.isControlPressed ||
+                HardwareKeyboard.instance.isAltPressed ||
+                HardwareKeyboard.instance.isMetaPressed) {
+              return KeyEventResult.ignored;
+            }
+            final key = event.logicalKey;
+            if (key == LogicalKeyboardKey.space) {
+              unawaited(_togglePlayPause());
+            } else if (key == LogicalKeyboardKey.arrowLeft ||
+                key == LogicalKeyboardKey.arrowRight) {
+              final forward =
+                  (key == LogicalKeyboardKey.arrowRight) ==
+                  (Directionality.of(context) == TextDirection.ltr);
+              unawaited(_seekRelative(forward ? step : -step));
+            } else {
+              return KeyEventResult.ignored;
+            }
+            _navigatingControls = true;
+            _showDesktopControls();
+            return KeyEventResult.handled;
+          },
+          child: AppSlider(
+            key: const Key('playback_progress_slider'),
+            value: position.inMilliseconds.clamp(0, limit).toDouble(),
+            max: limit,
+            secondaryTrackValue: _bufferedUntil(value),
+            onChangeStart: canSeek ? _handleProgressChangeStart : null,
+            onChanged: canSeek ? _handleProgressChanged : null,
+            onChangeEnd: canSeek ? _handleProgressChangeEnd : null,
           ),
         ),
       ),
@@ -3342,6 +3340,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     _hideTimer?.cancel();
     setState(() {
       _isSliderDragging = true;
+      _sliderFollowsPointer = false;
       _sliderDragValue = value;
       _showControls = true;
     });
@@ -3364,14 +3363,14 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
   );
 
   void _handleProgressChanged(double value) {
-    if (!_isSliderDragging) return;
+    if (!_isSliderDragging || _sliderFollowsPointer) return;
     setState(() => _sliderDragValue = value);
   }
 
   void _handleProgressChangeEnd(double value) {
     if (!_isSliderDragging) return;
-    _sliderDragValue = value;
-    unawaited(_seekFromUser(Duration(milliseconds: value.round())));
+    if (!_sliderFollowsPointer) _sliderDragValue = value;
+    unawaited(_seekFromUser(Duration(milliseconds: _sliderDragValue.round())));
   }
 
   KeyEventResult _handleDesktopKeyEvent(FocusNode node, KeyEvent event) {
@@ -4843,38 +4842,48 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
             onTapDown: (_) => unawaited(_restoreAutoplayAudio()),
             onSecondaryTapDown: (details) =>
                 unawaited(_showPlaybackContextMenu(details.globalPosition)),
-            onLongPressStart: _isDesktopMode
-                ? null
-                : (details) => unawaited(
-                    _showPlaybackContextMenu(details.globalPosition),
-                  ),
             onTap: _isDesktopMode
                 ? (!widget.canControlPlayback || widget.isLive
                       ? null
                       : _togglePlayPause)
                 : _toggleControls,
-            onHorizontalDragStart: _isDesktopMode
-                ? null
-                : _onHorizontalDragStart,
-            onHorizontalDragUpdate: _isDesktopMode
-                ? null
-                : _onHorizontalDragUpdate,
-            onHorizontalDragEnd: _isDesktopMode ? null : _onHorizontalDragEnd,
-            onHorizontalDragCancel: _isDesktopMode
-                ? null
-                : _cancelHorizontalDrag,
-            onVerticalDragStart: _isDesktopMode ? null : _onVerticalDragStart,
-            onVerticalDragUpdate: _isDesktopMode ? null : _onVerticalDragUpdate,
-            onVerticalDragEnd: _isDesktopMode ? null : _onVerticalDragEnd,
-            onVerticalDragCancel: _isDesktopMode ? null : _onVerticalDragCancel,
             child: Stack(
               alignment: Alignment.center,
               children: [
+                // Keep picture gestures behind the controls. A swipe starting
+                // on a button must never become a room seek or volume change.
                 // Only the picture should wait for a possible second tap.
                 // Safari needs the fullscreen button's original tap gesture.
                 GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   excludeFromSemantics: true,
+                  onLongPressStart: _isDesktopMode
+                      ? null
+                      : (details) => unawaited(
+                          _showPlaybackContextMenu(details.globalPosition),
+                        ),
+                  onHorizontalDragStart: _isDesktopMode
+                      ? null
+                      : _onHorizontalDragStart,
+                  onHorizontalDragUpdate: _isDesktopMode
+                      ? null
+                      : _onHorizontalDragUpdate,
+                  onHorizontalDragEnd: _isDesktopMode
+                      ? null
+                      : _onHorizontalDragEnd,
+                  onHorizontalDragCancel: _isDesktopMode
+                      ? null
+                      : _cancelHorizontalDrag,
+                  onVerticalDragStart: _isDesktopMode
+                      ? null
+                      : _onVerticalDragStart,
+                  onVerticalDragUpdate: _isDesktopMode
+                      ? null
+                      : _onVerticalDragUpdate,
+                  onVerticalDragEnd: _isDesktopMode ? null : _onVerticalDragEnd,
+                  onVerticalDragCancel: _isDesktopMode
+                      ? null
+                      : _onVerticalDragCancel,
                   onDoubleTapDown: canDoubleTap
                       ? (details) => _doubleTapX = details.localPosition.dx
                       : null,
@@ -5478,6 +5487,7 @@ class _TimelinePreview extends StatefulWidget {
     required this.target,
     required this.visible,
     required this.showPreview,
+    required this.onPointerDrag,
     required this.onKeyEvent,
     required this.child,
   });
@@ -5489,6 +5499,7 @@ class _TimelinePreview extends StatefulWidget {
   final Duration target;
   final bool visible;
   final bool showPreview;
+  final ValueChanged<double> onPointerDrag;
   final FocusOnKeyEventCallback onKeyEvent;
   final Widget child;
 
@@ -5498,9 +5509,20 @@ class _TimelinePreview extends StatefulWidget {
 
 class _TimelinePreviewState extends State<_TimelinePreview> {
   static const _trackInset = 12.0;
+  int? _dragPointer;
   double? _pointer;
   Duration? _dragOrigin;
   bool _focused = false;
+
+  double _fraction(double x, double width) {
+    final rtl = Directionality.of(context) == TextDirection.rtl;
+    final span = max(1.0, width - 2 * _trackInset);
+    return (((rtl ? width - x : x) - _trackInset) / span).clamp(0.0, 1.0);
+  }
+
+  void _releasePointer(PointerEvent event) {
+    if (_dragPointer == event.pointer) _dragPointer = null;
+  }
 
   @override
   void didUpdateWidget(_TimelinePreview oldWidget) {
@@ -5533,59 +5555,75 @@ class _TimelinePreviewState extends State<_TimelinePreview> {
         // Flutter's default arrow increment is a percentage of the movie.
         // Use the same five-second step as the player and its semantics.
         descendantsAreFocusable: false,
-        includeSemantics: false,
         onFocusChange: (focused) => setState(() => _focused = focused),
         onKeyEvent: widget.onKeyEvent,
-        child: LayoutBuilder(
-          builder: (context, bounds) => Stack(
-            fit: StackFit.expand,
-            clipBehavior: Clip.none,
-            children: [
-              SliderTheme(
-                data: SliderTheme.of(context).copyWith(
-                  thumbShape: RoundSliderThumbShape(
-                    enabledThumbRadius: active ? 7 : 5,
-                    disabledThumbRadius: 0,
+        child: ExcludeSemantics(
+          child: LayoutBuilder(
+            builder: (context, bounds) => Stack(
+              fit: StackFit.expand,
+              clipBehavior: Clip.none,
+              children: [
+                SliderTheme(
+                  data: SliderTheme.of(context).copyWith(
+                    thumbShape: RoundSliderThumbShape(
+                      enabledThumbRadius: active ? 7 : 5,
+                      disabledThumbRadius: 0,
+                    ),
+                    trackHeight: active ? 6 : 4,
+                    overlayShape: const RoundSliderOverlayShape(
+                      overlayRadius: _trackInset,
+                    ),
+                    overlayColor: Colors.white24,
+                    activeTrackColor: AppColors.playerAccent,
+                    disabledActiveTrackColor: AppColors.playerAccent,
+                    secondaryActiveTrackColor: Colors.white60,
+                    disabledSecondaryActiveTrackColor: Colors.white60,
+                    inactiveTrackColor: Colors.white30,
+                    disabledInactiveTrackColor: Colors.white30,
+                    thumbColor: active ? Colors.white : AppColors.playerAccent,
+                    trackShape: const RectangularSliderTrackShape(),
                   ),
-                  trackHeight: active ? 6 : 4,
-                  overlayShape: const RoundSliderOverlayShape(
-                    overlayRadius: _trackInset,
+                  // After a held tap Slider starts adding deltas only once the
+                  // drag threshold is crossed. Use the actual track position,
+                  // leaving gesture recognition and release with Slider.
+                  child: Listener(
+                    onPointerDown: (event) => _dragPointer ??= event.pointer,
+                    onPointerMove: (event) {
+                      if (event.pointer == _dragPointer && widget.canSeek) {
+                        widget.onPointerDrag(
+                          _fraction(event.localPosition.dx, bounds.maxWidth),
+                        );
+                      }
+                    },
+                    onPointerUp: _releasePointer,
+                    onPointerCancel: _releasePointer,
+                    child: widget.child,
                   ),
-                  overlayColor: Colors.white24,
-                  activeTrackColor: AppColors.playerAccent,
-                  disabledActiveTrackColor: AppColors.playerAccent,
-                  secondaryActiveTrackColor: Colors.white60,
-                  disabledSecondaryActiveTrackColor: Colors.white60,
-                  inactiveTrackColor: Colors.white30,
-                  disabledInactiveTrackColor: Colors.white30,
-                  thumbColor: active ? Colors.white : AppColors.playerAccent,
-                  trackShape: const RectangularSliderTrackShape(),
                 ),
-                child: widget.child,
-              ),
-              if (widget.canSeek &&
-                  _pointer != null &&
-                  !widget.dragging &&
-                  widget.visible)
-                Positioned(
-                  left: (_pointer! - 1).clamp(
-                    _trackInset - 1,
-                    max(_trackInset - 1, bounds.maxWidth - _trackInset - 1),
-                  ),
-                  top: (bounds.maxHeight - 12) / 2,
-                  child: const IgnorePointer(
-                    child: ColoredBox(
-                      color: Colors.white,
-                      child: SizedBox(width: 2, height: 12),
+                if (widget.canSeek &&
+                    _pointer != null &&
+                    !widget.dragging &&
+                    widget.visible)
+                  Positioned(
+                    left: (_pointer! - 1).clamp(
+                      _trackInset - 1,
+                      max(_trackInset - 1, bounds.maxWidth - _trackInset - 1),
+                    ),
+                    top: (bounds.maxHeight - 12) / 2,
+                    child: const IgnorePointer(
+                      child: ColoredBox(
+                        color: Colors.white,
+                        child: SizedBox(width: 2, height: 12),
+                      ),
                     ),
                   ),
-                ),
-              if (widget.canSeek &&
-                  widget.visible &&
-                  widget.showPreview &&
-                  (widget.dragging || _pointer != null))
-                _preview(context, bounds.maxWidth),
-            ],
+                if (widget.canSeek &&
+                    widget.visible &&
+                    widget.showPreview &&
+                    (widget.dragging || _pointer != null))
+                  _preview(context, bounds.maxWidth),
+              ],
+            ),
           ),
         ),
       ),
@@ -5598,10 +5636,7 @@ class _TimelinePreviewState extends State<_TimelinePreview> {
     final duration = widget.duration.inMilliseconds;
     final fraction = widget.dragging
         ? (widget.target.inMilliseconds / duration).clamp(0.0, 1.0)
-        : (((rtl ? width - _pointer! : _pointer!) - _trackInset) / span).clamp(
-            0.0,
-            1.0,
-          );
+        : _fraction(_pointer!, width);
     final x = _trackInset + span * (rtl ? 1 - fraction : fraction);
     final position = Duration(milliseconds: (fraction * duration).round());
     final delta = position - (_dragOrigin ?? widget.current);
