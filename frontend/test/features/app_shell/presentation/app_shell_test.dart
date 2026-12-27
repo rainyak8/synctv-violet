@@ -85,6 +85,47 @@ void main() {
     );
   }
 
+  testWidgets('offline feed and invite keep separate retry actions', (
+    tester,
+  ) async {
+    final harness = await _pumpShell(
+      tester,
+      authenticated: true,
+      initialInvite: '/rooms/join?room_id=local',
+      waitForHome: false,
+    );
+    final home = harness.home;
+    home.discoveryResponse = (_) async =>
+        throw http.ClientException('/api/feed');
+    home.room.completeError(http.ClientException('/api/local'));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 30));
+    expect(home.discoveryPages, [1]);
+    expect(home.roomLookups, ['local']);
+    expect(find.textContaining('/api/'), findsNothing);
+    expect(find.widgetWithText(AppDialog, 'Join room'), findsOneWidget);
+    expect(find.text('Retry'), findsNWidgets(2));
+    expect(find.text('Retry').hitTestable(), findsOneWidget);
+    final oldAction = tester
+        .widget<AppActionButton>(
+          find.descendant(
+            of: find.byType(AppDialog),
+            matching: find.widgetWithText(AppActionButton, 'Retry'),
+          ),
+        )
+        .onPressed!;
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AppDialog), findsNothing);
+    oldAction();
+    home.discoveryResponse = null;
+    await tester.tap(find.text('Retry'));
+    await tester.pumpAndSettle();
+    expect(home.discoveryPages, [1, 1]);
+    expect(home.roomLookups, ['local']);
+    expect(find.byType(AuthPanel), findsNothing);
+  });
+
   for (final changed in [true, false]) {
     testWidgets('invite retry respects the session, changed=$changed', (
       tester,

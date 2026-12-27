@@ -352,20 +352,30 @@ class _AppShellState extends State<AppShell> {
           room = await _gateway.getRoom(roomId);
         } catch (error) {
           if (!mounted || !current()) return;
-          final retry = canRetryRoomLookup(error);
-          AppNotifications.showError(
-            context,
-            roomEntryError(context.l10n, error),
-            duration: Duration(seconds: retry ? 6 : 3),
-            action: retry
-                ? SnackBarAction(
-                    label: context.l10n.retry,
-                    onPressed: () {
-                      if (mounted && current()) unawaited(lookup(roomId));
-                    },
-                  )
-                : null,
+          final message = roomEntryError(context.l10n, error);
+          if (!canRetryRoomLookup(error)) {
+            AppNotifications.showError(context, message);
+            return;
+          }
+          // Keep the invite available until the viewer retries or dismisses
+          // it. A feed refresh must never be confused with the invite action.
+          loadFeedIfNeeded();
+          final retry = await showAppDialog<bool>(
+            context: context,
+            builder: (dialog) => AppDialog(
+              title: Text(dialog.l10n.joinRoom),
+              body: Text(message),
+              actions: [
+                AppDialogs.createCancelButton(dialog),
+                AppDialogs.createConfirmButton(
+                  dialog,
+                  () => Navigator.of(dialog).pop(true),
+                  text: dialog.l10n.retry,
+                ),
+              ],
+            ),
           );
+          if (retry == true && mounted && current()) unawaited(lookup(roomId));
           return;
         }
         _inviteFeedTimer?.cancel();
