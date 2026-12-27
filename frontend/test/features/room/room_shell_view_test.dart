@@ -13,6 +13,7 @@ Widget _app({
   required RoomShellState state,
   required RoomShellCallbacks callbacks,
   ThemeData? theme,
+  Widget? primary,
   Widget? secondary,
 }) => MaterialApp(
   theme: theme,
@@ -31,7 +32,9 @@ Widget _app({
       ),
       icon: Icons.network_check_rounded,
     ),
-    primary: const ColoredBox(key: Key('video_surface'), color: Colors.black),
+    primary:
+        primary ??
+        const ColoredBox(key: Key('video_surface'), color: Colors.black),
     secondary:
         secondary ??
         const ColoredBox(key: Key('collaboration_panel'), color: Colors.white),
@@ -46,7 +49,8 @@ void main() {
     addTearDown(tester.view.reset);
   }
 
-  Widget interactiveRoom({double keyboard = 0}) => _app(
+  Widget interactiveRoom({double keyboard = 0, Widget? primary}) => _app(
+    primary: primary,
     theme: AppTheme.dark,
     state: const RoomShellState(
       roomName: 'Friday Cinema Club',
@@ -73,6 +77,59 @@ void main() {
       ],
     ),
   );
+
+  testWidgets('playback semantics stay separate from the active editor', (
+    t,
+  ) async {
+    await setViewport(t, const Size(924, 600));
+    final loading = ValueNotifier(false);
+    addTearDown(loading.dispose);
+    await t.pumpWidget(
+      interactiveRoom(
+        primary: ValueListenableBuilder<bool>(
+          valueListenable: loading,
+          builder: (_, busy, _) => busy
+              ? Semantics(
+                  container: true,
+                  liveRegion: true,
+                  child: const Text('Opening'),
+                )
+              : Row(
+                  children: [
+                    for (final label in ['Play', 'Next', 'Settings'])
+                      Semantics(
+                        container: true,
+                        button: true,
+                        child: Text(label),
+                      ),
+                  ],
+                ),
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    final editor = find.byType(EditableText);
+    await t.enterText(editor, 'Weekend');
+    await t.pumpAndSettle();
+    final editorNode = t.getSemantics(editor);
+    final stage = find.semantics.byLabel('Play').evaluate().single.parent!;
+    for (var node = editorNode.parent; node != null; node = node.parent) {
+      expect(node, isNot(same(stage)));
+    }
+    for (final next in [true, false]) {
+      loading.value = next;
+      await t.pumpAndSettle();
+      final notice = find.semantics
+          .byLabel(next ? 'Opening' : 'Play')
+          .evaluate()
+          .single;
+      expect(notice.parent, same(stage));
+      expect(notice.flagsCollection.isLiveRegion, next);
+      expect(t.getSemantics(editor), same(editorNode));
+      expect(t.widget<EditableText>(editor).focusNode.hasFocus, isTrue);
+      expect(find.text('Weekend'), findsOneWidget);
+    }
+  });
 
   testWidgets(
     'resizing a room keeps the video mounted and the active chat draft',

@@ -670,7 +670,16 @@ class _RoomShellViewState extends State<RoomShellView> {
                       direction: split ? Axis.horizontal : Axis.vertical,
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        Expanded(key: _stage, child: widget.primary),
+                        Expanded(
+                          key: _stage,
+                          // Keep the player subtree separate. On web, reordering
+                          // its controls among the chat nodes can blur the editor.
+                          child: Semantics(
+                            container: true,
+                            explicitChildNodes: true,
+                            child: widget.primary,
+                          ),
+                        ),
                         SizedBox(width: gap, height: gap),
                         Visibility(
                           visible: !hidden,
