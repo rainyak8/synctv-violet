@@ -43,3 +43,10 @@ Future<void> exitTrueFullscreen() async {
 
 /// Whether the document is currently presented in fullscreen.
 bool isTrueFullscreenActive() => web.document.fullscreenElement != null;
+
+/// Escape can be consumed by the browser without a Flutter key event.
+Stream<void> get browserFullscreenExits =>
+    const web.EventStreamProvider<web.Event>('fullscreenchange')
+        .forTarget(web.document)
+        .where((_) => !isTrueFullscreenActive())
+        .map<void>((_) {});

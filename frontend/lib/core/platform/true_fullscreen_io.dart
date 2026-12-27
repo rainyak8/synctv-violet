@@ -16,6 +16,8 @@ bool get _isDesktopPlatform =>
 /// Whether the running platform has a window that can enter true fullscreen.
 bool get supportsTrueFullscreen => _isDesktopPlatform;
 
+Stream<void> get browserFullscreenExits => const Stream<void>.empty();
+
 /// Whether the app surface (the app window on desktop) can fill as the
 /// player's fullscreen container.
 bool get supportsSurfaceFullScreen => _isDesktopPlatform;

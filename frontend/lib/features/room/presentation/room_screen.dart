@@ -5136,9 +5136,10 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       );
       if (requested) return;
     }
-    await requestTrueFullscreen();
+    final entered = await requestTrueFullscreen();
     if (current()) {
-      await _toggleFullScreen();
+      if (kIsWeb && entered && !isTrueFullscreenActive()) return;
+      await _toggleFullScreen(ownsBrowserFullscreen: kIsWeb && entered);
     } else if (!_fullScreenRouteOpen) {
       await exitTrueFullscreen();
     }
@@ -5149,12 +5150,16 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
   /// the inline placeholder before popping so the video element returns to
   /// the surface while the route fades out.
   Future<void> _exitFullScreenRoute(BuildContext routeContext) async {
+    if (!_fullScreenRouteOpen) return;
     _closeFullScreenRoute();
     await exitTrueFullscreen();
-    if (routeContext.mounted) Navigator.of(routeContext).pop();
+    if (routeContext.mounted &&
+        ModalRoute.of(routeContext)?.isCurrent == true) {
+      Navigator.of(routeContext).pop();
+    }
   }
 
-  Future<void> _toggleFullScreen() async {
+  Future<void> _toggleFullScreen({bool ownsBrowserFullscreen = false}) async {
     if (_fullScreenRouteOpen ||
         _videoPlayerController == null ||
         !_videoPlayerController!.value.isInitialized) {
@@ -5166,8 +5171,8 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     setState(() {
       _fullScreenRouteOpen = true;
     });
-    await Navigator.of(context).push(
-      MaterialPageRoute(
+    await _showFullScreenRoute(
+      MaterialPageRoute<void>(
         builder: (context) => ValueListenableBuilder<int>(
           valueListenable: _videoPresentationRevision,
           builder: (context, _, child) {
@@ -5297,8 +5302,36 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
           },
         ),
       ),
+      ownsBrowserFullscreen: ownsBrowserFullscreen,
     );
-    _closeFullScreenRoute();
+  }
+
+  Future<void> _showFullScreenRoute(
+    MaterialPageRoute<void> route, {
+    required bool ownsBrowserFullscreen,
+  }) async {
+    final navigator = Navigator.of(context);
+    final closed = navigator.push(route);
+    // Only follow the document state for a successful browser request.
+    // In-page fullscreen, a rejected request, and Safari's native video
+    // surface all have their own exit paths.
+    final exits = ownsBrowserFullscreen
+        ? browserFullscreenExits.listen((_) {
+            if (mounted && _fullScreenRouteOpen && route.isCurrent) {
+              _closeFullScreenRoute();
+              navigator.pop();
+            }
+          })
+        : null;
+    try {
+      await closed;
+    } finally {
+      await exits?.cancel();
+      _closeFullScreenRoute();
+      if (ownsBrowserFullscreen && isTrueFullscreenActive()) {
+        await exitTrueFullscreen();
+      }
+    }
   }
 
   /// Closes the fullscreen route state: remounts the inline player so the
