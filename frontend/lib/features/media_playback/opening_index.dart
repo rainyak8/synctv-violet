@@ -1,23 +1,31 @@
 import 'dart:async';
 
-/// Keep the ordinary 20 s deadline unless this controller delivered new
-/// MP4 index bytes in the last eight seconds. Never restart initialization.
+/// Keep the ordinary 20 s deadline unless this controller is still fetching
+/// metadata. Native progress events indicate activity, not a byte count.
 Future<void> waitForOpeningIndex(
   Future<void> opening,
-  int Function() delivered,
-) {
+  int Function() delivered, {
+  int Function()? nativeProgress,
+}) {
   const interval = Duration(seconds: 8);
-  var previous = 0;
+  var previousBytes = 0;
+  var previousEvents = 0;
   final baseline = Timer(const Duration(seconds: 12), () {
-    previous = delivered();
+    previousBytes = delivered();
+    previousEvents = nativeProgress?.call() ?? 0;
   });
 
   Future<void> extend(int remaining) {
     final current = delivered();
-    if (current <= previous || remaining == 0) {
+    final events = nativeProgress?.call() ?? 0;
+    // A native player has no validated index length. Require repeated
+    // activity, and allow only three extra intervals (44 s total).
+    final downloading = remaining >= 3 && events - previousEvents >= 3;
+    if (remaining == 0 || (current <= previousBytes && !downloading)) {
       throw TimeoutException('Video initialization timed out');
     }
-    previous = current;
+    previousBytes = current;
+    previousEvents = events;
     return opening.timeout(interval, onTimeout: () => extend(remaining - 1));
   }
 

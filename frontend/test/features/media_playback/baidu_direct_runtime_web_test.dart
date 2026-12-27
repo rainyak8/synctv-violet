@@ -146,6 +146,8 @@ void main() {
         );
         expect(video.src, '$local#t=80.300');
         expect(runtime.openingIndexBytes, 0);
+        video.dispatchEvent(web.Event('progress'));
+        expect(runtime.nativeOpeningProgress, 0);
         stats.setProperty('indexBytes'.toJS, 524288.toJS);
         expect(runtime.openingIndexBytes, 32768);
         stats.setProperty('delivered'.toJS, 600000.toJS);

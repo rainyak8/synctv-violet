@@ -33,6 +33,13 @@ extension OpeningIndexController on VideoPlayerController {
     if (runtime is! OpeningIndexRuntime) return 0;
     return (runtime as OpeningIndexRuntime).openingIndexBytes;
   }
+
+  int get nativeOpeningProgress {
+    // ignore: invalid_use_of_visible_for_testing_member
+    final runtime = CancellableMediaKitVideoPlayer._runtimeFor(playerId);
+    if (runtime is! NativeOpeningRuntime) return 0;
+    return (runtime as NativeOpeningRuntime).nativeOpeningProgress;
+  }
 }
 
 extension AdaptiveVideoTrackController on VideoPlayerController {

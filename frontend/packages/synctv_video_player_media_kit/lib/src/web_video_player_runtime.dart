@@ -51,6 +51,7 @@ class WebVideoPlayerRuntime
     implements
         VideoPlayerRuntime,
         OpeningIndexRuntime,
+        NativeOpeningRuntime,
         AdaptiveAudioTrackRuntime,
         EmbeddedSubtitleRuntime,
         AdaptiveVideoTrackRuntime,
@@ -145,6 +146,7 @@ class WebVideoPlayerRuntime
   _Thaw? _thaw;
   Timer? _thawCheck;
   int _directProgress = 0;
+  int _nativeProgress = 0;
   web.EventHandler? _onContextMenu;
   web.EventHandler? _onEnterPictureInPicture;
   web.EventHandler? _onLeavePictureInPicture;
@@ -432,7 +434,10 @@ class WebVideoPlayerRuntime
   @override
   int get openingIndexBytes {
     final session = _reader;
-    if (session == null || _disposed || _initialized || _readerFailure != null) {
+    if (session == null ||
+        _disposed ||
+        _initialized ||
+        _readerFailure != null) {
       return 0;
     }
     try {
@@ -450,6 +455,23 @@ class WebVideoPlayerRuntime
       // Old workers and already released sessions keep the normal deadline.
       return 0;
     }
+  }
+
+  @override
+  int get nativeOpeningProgress {
+    if (_disposed ||
+        _initialized ||
+        _reader != null ||
+        _readerFailure != null ||
+        _directMonitor != null ||
+        _engineKind != WebPlaybackEngine.progressive ||
+        _video.error != null ||
+        _video.readyState != 0 ||
+        _video.currentSrc.isEmpty ||
+        _video.currentSrc.split('#').first != _video.src.split('#').first) {
+      return 0;
+    }
+    return _nativeProgress;
   }
 
   void _releaseReader({bool failed = false}) {
@@ -1448,8 +1470,16 @@ class WebVideoPlayerRuntime
       }),
       const web.EventStreamProvider<web.Event>('progress')
           .forTarget(_video)
-          .listen((_) {
+          .listen((event) {
             if (_directMonitor != null) _directProgress++;
+            if (!_initialized &&
+                event.isTrusted &&
+                _reader == null &&
+                _engineKind == WebPlaybackEngine.progressive &&
+                _video.networkState == web.HTMLMediaElement.NETWORK_LOADING &&
+                _video.readyState == 0) {
+              _nativeProgress++;
+            }
             _sampleBufferingRanges();
           }),
       _video.onWaiting.listen((_) {
@@ -1799,6 +1829,7 @@ class WebVideoPlayerRuntime
     _directMonitor?.cancel();
     _directMonitor = null;
     _directProgress = 0;
+    _nativeProgress = 0;
     _playback.pause();
     _initialized = false;
     _initializationTimeoutTimer?.cancel();

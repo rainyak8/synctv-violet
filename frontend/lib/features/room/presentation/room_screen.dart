@@ -3890,10 +3890,14 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       if (quality || (kIsWeb && isMkvPlaybackUrl(url))) {
         return opening.timeout(const Duration(seconds: 195));
       }
-      if (progressiveProxy && !mediaIsLive && !localizedByP2p) {
+      if (kIsWeb && !mediaIsLive && !localizedByP2p) {
         return waitForOpeningIndex(
           opening,
-          () => mounted && isLatest() ? controller.openingIndexBytes : 0,
+          () => progressiveProxy && mounted && isLatest()
+              ? controller.openingIndexBytes
+              : 0,
+          nativeProgress: () =>
+              mounted && isLatest() ? controller.nativeOpeningProgress : 0,
         );
       }
       return opening.timeout(const Duration(seconds: 20));

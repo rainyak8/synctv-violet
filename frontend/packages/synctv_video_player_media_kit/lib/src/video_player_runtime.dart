@@ -8,6 +8,10 @@ abstract interface class OpeningIndexRuntime {
   int get openingIndexBytes;
 }
 
+abstract interface class NativeOpeningRuntime {
+  int get nativeOpeningProgress;
+}
+
 class AdaptiveVideoTrackInfo {
   const AdaptiveVideoTrackInfo({
     required this.id,
