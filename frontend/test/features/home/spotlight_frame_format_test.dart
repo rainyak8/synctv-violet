@@ -66,6 +66,31 @@ void main() {
     }
   });
 
+  test('short partial prefixes can still recover on a future request', () {
+    expect(completeVideoPrefix(64, null), isTrue);
+    expect(completeVideoPrefix(64, 'bytes 0-63/64'), isTrue);
+    expect(completeVideoPrefix(64, 'bytes 0-63/1064'), isFalse);
+    expect(
+      completeVideoPrefix(videoStillLimit, 'bytes 0-4194303/8388608'),
+      isTrue,
+    );
+  });
+
+  test('skip black openings while keeping dark scenes and colored pixels', () {
+    final rgba = Uint8List(400);
+    for (var offset = 3; offset < rgba.length; offset += 4) {
+      rgba[offset] = 255;
+    }
+    expect(isBlackVideoStill(rgba), isTrue);
+    rgba[0] = 255;
+    expect(isBlackVideoStill(rgba), isTrue);
+    rgba[6] = 255;
+    expect(isBlackVideoStill(rgba), isFalse);
+    expect(isBlackVideoStill(Uint8List(1280 * 720 * 4)), isTrue);
+    rgba.fillRange(0, rgba.length, 20);
+    expect(isBlackVideoStill(rgba), isFalse);
+  });
+
   test('MP4 accepts an indexed local track and a partial media payload', () {
     final prefix = _mp4();
     expect(isInlineVideo(prefix, 'video/mp4'), isTrue);

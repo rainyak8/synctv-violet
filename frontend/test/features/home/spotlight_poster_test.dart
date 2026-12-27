@@ -112,7 +112,7 @@ void main() {
   test(
     'public artwork requests require a public grant even on a warm cache',
     () async {
-      for (final status in [403, 503]) {
+      for (final status in [401, 403, 410, 503]) {
         final client = MockClient((request) async {
           expect(request.headers['x-violet-still'], 'public');
           return http.Response('', status, headers: {'retry-after': '5'});
@@ -126,7 +126,7 @@ void main() {
             clientFactory: () => client,
           ).toList(),
           throwsA(
-            status == 403
+            status != 503
                 ? isA<PosterAccessDenied>()
                 : isA<PreviewUnavailable>(),
           ),
@@ -287,7 +287,7 @@ void main() {
   );
 
   test('access denied cancels the preview without disclosing a URI', () async {
-    for (final status in [401, 403]) {
+    for (final status in [401, 403, 410]) {
       final client = MockClient((_) async => http.Response('denied', status));
       await expectLater(
         load(client).toList(),

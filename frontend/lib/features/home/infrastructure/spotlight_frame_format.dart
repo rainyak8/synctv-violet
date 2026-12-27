@@ -22,6 +22,26 @@ bool validVideoPrefixLength(int status, int length, String? contentRange) {
       (int.tryParse(range[2]!) ?? 0) >= length;
 }
 
+/// A proxy can return a shorter range than requested. Only a complete file
+/// or the full 4 MiB allowance establishes that no larger sample is possible.
+bool completeVideoPrefix(int length, String? contentRange) =>
+    length == videoStillLimit ||
+    contentRange == null ||
+    contentRange.endsWith('/$length');
+
+/// Sample at most 4096 pixels. Be conservative with intentional dark scenes.
+bool isBlackVideoStill(Uint8List rgba) {
+  final stride = ((rgba.length + 16383) ~/ 16384) * 4;
+  var samples = 0;
+  var black = 0;
+  for (var i = 0; i + 3 < rgba.length; i += stride) {
+    final luma = 299 * rgba[i] + 587 * rgba[i + 1] + 114 * rgba[i + 2];
+    if (luma < 16000) black++;
+    samples++;
+  }
+  return black * 100 >= samples * 99;
+}
+
 /// Only feed the browser progressive video bytes. A MIME type alone does not
 /// exclude a playlist, a reference movie, or a linked Matroska segment.
 bool isInlineVideo(Uint8List bytes, String type) {

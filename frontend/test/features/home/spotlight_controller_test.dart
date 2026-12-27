@@ -57,8 +57,10 @@ RoomMediaItem _item(
   String id, {
   bool poster = true,
   SourceProvider provider = _provider,
+  int version = 0,
 }) => RoomMediaItem(
   id: id,
+  version: version,
   name: '',
   url: '',
   roomId: _room,
@@ -86,6 +88,7 @@ class _Preview {
   int visibilityChecks = 0;
   int accessChecks = 0;
   Future<bool>? gate;
+  Future<bool>? visibilityGate;
   final stillChecks = <(String, String, String)>[];
   int mediaReads = 0;
   int playbackReads = 0;
@@ -96,6 +99,8 @@ class _Preview {
       Stream.value(_event('med_A', resolved: true));
   Stream<ui.Image> Function() poster = () => Stream.value(_image());
   Stream<ui.Image> Function() video = () => Stream.value(_image());
+  Stream<SpotlightFrame> Function() frame = () =>
+      Stream.value((image: _image(), frameId: 'a' * 32));
 
   late final session = SpotlightSession(
     generation: generation,
@@ -108,7 +113,7 @@ class _Preview {
     },
     checkPublicVisibility: (id) async {
       visibilityChecks++;
-      return visible;
+      return visibilityGate ?? Future.value(visible);
     },
     watchState: (_) => events.stream,
     getMedia: (_, id) {
@@ -123,7 +128,7 @@ class _Preview {
       posterReads++;
       return poster();
     },
-    alistStill: (_, _) => Stream.value((image: _image(), frameId: 'a' * 32)),
+    alistStill: (_, _) => frame(),
     checkAlistStill: (room, id, hash, frameId) async {
       stillChecks.add((room, id, hash));
       return StillAccess.denied;
@@ -290,9 +295,92 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('a revoked AList credential clears an unchanged library item', (
+  testWidgets('a refused video waits for fresh access and a different grant', (
     tester,
   ) async {
+    preview.media = (id) async => _item(id, poster: false);
+    preview.video = () => Stream.error(VideoStillRejected.grant);
+    await tester.pumpWidget(preview.home());
+    preview.events.add(_event('med_A'));
+    await tester.pump(_settle);
+    await tester.pump(const Duration(seconds: 65));
+    expect(preview.videoReads, 1);
+    expect(find.byType(RawImage), findsNothing);
+
+    await tester.pump(const Duration(seconds: 129));
+    final allowed = Completer<bool>();
+    preview.gate = allowed.future;
+    preview.video = () => Stream.value(_image());
+    preview.playback = () => Stream.value(
+      _event(
+        'med_A',
+        resolved: true,
+        video: _video.replaceFirst('sig=s', 'sig=fresh'),
+      ),
+    );
+    await tester.pump(const Duration(seconds: 1));
+    expect(preview.videoReads, 1);
+    allowed.complete(true);
+    await tester.pump();
+    await tester.pump();
+    expect(preview.videoReads, 2);
+    expect(find.byType(RawImage), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a new signature alone cannot fix an unusable video prefix', (
+    tester,
+  ) async {
+    var version = 1;
+    preview.media = (id) async => _item(id, poster: false, version: version);
+    preview.video = () => Stream.error(VideoStillRejected.sample);
+    await tester.pumpWidget(preview.home());
+    preview.events.add(_event('med_A'));
+    await tester.pump(_settle);
+    preview.playback = () => Stream.value(
+      _event(
+        'med_A',
+        resolved: true,
+        video: _video.replaceFirst('sig=s', 'sig=fresh'),
+      ),
+    );
+    await tester.pump(const Duration(seconds: 65));
+    expect(preview.videoReads, 1);
+    version++;
+    preview.video = () => Stream.value(_image());
+    await tester.pump(const Duration(seconds: 130));
+    await tester.pump();
+    expect(preview.videoReads, 2);
+    expect(find.byType(RawImage), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('rejected samples are forgotten on a target switch and exit', (
+    tester,
+  ) async {
+    preview.media = (id) async => _item(id, poster: false);
+    preview.video = () => Stream.error(VideoStillRejected.sample);
+    await tester.pumpWidget(preview.home());
+    preview.events.add(_event('med_A'));
+    await tester.pump(_settle);
+    preview.events.add(_event('med_B'));
+    preview.playback = () => Stream.value(_event('med_B', resolved: true));
+    await tester.pump(_settle);
+    expect(preview.videoReads, 2);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(minutes: 10));
+    expect(preview.videoReads, 2);
+    preview.video = () => Stream.value(_image());
+    await tester.pumpWidget(preview.home());
+    preview.events.add(_event('med_B'));
+    await tester.pump(_settle);
+    await tester.pump();
+    expect(preview.videoReads, 3);
+    expect(find.byType(RawImage), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  void useAlist() {
     const provider = SourceProvider.SOURCE_PROVIDER_ALIST;
     preview.media = (id) async => _item(id, poster: false, provider: provider);
     preview.playback = () => Stream.value(
@@ -303,6 +391,64 @@ void main() {
         video: '/api/playback-providers/room_A/alist/v1/files/direct/0?sig=s&uid=showcase-user&exp=4102444800',
       ),
     );
+  }
+
+  testWidgets(
+    'a public AList response arriving after a privacy change is discarded',
+    (tester) async {
+      useAlist();
+      final pending = Completer<SpotlightFrame>();
+      preview.frame = () => Stream.fromFuture(pending.future);
+      await tester.pumpWidget(preview.home());
+      preview.events.add(
+        _event('med_A', provider: SourceProvider.SOURCE_PROVIDER_ALIST),
+      );
+      await tester.pump(_settle);
+      expect(preview.playbackReads, 1);
+      preview.visible = false;
+      final pixels = _image();
+      pending.complete((image: pixels, frameId: 'a' * 32));
+      await tester.pumpAndSettle();
+      expect(pixels.debugDisposed, isTrue);
+      expect(find.byType(RawImage), findsNothing);
+      expect(preview.events.hasListener, isFalse);
+      await tester.pump(const Duration(minutes: 3));
+      expect((preview.playbackReads, preview.videoReads), (1, 0));
+    },
+  );
+
+  testWidgets(
+    'a switch immediately releases pixels waiting for a public check',
+    (tester) async {
+      final request = Completer<bool>();
+      preview.visibilityGate = request.future;
+      final previous = _image();
+      preview.poster = () => Stream.value(previous);
+      await tester.pumpWidget(preview.home());
+      preview.events.add(_event('med_A'));
+      await tester.pump(_settle);
+      expect(preview.visibilityChecks, 1);
+      expect(find.byType(RawImage), findsNothing);
+      preview.visibilityGate = null;
+      final next = _image();
+      preview.poster = () => Stream.value(next);
+      preview.events.add(_event('med_B'));
+      expect(previous.debugDisposed, isTrue);
+      await tester.pump(_settle);
+      await tester.pump();
+      request.complete(false);
+      await tester.pump();
+      expect(tester.widget<RawImage>(find.byType(RawImage)).image, same(next));
+      await tester.pumpWidget(const SizedBox());
+      expect(next.debugDisposed, isTrue);
+    },
+  );
+
+  testWidgets('a revoked AList credential clears an unchanged library item', (
+    tester,
+  ) async {
+    const provider = SourceProvider.SOURCE_PROVIDER_ALIST;
+    useAlist();
     await tester.pumpWidget(preview.home());
     preview.events.add(_event('med_A', provider: provider));
     await tester.pump(_settle);

@@ -16,11 +16,11 @@ Future<StillPixels?> decodeVideoStill(
   String mimeType,
   double seconds, {
   web.AbortSignal? signal,
+  void Function()? onUnusableSample,
 }) async {
-  if (signal?.aborted == true ||
-      !seconds.isFinite ||
-      seconds < 0 ||
-      !isInlineVideo(bytes, mimeType)) {
+  if (signal?.aborted == true || !seconds.isFinite || seconds < 0) return null;
+  if (!isInlineVideo(bytes, mimeType)) {
+    onUnusableSample?.call();
     return null;
   }
   final video = web.HTMLVideoElement()
@@ -28,6 +28,7 @@ Future<StillPixels?> decodeVideoStill(
     ..muted = true
     ..playsInline = true;
   final result = Completer<StillPixels?>();
+  var triedLaterFrame = false;
   final listeners = <StreamSubscription<web.Event>>[];
   void finish([StillPixels? pixels]) {
     if (!result.isCompleted) result.complete(pixels);
@@ -49,14 +50,29 @@ Future<StillPixels?> decodeVideoStill(
       final ctx = canvas.getContext('2d') as web.CanvasRenderingContext2D;
       ctx.drawImage(video, 0, 0, width.toDouble(), height.toDouble());
       final pixels = ctx.getImageData(0, 0, width, height).data.toDart;
-      finish((
-        rgba: pixels.buffer.asUint8List(
-          pixels.offsetInBytes,
-          pixels.lengthInBytes,
-        ),
-        width: width,
-        height: height,
-      ));
+      final rgba = pixels.buffer.asUint8List(
+        pixels.offsetInBytes,
+        pixels.lengthInBytes,
+      );
+      if (!isBlackVideoStill(rgba)) {
+        return finish((rgba: rgba, width: width, height: height));
+      }
+      // A black opening gets just one more seek inside the same local blob,
+      // within the original deadline. Keep clear of the incomplete last GOP.
+      final buffered = video.buffered;
+      final current = video.currentTime;
+      if (!triedLaterFrame &&
+          buffered.length > 0 &&
+          current >= buffered.start(0)) {
+        final next = math.min(current + 3, buffered.end(0) - 0.25);
+        if (next > current + 0.25) {
+          triedLaterFrame = true;
+          video.currentTime = next;
+          return;
+        }
+      }
+      onUnusableSample?.call();
+      finish();
     } catch (_) {
       finish();
     }

@@ -198,7 +198,9 @@ Stream<SpotlightFrame> _loadImage(
       client = clientFactory();
       final response = await client!.send(request);
       if (abort.isCompleted) return;
-      if (response.statusCode == 401 || response.statusCode == 403) {
+      if (response.statusCode == 401 ||
+          response.statusCode == 403 ||
+          response.statusCode == 410) {
         output.addError(const PosterAccessDenied());
         return;
       }

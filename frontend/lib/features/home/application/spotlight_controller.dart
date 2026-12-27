@@ -28,10 +28,13 @@ class SpotlightController extends ChangeNotifier {
   Timer? _reconnect;
   _Target? _target;
   int? _mediaVersion;
+  int? _rejectedGrant;
+  int? _rejectedSample;
   int _reconnects = 0;
   int _retries = 0;
   String? _frameId;
   bool _checking = false;
+  ui.Image? _pending;
   SpotlightImage? _image;
   int _revision = 0;
   bool _closed = false;
@@ -256,33 +259,40 @@ class SpotlightController extends ChangeNotifier {
     required bool poster,
   }) async {
     final pixels = await _first(stream, seconds: poster ? 10 : 19);
-    if (pixels == null) return false;
-    // AList re-authorizes after extraction on the server. For library
-    // posters and local decoders, check discovery after the slow read too.
-    final visibility = session.checkPublicVisibility;
-    if (visibility != null && _valid(revision)) {
-      try {
-        final visible = await visibility(roomId)
-            .timeout(const Duration(seconds: 8));
-        if (!visible && _valid(revision)) _denied();
-      } catch (_) {
-        pixels.dispose();
-        rethrow;
-      }
-    }
     return _display(pixels, revision, poster: poster);
   }
 
-  bool _display(
+  Future<bool> _display(
     ui.Image? pixels,
     int revision, {
     required bool poster,
     String? frameId,
-  }) {
+  }) async {
     if (pixels == null) return false;
     if (!_valid(revision)) {
       pixels.dispose();
       return false;
+    }
+    // Public visibility can change even after the server authorizes a frame,
+    // while the response is in transit or the client is decoding the image.
+    final visibility = session.checkPublicVisibility;
+    if (visibility != null) {
+      _pending = pixels;
+      try {
+        final visible = await visibility(roomId)
+            .timeout(const Duration(seconds: 8));
+        if (!_valid(revision)) return false;
+        if (!visible) {
+          _denied();
+          return false;
+        }
+        _pending = null;
+      } finally {
+        if (identical(_pending, pixels)) {
+          _pending = null;
+          pixels.dispose();
+        }
+      }
     }
     _frameId = frameId;
     _image = (image: pixels, isPoster: poster);
@@ -369,7 +379,7 @@ class SpotlightController extends ChangeNotifier {
           return;
         }
         final frame = await _first(request(uri, target.hash), seconds: 19);
-        if (!_display(
+        if (!await _display(
           frame?.image,
           revision,
           poster: false,
@@ -398,9 +408,24 @@ class SpotlightController extends ChangeNotifier {
 
       // Never pass Media.url or source config to a decoder. Only the validated
       // room-scoped playback resource may supply a representative opening frame.
-      if (uri != null && !await _show(still(uri, 1), revision, poster: false)) {
-        _retry(revision);
+      if (uri == null) return;
+      // Keep only ephemeral equality keys. Authorization always comes from
+      // the session. A renewed signature cannot repair the same video index.
+      final sample = Object.hash(uri.path, media.version);
+      if (uri.hashCode != _rejectedGrant && sample != _rejectedSample) {
+        try {
+          if (await _show(still(uri, 1), revision, poster: false)) return;
+        } on VideoStillRejected catch (reason) {
+          if (!_valid(revision)) return;
+          if (reason == VideoStillRejected.grant) {
+            _rejectedGrant = uri.hashCode;
+          } else {
+            _rejectedSample = sample;
+          }
+        }
       }
+      // Back off before checking access, the library and the grant again.
+      _retry(revision);
     } catch (error) {
       // Never log a signed URI or retry an explicit denial.
       if (_transient(error)) {
@@ -413,11 +438,15 @@ class SpotlightController extends ChangeNotifier {
     _revision++;
     if (!keepTarget) _target = null;
     _mediaVersion = null;
+    _rejectedGrant = null;
+    _rejectedSample = null;
     _frameId = null;
     _retries = 0;
     _debounce?.cancel();
     unawaited(_cancelRead?.call());
     _cancelRead = null;
+    _pending?.dispose();
+    _pending = null;
     final previous = _image;
     _image = null;
     previous?.image.dispose();

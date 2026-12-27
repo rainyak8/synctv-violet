@@ -11,6 +11,10 @@ enum StillAccess { current, changed, denied }
 
 enum PreviewFailure { denied, disconnected }
 
+/// An identical browser video request cannot recover this sample. Carry no
+/// grant or image bytes across the decoder boundary.
+enum VideoStillRejected implements Exception { grant, sample }
+
 typedef PreviewFailureCallback = void Function(
   String roomId,
   PreviewFailure reason,

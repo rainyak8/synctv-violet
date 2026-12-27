@@ -3,6 +3,7 @@ import 'dart:js_interop';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:synctv_app/features/home/application/spotlight_session.dart';
 import 'package:web/web.dart' as web;
 
 import 'spotlight_frame_decoder.dart';
@@ -33,7 +34,13 @@ Future<StillPixels?> _fetchStill(
         ),
       )
       .toDart;
+  if (response.status == 401 ||
+      response.status == 403 ||
+      response.status == 410) {
+    throw VideoStillRejected.grant;
+  }
   final body = response.body;
+  final contentRange = response.headers.get('content-range');
   final type = response.headers
       .get('content-type')
       ?.split(';')
@@ -46,11 +53,7 @@ Future<StillPixels?> _fetchStill(
       response.redirected ||
       (type != 'video/mp4' && type != 'video/webm') ||
       (response.headers.get('content-encoding') ?? 'identity') != 'identity' ||
-      !validVideoPrefixLength(
-        response.status,
-        length,
-        response.headers.get('content-range'),
-      )) {
+      !validVideoPrefixLength(response.status, length, contentRange)) {
     return null;
   }
 
@@ -72,7 +75,18 @@ Future<StillPixels?> _fetchStill(
     reader.releaseLock();
   }
   if (signal.aborted || offset != length) return null;
-  return decodeVideoStill(bytes, type!, seconds, signal: signal);
+  var unusable = false;
+  final pixels = await decodeVideoStill(
+    bytes,
+    type!,
+    seconds,
+    signal: signal,
+    onUnusableSample: () => unusable = true,
+  );
+  if (unusable && completeVideoPrefix(length, contentRange)) {
+    throw VideoStillRejected.sample;
+  }
+  return pixels;
 }
 
 Stream<ui.Image> extractVideoStill(Uri source, double seconds) {
@@ -114,6 +128,9 @@ Stream<ui.Image> extractVideoStill(Uri source, double seconds) {
         ui.PixelFormat.rgba8888,
         finish,
       );
+    } on VideoStillRejected catch (reason) {
+      if (!result.isClosed && result.hasListener) result.addError(reason);
+      finish();
     } catch (_) {
       // A refused, incomplete, aborted or unsupported sample is not artwork.
       finish();
