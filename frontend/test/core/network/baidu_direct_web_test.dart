@@ -170,6 +170,79 @@ void main() {
   });
 
   test(
+    'a rejected download survives re-entry only for this viewer, room and kind',
+    () async {
+      var now = DateTime.utc(2026);
+      BaiduDirectSession visit() {
+        final session = BaiduDirectSession(now: () => now);
+        addTearDown(session.dispose);
+        return session;
+      }
+
+      final original = '$origin$_original';
+      final first = visit();
+      expect(await lookupBaiduDirect(original, session: first), isNotNull);
+      first.recordFailure(mkv: false, denied: true);
+      addTearDown(first.reset);
+      final returned = visit();
+      expect(
+        await lookupBaiduDirect(
+          original.replaceFirst('v-1', 'v-2'),
+          session: returned,
+        ),
+        isNull,
+      );
+      expect(requests, hasLength(1));
+      for (final url in [
+        original.replaceFirst('viewer', 'other'),
+        original.replaceFirst('room_2', 'room_3'),
+      ]) {
+        expect(await lookupBaiduDirect(url, session: visit()), isNotNull);
+      }
+      body = jsonEncode({'url': _download, 'format': 'mkv'});
+      expect(
+        await lookupBaiduDirect(
+          '$origin/api/violet-mkv/v1/master.m3u8$_mkv',
+          session: visit(),
+        ),
+        isNotNull,
+      );
+      body = jsonEncode({'url': _download, 'format': 'mp4'});
+      expect(await lookupBaiduDirect(original, session: returned), isNull);
+      now = now.add(const Duration(minutes: 2));
+      expect(await lookupBaiduDirect(original, session: returned), isNotNull);
+      expect(requests, hasLength(5));
+    },
+  );
+
+  test(
+    'only confirmed denials persist and manual or online retry clears the hint',
+    () async {
+      final original = '$origin$_original';
+      final first = BaiduDirectSession();
+      addTearDown(first.dispose);
+      addTearDown(first.reset);
+      expect(await lookupBaiduDirect(original, session: first), isNotNull);
+      first.recordFailure(mkv: false);
+      for (final manual in [true, false]) {
+        final next = BaiduDirectSession();
+        addTearDown(next.dispose);
+        expect(await lookupBaiduDirect(original, session: next), isNotNull);
+        next.recordFailure(mkv: false, denied: true);
+        final restored = BaiduDirectSession();
+        addTearDown(restored.dispose);
+        expect(await lookupBaiduDirect(original, session: restored), isNull);
+        if (manual) {
+          restored.reset();
+        } else {
+          web.window.dispatchEvent(web.Event('online'));
+        }
+        expect(await lookupBaiduDirect(original, session: restored), isNotNull);
+      }
+    },
+  );
+
+  test(
     'manual reload or reconnect immediately allows another attempt',
     () async {
       final session = BaiduDirectSession();

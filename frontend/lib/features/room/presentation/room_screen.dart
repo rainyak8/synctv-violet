@@ -3694,7 +3694,12 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
         _disposeControllerEventually(newController);
         if (usingDirect) {
           _failedDirectAttachment = attachment;
-          _directSession.recordFailure(mkv: isMkvPlaybackUrl(url));
+          _directSession.recordFailure(
+            mkv: isMkvPlaybackUrl(url),
+            denied:
+                error is PlatformException &&
+                error.code == 'media_access_denied',
+          );
           usingDirect = false;
         } else if (localizedByP2p) {
           localizedByP2p = false;

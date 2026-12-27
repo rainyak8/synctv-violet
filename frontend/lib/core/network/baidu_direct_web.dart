@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:js_interop';
 
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:web/web.dart' as web;
 
 import 'signed_open_list_file.dart';
@@ -30,6 +31,47 @@ class BaiduDirectSession {
   DateTime? _lastRecovery;
   bool _stable = false;
   bool _mkv = false;
+  static const _denialKey = 'violet.direct.denial.v1';
+  String? _scope;
+
+  // Only a confirmed rejection from the download host is useful across
+  // room visits. Store one short-lived hint in this tab, never a grant.
+  // The issuer must still authorize every proxy request.
+  bool _recentDenial(Uri probe, bool mkv) {
+    final uid = probe.queryParameters['uid'];
+    if (uid == null || uid.isEmpty) return false;
+    final room = probe.pathSegments[2];
+    final scope = sha256
+        .convert(utf8.encode(jsonEncode([room, uid, mkv])))
+        .toString();
+    _scope = scope;
+    try {
+      final value = web.window.sessionStorage.getItem(_denialKey);
+      if (value == null || !value.startsWith('$scope:')) return false;
+      final stamp = int.tryParse(value.substring(scope.length + 1));
+      if (stamp != null) {
+        final age = _now().millisecondsSinceEpoch - stamp;
+        if (age >= 0 && age < _window.inMilliseconds) return true;
+      }
+      web.window.sessionStorage.removeItem(_denialKey);
+    } catch (_) {
+      // Storage can be disabled or inaccessible in an embedded browser.
+    }
+    return false;
+  }
+
+  void _clearDenial() {
+    final scope = _scope;
+    if (scope == null) return;
+    try {
+      final storage = web.window.sessionStorage;
+      if (storage.getItem(_denialKey)?.startsWith('$scope:') == true) {
+        storage.removeItem(_denialKey);
+      }
+    } catch (_) {
+      // Session-only backoff remains available.
+    }
+  }
 
   int _recentFailures(bool mkv) {
     final last = _failures[mkv];
@@ -37,12 +79,27 @@ class BaiduDirectSession {
     return last.count;
   }
 
-  void recordFailure({required bool mkv}) {
+  void recordFailure({required bool mkv, bool denied = false}) {
     _failures[mkv] = (at: _now(), count: _recentFailures(mkv) + 1);
+    final scope = _scope;
+    if (!denied || scope == null) return;
+    try {
+      web.window.sessionStorage.setItem(
+        _denialKey,
+        '$scope:${_now().millisecondsSinceEpoch}',
+      );
+    } catch (_) {
+      // A blocked storage write must not delay fallback to the signed URL.
+    }
   }
 
-  void recordSuccess({required bool mkv}) => _failures.remove(mkv);
+  void recordSuccess({required bool mkv}) {
+    _failures.remove(mkv);
+    _clearDenial();
+  }
+
   void reset() {
+    _clearDenial();
     _failures.clear();
     _lastRecovery = null;
   }
@@ -114,6 +171,7 @@ Future<({Uri uri, String format})?> lookupBaiduDirect(
   final probe = _probeUri(source);
   if (probe == null) return null;
   final mkv = probe.path.endsWith('/violet_mkv/0');
+  if (session?._recentDenial(probe, mkv) == true) return null;
   if ((session?._recentFailures(mkv) ?? 0) >= 2) return null;
   final abort = web.AbortController();
   session?._pending = abort;
