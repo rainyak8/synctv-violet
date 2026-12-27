@@ -144,6 +144,9 @@ pub(super) async fn negotiate(response: Response, encoding: Encoding) -> Respons
     // explicit gzip payload, leaving HTTP content coding and Range untouched.
     let quality = match encoding {
         Encoding::Gzip => Level::Fastest,
+        // Longer sample tables benefit from a deeper match search. Keep
+        // small openings cheap and retain the same 32 KiB streaming units.
+        Encoding::GzipDelta4 if count >= 1024 * 1024 => Level::Precise(3),
         Encoding::GzipDelta4 => Level::Precise(2),
     };
     let gzip = GzipEncoder::with_quality(StreamReader::new(prefix), quality);
@@ -384,18 +387,41 @@ mod tests {
 
     #[tokio::test]
     async fn delta4_resets_on_block_boundaries_even_with_uneven_input() -> anyhow::Result<()> {
+        check_delta4_prefix(movie(), 14 * BLOCK_BYTES).await
+    }
+
+    #[tokio::test]
+    async fn large_index_stream_preserves_all_four_lookahead_blocks() -> anyhow::Result<()> {
         let mut raw = movie();
+        raw.resize(96 * BLOCK_BYTES, 0);
+        raw[24..28].copy_from_slice(&u32::try_from(80 * BLOCK)?.to_be_bytes());
+        check_delta4_prefix(raw, 85 * BLOCK_BYTES).await
+    }
+
+    async fn check_delta4_prefix(mut raw: Vec<u8>, end: usize) -> anyhow::Result<()> {
         for (i, byte) in raw.iter_mut().enumerate().skip(4096) {
             *byte = i.wrapping_mul(i / 17 + 83).to_le_bytes()[0];
         }
-        let end = 14 * BLOCK_BYTES;
         let parts: Vec<_> = raw[..end]
             .chunks(9137)
             .map(|part| Ok::<_, std::io::Error>(Bytes::copy_from_slice(part)))
             .collect();
         let source = stream::iter(parts).chain(stream::once(async { panic!("overread") }));
-        let result = negotiate(response(Body::from_stream(source)), Encoding::GzipDelta4).await;
+        let mut input = response(Body::from_stream(source));
+        let size = raw.len();
+        let range = format!("bytes 0-{}/{size}", size - 1);
+        input
+            .headers_mut()
+            .insert(header::CONTENT_RANGE, range.parse()?);
+        input
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, size.into());
+        let result = negotiate(input, Encoding::GzipDelta4).await;
         assert_eq!(result.headers()["x-violet-index-filter"], "delta4");
+        assert_eq!(
+            result.headers()["x-violet-index-range"],
+            format!("bytes 0-{}/{size}", end - 1)
+        );
         let compressed = to_bytes(result.into_body(), MAX_INDEX_BYTES).await?;
         let mut decoder = async_compression::tokio::bufread::GzipDecoder::new(&compressed[..]);
         let mut filtered = Vec::new();
