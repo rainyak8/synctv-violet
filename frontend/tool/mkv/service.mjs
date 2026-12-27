@@ -36,12 +36,12 @@ function parse(url) {
 
 // Cache only by exact signed resource, size and validator. Deduplicate
 // concurrent work. Every HTTP request passes the authorization probe first.
-class Cache {
+export class Cache {
   entries = new Map();
   pending = new Map();
   bytes = 0;
   constructor(cap, ttl) { this.cap = cap; this.ttl = ttl; }
-  async get(key, signal, fill, weight = x=>x.length) {
+  async get(key, signal, fill, weight = x=>x.length, touch = false) {
     signal.throwIfAborted();
     const now = Date.now();
     for (const [k,item] of this.entries) {
@@ -50,7 +50,19 @@ class Cache {
       this.bytes -= item.bytes;
     }
     const hit = this.entries.get(key);
-    if (hit) return hit.value;
+    // Recency can move a reused rendition header behind a newer block.
+    // Check its own fixed expiry even when the oldest entry is still fresh.
+    if (hit) {
+      if (hit.until>now) {
+        if (touch) {
+          this.entries.delete(key);
+          this.entries.set(key,hit);
+        }
+        return hit.value;
+      }
+      this.entries.delete(key);
+      this.bytes-=hit.bytes;
+    }
     let load = this.pending.get(key);
     if (!load) {
       load = {controller:new AbortController(), readers:0};
@@ -337,7 +349,7 @@ export function createHandler(origin, report=()=>{}, {
             // The large request no longer owns any slots. Reuse completed
             // blocks on retry under the original authorization and deadline.
             return readParts([a,b],shared,false,false,2);
-          });
+          },undefined,variant && !!auth.validator);
         }
       }
       // A seek can span many blocks. Only submit the next few to the
