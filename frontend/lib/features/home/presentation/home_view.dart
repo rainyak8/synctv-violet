@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 import 'package:flutter/services.dart';
 import 'package:synctv_app/l10n/l10n.dart';
 import 'package:synctv_app/contracts/account_models.dart';
@@ -544,8 +545,11 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
   final _denied = <String>{};
   final _deferred = <String>[];
   final _leadKey = GlobalKey();
+  final _memberKey = GlobalKey();
   int _firstMember = 0;
   bool _pastLead = false;
+  bool _pastMembers = false;
+  Timer? _leavePreviews;
   int _memberMoves = 0;
   Timer? _memberIdle;
 
@@ -560,6 +564,7 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
   @override
   void dispose() {
     _resetBrowsing();
+    _leavePreviews?.cancel();
     super.dispose();
   }
 
@@ -578,7 +583,9 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
     }
     if (state.joinedRooms.length != old.joinedRooms.length) _resetBrowsing();
     if (state.joinedRooms.isEmpty) _firstMember = 0;
-    if (state.isLoading) _pastLead = false;
+    if (state.spotlightSession != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _feedViewport());
+    }
   }
 
   void _releasePreview(String id, PreviewFailure reason) {
@@ -643,12 +650,48 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
     return _memberViewport(event.metrics, event.depth);
   }
 
-  bool _feedScrollEnded(ScrollEndNotification event) {
-    if (event.depth != 0 || event.metrics.axis != Axis.vertical) return false;
-    final height = _leadKey.currentContext?.size?.height;
-    final past = height != null && event.metrics.pixels >= height;
-    if (past != _pastLead) setState(() => _pastLead = past);
-    return false;
+  // The header stays mounted above the grid. Measure settled positions,
+  // including the search row, safe area, filters and variable text heights.
+  void _feedViewport({bool scrollEnded = false}) {
+    if (!mounted || state.spotlightSession == null || state.isLoading) return;
+    final anchor = _memberKey.currentContext ?? _leadKey.currentContext;
+    if (anchor == null) return;
+    final position = Scrollable.of(anchor, axis: Axis.vertical).position;
+    // The grid's extent can change during a fling. ScrollEnd is dispatched
+    // before ScrollPosition switches its scrolling flag back to false.
+    if (!position.hasPixels ||
+        (!scrollEnded && position.isScrollingNotifier.value)) {
+      return;
+    }
+    bool above(GlobalKey key) {
+      final box = key.currentContext?.findRenderObject();
+      if (box is! RenderBox || !box.hasSize) return false;
+      final top = RenderAbstractViewport.of(box)
+          .getOffsetToReveal(box, 0)
+          .offset;
+      return position.pixels >= top + box.size.height;
+    }
+
+    final lead = above(_leadKey);
+    final members = above(_memberKey);
+    final unchanged = lead == _pastLead && members == _pastMembers;
+    final hidden = members || (lead && _memberKey.currentContext == null);
+    // Keep the current pair on a quick round trip. If the timer expires
+    // during another gesture, the next scroll end checks the final position.
+    if (hidden && !unchanged) {
+      _leavePreviews ??= Timer(
+        const Duration(milliseconds: 520),
+        _feedViewport,
+      );
+      if (_leavePreviews!.isActive) return;
+    }
+    _leavePreviews?.cancel();
+    _leavePreviews = null;
+    if (unchanged) return;
+    setState(() {
+      _pastLead = lead;
+      _pastMembers = members;
+    });
   }
 
   // Prefer the original objects over merging membership and access data.
@@ -742,7 +785,7 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
     final visibleCount = (railWidth / (_memberWidth(railWidth) + 12))
         .ceil()
         .clamp(1, 12);
-    final members = _rapidBrowsing
+    final members = _rapidBrowsing || _pastMembers
         ? const <SyncTvRoom>[]
         : joinedRooms.skip(_firstMember).take(visibleCount);
     final leads = _pastLead ? const <SyncTvRoom>[] : spotlights.values;
@@ -886,6 +929,7 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
                         // A shorter list or a resized viewport can clamp
                         // the offset without producing a scroll-end event.
                         NotificationListener<ScrollMetricsNotification>(
+                          key: _memberKey,
                           onNotification: _memberResized,
                           child: NotificationListener<ScrollNotification>(
                             onNotification: _memberScrolled,
@@ -991,8 +1035,21 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
       ),
     );
     return NotificationListener<ScrollEndNotification>(
-      onNotification: _feedScrollEnded,
-      child: feed,
+      onNotification: (event) {
+        if (event.depth == 0 && event.metrics.axis == Axis.vertical) {
+          _feedViewport(scrollEnded: true);
+        }
+        return false;
+      },
+      child: NotificationListener<ScrollMetricsNotification>(
+        onNotification: (event) {
+          if (event.depth == 0 && event.metrics.axis == Axis.vertical) {
+            _feedViewport();
+          }
+          return false;
+        },
+        child: feed,
+      ),
     );
   }
 }

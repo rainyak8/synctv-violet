@@ -90,6 +90,7 @@ void main() {
   Widget home({
     required List<SyncTvRoom> joined,
     List<SyncTvRoom> featured = const [],
+    List<SyncTvRoom> rooms = const [],
     bool signedIn = true,
     bool loading = false,
   }) => HomeShowcaseApp(
@@ -101,11 +102,11 @@ void main() {
       hasServer: true,
       isLoading: loading,
       isLoadingTaxonomy: false,
-      rooms: const [],
+      rooms: rooms,
       featuredRooms: featured,
       joinedRooms: joined,
       categories: const [],
-      totalRooms: 0,
+      totalRooms: rooms.length,
       page: 1,
       pageCount: 1,
       selectedCategoryId: '',
@@ -320,6 +321,97 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  for (final size in const [Size(390, 844), Size(1366, 768)]) {
+    testWidgets('deep scroll releases both previews across refresh at $size', (
+      tester,
+    ) async {
+      await tester.binding.setSurfaceSize(size);
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final lead = room(1, shared: true);
+      final joined = [lead, room(2), room(3), room(4)];
+      final catalog = [for (int i = 5; i <= 96; i++) room(i, shared: true)];
+      Widget feed({bool loading = false}) => home(
+        joined: joined,
+        featured: [lead],
+        rooms: catalog,
+        loading: loading,
+      );
+      await tester.pumpWidget(feed());
+      await tester.pumpAndSettle();
+      expect(active, {'room_1', 'room_2'});
+      final vertical = find.byWidgetPredicate(
+        (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+      );
+      final position = tester.state<ScrollableState>(vertical.first).position;
+      position.jumpTo(1700);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(active, isEmpty);
+      expect(opened, ['room_1', 'room_2']);
+      await tester.pumpWidget(feed(loading: true));
+      await tester.pumpWidget(feed());
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(active, isEmpty);
+      expect(checks, ['room_1', 'room_2']);
+      position.jumpTo(0);
+      await tester.pumpAndSettle();
+      expect(active, {'room_1', 'room_2'});
+      expect(checks, ['room_1', 'room_2', 'room_1', 'room_2']);
+      expect(peak, 2);
+      await tester.pumpWidget(const SizedBox());
+      expect(active, isEmpty);
+    });
+  }
+
+  testWidgets('brief scroll away keeps the same two authorized previews', (
+    tester,
+  ) async {
+    final lead = room(1, shared: true);
+    await tester.pumpWidget(
+      home(
+        joined: [lead, room(2), room(3)],
+        featured: [lead],
+        rooms: [for (int i = 4; i <= 40; i++) room(i, shared: true)],
+      ),
+    );
+    await tester.pumpAndSettle();
+    final vertical = find.byWidgetPredicate(
+      (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+    );
+    final position = tester.state<ScrollableState>(vertical.first).position;
+    for (int i = 0; i < 3; i++) {
+      position.jumpTo(1600);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      position.jumpTo(0);
+      await tester.pump();
+    }
+    for (final target in [1720.0, 0.0]) {
+      unawaited(
+        position.animateTo(
+          target,
+          duration: const Duration(milliseconds: 620),
+          curve: Curves.linear,
+        ),
+      );
+      await tester.pump();
+      for (int i = 0; i < 31; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      await tester.pump(const Duration(milliseconds: 275));
+    }
+    await tester.pump(const Duration(seconds: 1));
+    expect(checks, ['room_1', 'room_2']);
+    expect(opened, checks);
+    expect(active, {'room_1', 'room_2'});
+    expect(peak, 2);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets(
     'a long member rail only opens the settled pair after scrolling',
