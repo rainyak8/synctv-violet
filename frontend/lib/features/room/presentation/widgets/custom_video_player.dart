@@ -61,6 +61,10 @@ class PlayerExtraControl {
   final Widget control;
 }
 
+/// A released seek can still be positioning the player when a newer room
+/// command arrives. Keep the room informed until positioning finishes.
+typedef UserSeekSession = ({ValueGetter<bool> isCurrent, VoidCallback finish});
+
 class CustomVideoPlayer extends StatefulWidget {
   final VideoPlayerController controller;
   final String title;
@@ -95,6 +99,7 @@ class CustomVideoPlayer extends StatefulWidget {
   final ValueChanged<double>? onUserPlaybackSpeedChanged;
   final ValueGetter<bool>? isPlaybackExpectedToBePlaying;
   final ValueGetter<bool>? isPlaybackSourceCurrent;
+  final ValueGetter<UserSeekSession>? beginUserSeek;
   final bool canControlPlayback;
   final bool isFullScreen;
   final bool isLive;
@@ -153,6 +158,7 @@ class CustomVideoPlayer extends StatefulWidget {
     this.onUserPlaybackSpeedChanged,
     this.isPlaybackExpectedToBePlaying,
     this.isPlaybackSourceCurrent,
+    this.beginUserSeek,
     this.canControlPlayback = true,
     this.isFullScreen = false,
     this.isLive = false,
@@ -730,6 +736,7 @@ class PictureInPicturePlaybackSurface extends StatefulWidget {
     this.onSeek,
     this.isPlaybackExpectedToBePlaying,
     this.isPlaybackSourceCurrent,
+    this.beginUserSeek,
     this.onSync,
     this.onPrevious,
     this.onNext,
@@ -755,6 +762,7 @@ class PictureInPicturePlaybackSurface extends StatefulWidget {
   final ValueChanged<Duration>? onSeek;
   final ValueGetter<bool>? isPlaybackExpectedToBePlaying;
   final ValueGetter<bool>? isPlaybackSourceCurrent;
+  final ValueGetter<UserSeekSession>? beginUserSeek;
   final VoidCallback? onSync;
   final VoidCallback? onPrevious;
   final VoidCallback? onNext;
@@ -894,10 +902,13 @@ class _PictureInPicturePlaybackSurfaceState
     }
     final target = Duration(milliseconds: (seconds * 1000).round());
     final request = ++_seekGeneration;
+    final session = widget.beginUserSeek?.call();
     bool current() =>
         mounted &&
         request == _seekGeneration &&
+        session?.isCurrent() != false &&
         widget.isPlaybackSourceCurrent?.call() != false;
+    var report = false;
     try {
       await seekVideoPlayback(
         controller,
@@ -908,15 +919,19 @@ class _PictureInPicturePlaybackSurfaceState
         browserAutoplay: widget.browserAutoplay,
         isCurrent: current,
       );
+      report = current();
     } catch (error) {
-      if (mounted && request == _seekGeneration) {
+      if (mounted && current()) {
         _showSeekFailure(context, error);
       }
       return;
     } finally {
-      if (current()) setState(() => _pendingSeekSeconds = null);
+      session?.finish();
+      if (mounted && request == _seekGeneration) {
+        setState(() => _pendingSeekSeconds = null);
+      }
     }
-    if (current()) widget.onSeek?.call(target);
+    if (report) widget.onSeek?.call(target);
   }
 
   Widget _buildTransportButton({
@@ -2589,10 +2604,13 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
       _observeBuffering();
       if (_playedOriginal) _resetStall();
     });
+    final session = widget.beginUserSeek?.call();
     bool current() =>
         mounted &&
         request == _seekGeneration &&
+        session?.isCurrent() != false &&
         widget.isPlaybackSourceCurrent?.call() != false;
+    var report = false;
     try {
       await seekVideoPlayback(
         controller,
@@ -2603,16 +2621,19 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
         browserAutoplay: widget.browserAutoplay,
         isCurrent: current,
       );
+      report = current();
     } catch (error) {
-      if (mounted && request == _seekGeneration) {
+      if (mounted && current()) {
         _seekTarget = null;
         _showSeekFailure(context, error);
       }
       return;
     } finally {
-      if (current()) {
+      session?.finish();
+      if (mounted && request == _seekGeneration) {
         setState(() {
           _pendingUserSeek = null;
+          if (!report) _seekTarget = null;
           _isSliderDragging = false;
           _observeBuffering();
         });
@@ -2620,7 +2641,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
         _startHideTimer();
       }
     }
-    if (current()) widget.onUserSeek?.call(clamped);
+    if (report) widget.onUserSeek?.call(clamped);
   }
 
   Future<void> _setPlaybackSpeedFromUser(

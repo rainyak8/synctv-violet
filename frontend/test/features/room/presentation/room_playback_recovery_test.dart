@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synctv_app/contracts/account_models.dart';
 import 'package:synctv_app/contracts/public_models.dart';
+import 'package:synctv_app/contracts/room_management_models.dart';
 import 'package:synctv_app/contracts/room_media_models.dart';
 import 'package:synctv_app/contracts/synctv_models.dart';
 import 'package:synctv_app/core/network/resource_url_resolver.dart';
@@ -81,6 +82,162 @@ void main() {
       await step(t);
     }
     expect(f.video.current, 1);
+  }
+
+  testWidgets('clock race still shows real deviation in free mode', (t) async {
+    final room = _Room()
+      ..withChat = true
+      ..sharedUrl = true
+      ..free = true;
+    await open(t, room, episode: 'med_one');
+    room.video.ready();
+    await step(t, 1000);
+    await t
+        .widget<CustomVideoPlayer>(player)
+        .controller
+        .seekTo(const Duration(seconds: 120));
+    await step(t, 2500);
+    expect(find.textContaining('+74.7s'), findsWidgets);
+    await t.pumpWidget(const SizedBox());
+    await step(t, 21000);
+  });
+
+  for (final oldLocal in [false, true]) {
+    testWidgets('clock race older completion after new ack, local=$oldLocal', (
+      t,
+    ) async {
+      final room = _Room()
+        ..withChat = true
+        ..sharedUrl = true;
+      await open(t, room, episode: 'med_one');
+      room.video.ready();
+      await step(t, 1000);
+      final rect = t.getRect(find.byKey(const Key('playback_progress_slider')));
+      final old = room.video.holdNextSeek();
+      if (oldLocal) {
+        await t.tapAt(rect.center);
+      } else {
+        room.status('med_one', time: 900, op: 'remote');
+      }
+      await step(t, 100);
+      expect(room.video.attempts.last, const Duration(seconds: 900));
+      await t.tapAt(
+        Offset(rect.center.dx + (rect.width - 24) * .25, rect.center.dy),
+      );
+      await step(t, 100);
+      final sent = room.commands
+          .map(pb.ClientMessage.fromBuffer)
+          .where((m) => m.hasPlaybackStateUpdate())
+          .map((m) => m.playbackStateUpdate);
+      expect(sent.single.position, 1350);
+      room.status('med_one', time: 1350, op: sent.single.clientOperationId);
+      await step(t, 100);
+      expect(room.video.positions[1], const Duration(seconds: 1350));
+      old.complete();
+      await step(t, 100);
+      expect(sent.single.position, 1350);
+      expect(room.video.positions[1], const Duration(seconds: 1350));
+      await t.pumpWidget(const SizedBox());
+      await step(t, 21000);
+    });
+  }
+
+  for (final change in [
+    'timer',
+    'snapshot',
+    'ack',
+    'remote',
+    'source',
+    'revoke',
+    'failure',
+  ]) {
+    testWidgets('clock race after a second seek with $change', (t) async {
+      final room = _Room()
+        ..withChat = true
+        ..sharedUrl = true;
+      await open(t, room, episode: 'med_one');
+      room.video.ready();
+      await step(t, 1000);
+      final slider = find.byKey(const Key('playback_progress_slider'));
+      List<pb.UpdatePlaybackStateRequest> sent() => room.commands
+          .map(pb.ClientMessage.fromBuffer)
+          .where((m) => m.hasPlaybackStateUpdate())
+          .map((m) => m.playbackStateUpdate)
+          .toList();
+      final rect = t.getRect(slider);
+      final first = room.video.holdNextSeek();
+      await t.tapAt(rect.center);
+      await step(t, 80);
+      expect(room.video.attempts.last, const Duration(seconds: 900));
+      if (change == 'ack') {
+        first.complete();
+        await step(t, 60);
+        expect(sent().single.position, 900);
+      }
+      final second = room.video.holdNextSeek();
+      final next = Offset(
+        rect.center.dx + (rect.width - 24) * .25,
+        rect.center.dy,
+      );
+      await t.tapAt(next);
+      await step(t, 80);
+      expect(room.video.attempts.last, const Duration(seconds: 1350));
+      if (change != 'ack') first.complete();
+      await step(t, 80);
+      expect(room.video.positions[1], const Duration(seconds: 900));
+      if (change == 'snapshot') room.status('med_one', replay: true);
+      if (change == 'ack') {
+        room.status('med_one', time: 900, op: sent().single.clientOperationId);
+      }
+      if (change == 'remote') {
+        room.status('med_one', time: 785, op: 'other-user');
+      }
+      if (change == 'source') room.status('med_two', time: 310);
+      if (change == 'revoke') room.revoke();
+      await step(t, change == 'timer' ? 4500 : 120);
+      if (change == 'timer') {
+        expect(find.textContaining('+854.7s'), findsNothing);
+      }
+      if (change == 'revoke') {
+        expect(t.widget<CustomVideoPlayer>(player).canControlPlayback, isFalse);
+      }
+      if (change == 'remote' || change == 'source') {
+        expect(
+          room.video.positions[1],
+          Duration(seconds: change == 'remote' ? 785 : 310),
+        );
+      } else {
+        expect(room.video.attempts.last, const Duration(seconds: 1350));
+      }
+      if (change == 'failure') {
+        second.completeError(PlatformException(code: 'fixture'));
+      } else {
+        second.complete();
+      }
+      await step(t, 150);
+      if (change == 'timer') {
+        expect(find.textContaining('+854.7s'), findsNothing);
+        expect(find.textContaining('0.00s'), findsWidgets);
+      }
+      final stale = ['remote', 'source', 'revoke', 'failure'].contains(change);
+      final positions = sent().map((s) => s.position).toList();
+      expect(positions, [if (change == 'ack') 900, if (!stale) 1350]);
+      if (change != 'failure') {
+        final ms = switch (change) {
+          'remote' => 785000,
+          'source' => 310000,
+          'revoke' => 45300,
+          _ => 1350000,
+        };
+        expect(room.video.positions[1], Duration(milliseconds: ms));
+      }
+      await step(t, 2500);
+      if (change == 'failure') {
+        expect(room.video.positions[1], const Duration(milliseconds: 45300));
+      }
+      await t.pumpWidget(const SizedBox());
+      await step(t, 21000);
+    });
   }
 
   for (final change in ['legacy', 'media', 'target', 'mode', 'time']) {
@@ -584,11 +741,31 @@ class _Room
   @override
   bool get isConnected => true;
   bool sharedUrl = false;
+  void revoke() => incoming.add(
+    const RoomRealtimeMessage(
+      kind: RoomRealtimeMessageKind.myStatus,
+      selfMember: AdminRoomMember(
+        roomId: 'fixture',
+        userId: 'viewer',
+        username: 'viewer',
+        role: common.RoomMemberRole.ROOM_MEMBER_ROLE_MEMBER,
+        permissions: 0,
+        addedPermissions: 0,
+        removedPermissions: 0,
+        adminAddedPermissions: 0,
+        adminRemovedPermissions: 0,
+        joinedAt: 0,
+        isOnline: true,
+      ),
+    ),
+  );
   void status(
     String episode, {
     bool play = false,
     double time = 45.3,
     String targetHash = '',
+    bool replay = false,
+    String op = '',
     String mode = '',
   }) {
     final url = signed
@@ -622,7 +799,8 @@ class _Room
       entry: entry,
       playingMediaId: episode,
       targetHash: targetHash,
-      version: ++version,
+      version: replay ? version : ++version,
+      clientOperationId: op,
       generatedAtMillis: DateTime.now().millisecondsSinceEpoch,
       isPlaying: play,
       currentTime: time,
@@ -851,6 +1029,9 @@ class _VoiceAndCaptions
 }
 
 class _VideoPlatform extends platform.VideoPlayerPlatform {
+  final attempts = <Duration>[];
+  Completer<void>? _gate;
+  Completer<void> holdNextSeek() => _gate = Completer<void>();
   final sources = <String>[];
   final streams = <int, StreamController<platform.VideoEvent>>{};
   final positions = <int, Duration>{};
@@ -904,6 +1085,10 @@ class _VideoPlatform extends platform.VideoPlayerPlatform {
 
   @override
   Future<void> seekTo(int id, Duration value) async {
+    attempts.add(value);
+    final gate = _gate;
+    _gate = null;
+    if (gate != null) await gate.future;
     positions[id] = value;
     log.add('seek$id:${value.inMilliseconds}');
   }
