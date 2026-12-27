@@ -1498,3 +1498,76 @@ test('HTTP/2 shortens prefetch only for a late body queued behind the previous o
     assert.equal(requests.length, 4);
   }
 });
+
+test('a stalled HTTP/2 player waits one more interval for a queued successor, never its body', async t => {
+  for (const mode of ['late', 'silent', 'paused', 'ready', 'ended', 'error', 'expired', 'body', 'denied', 'changed']) {
+    const state = {...video, paused: false, readyState: mode === 'ready' ? 3 : 2,
+      seeking: false, ended: mode === 'ended'};
+    let stream, now = 0, expired = false;
+    const gate = Promise.withResolvers(), atBoundary = Promise.withResolvers();
+    const timers = new Set(), failures = [];
+    const {open, read, requests} = setup(t, (row, n, signal) => {
+      if (n === 1) return indexResponse(row);
+      if (n === 2) {
+        stream = steppedInput(row.body, signal, () => { now += 500; });
+        row.body = stream.body;
+      }
+      if (n === 3) {
+        if (mode === 'body') {
+          row.body = new ReadableStream({start(c) {
+            signal.addEventListener('abort', () => c.error(Error('aborted')), {once: true});
+          }});
+          return;
+        }
+        if (mode === 'denied') row.status = 403;
+        if (mode === 'changed') row.headers.ETag = '"new"';
+        return Promise.race([gate.promise, untilAborted(signal)]);
+      }
+    }, {
+      index: true, video: state, clock: {...timings(), now: () => now},
+      date: {now: () => expired ? 4102444795000 : Date.now()},
+      advance: () => stream?.advance(),
+      cancel: (_, count) => { if (count === 30) atBoundary.resolve(); },
+      setTimer: (fn, ms) => {
+        if (ms !== 8000) return setTimeout(fn, ms);
+        timers.add(fn);
+        return fn;
+      },
+      clearTimer: id => { if (typeof id === 'function') timers.delete(id); else clearTimeout(id); },
+    });
+    const session = await open(signed, 'mp4', undefined, {onFailure: x => failures.push(x)});
+    const result = read(session, 'bytes=' + 42 * block + '-');
+    await atBoundary.promise;
+    // Let the consumer's pull for block 72 reach the reader.
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(requests.length, 3, mode);
+    function tick() {
+      assert.equal(timers.size, 1, mode);
+      now += 8000;
+      const [fn] = timers;
+      timers.delete(fn);
+      fn();
+    }
+    expired = mode === 'expired';
+    state.paused = mode === 'paused';
+    if (mode === 'error') state.error = {code: 2};
+    tick();
+    if (['late', 'silent', 'denied', 'changed'].includes(mode)) {
+      assert(!requests[2].init.signal.aborted, mode);
+      if (mode === 'silent') tick();
+      else gate.resolve();
+    }
+    const response = await result;
+    if (mode === 'late') {
+      assert.deepEqual(response.body, movie.subarray(42 * block));
+      assert.deepEqual(failures, []);
+      assert.equal(requests.length, 4);
+    } else {
+      assert.equal(response.end, 'error', mode);
+      assert.deepEqual(failures, [{denied: 'denied', changed: 'invalid-range'}[mode] || 'range-timeout'], mode);
+      assert.equal(requests.length, 3, mode);
+      assert.equal(session.stats().cachedBlocks, 0, mode);
+    }
+    assert.equal(timers.size, 0, mode);
+  }
+});

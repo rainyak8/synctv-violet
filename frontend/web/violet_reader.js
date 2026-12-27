@@ -295,14 +295,17 @@
       this.jobs.add(job);
       this.metrics.peak = Math.max(this.metrics.peak, this.jobs.size);
       let timeout;
-      const deadline = (ms, coldSeek = false) => {
+      const deadline = (ms, waitingFor) => {
         clearTimeout(timeout);
         timeout = setTimeout(() => {
-          // A cold seek can queue behind a slow upstream fill. Keep the
-          // same authorized request and decoder for one more interval only
-          // while the demuxer is still waiting for exactly this offset.
-          if (coldSeek && !job.headers && !job.abort.signal.aborted &&
-              this.video.seeking && this.expiry > Date.now() + ms &&
+          // A cold seek or the next H2 window can queue behind a slow fill.
+          // Keep the same request for one more interval only if the demuxer
+          // needs that exact offset. Never extend an idle response body.
+          const v = this.video;
+          const stalled = waitingFor === 'successor' && !v.paused && !v.ended &&
+            !v.error && v.readyState > 0 && v.readyState < 3;
+          if ((stalled || (waitingFor === 'seek' && v.seeking)) &&
+              !job.headers && !job.abort.signal.aborted && this.expiry > Date.now() + ms &&
               [...this.streams].some(s => s.index === first)) {
             deadline(ms);
             return;
@@ -311,7 +314,6 @@
           job.abort.abort();
         }, ms);
       };
-      if (options.window) job.pending = () => deadline(8000);
       let count = 0;
       const canRescue = this.proxyStream && !this.h2 && continuous && first > 0 && !this.retried &&
         this.jobs.size === 1 && this.video.duration > 0;
@@ -344,8 +346,9 @@
         let windowed = options.window && this.proxyStream && this.h2 && !!this.validator &&
           !/^W\//i.test(this.validator) && limit % 4 === 0 && limit * BLOCK <= this.size &&
           limit - first <= 32;
-        deadline(probe ? probeMs : canRescue || rescue ? 4000 : 8000,
-          windowed && first > 0 && this.metrics.indexBytes > 0);
+        const canWait = windowed && first > 0 && this.metrics.indexBytes > 0;
+        if (options.window) job.pending = () => deadline(8000, canWait && 'successor');
+        deadline(probe ? probeMs : canRescue || rescue ? 4000 : 8000, canWait && 'seek');
         let input = await this.request(first * BLOCK, limit * BLOCK, job.abort.signal,
           continuous || job.prefix, indexJob, windowed);
         job.headers = true;
