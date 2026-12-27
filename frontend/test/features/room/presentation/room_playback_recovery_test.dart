@@ -140,7 +140,11 @@ void main() {
       await t.tap(toggle);
       await step(t, 400);
       expect(f.chat.read.last, 'six');
-      await t.tap(find.byKey(full));
+      if (kIsWeb) {
+        t.widget<CustomVideoPlayer>(player).onToggleFullScreen!();
+      } else {
+        await t.tap(find.byKey(full));
+      }
       await step(t, 400);
       await arrive('seven');
       expect(f.chat.read.last, 'six');
@@ -208,6 +212,29 @@ void main() {
     expect(f.video.log, isNot(contains('dispose1')));
     await t.pumpWidget(const SizedBox());
     await step(t, 21000);
+  });
+
+  testWidgets('switching or leaving cancels the opening deadline immediately', (
+    t,
+  ) async {
+    final f = _Room();
+    await open(t, f);
+    f.status('two');
+    await step(t);
+    expect(f.video.current, 2);
+    expect(f.video.streams[1]!.hasListener, isFalse);
+    await t.runAsync(() => Future<void>.delayed(Duration.zero));
+    await step(t);
+    expect(f.video.log, contains('dispose1'));
+    await t.pumpWidget(const SizedBox());
+    await step(t);
+    expect(f.video.streams[2]!.hasListener, isFalse);
+    await t.runAsync(() => Future<void>.delayed(Duration.zero));
+    await step(t);
+    expect(f.video.log, contains('dispose2'));
+    expect(f.commands, isEmpty);
+    // Neither 20-second initialization deadline may survive disposal.
+    expect(t.binding.hasScheduledFrame, isFalse);
   });
 
   for (final scenario in ['retry', 'escape', 'back', 'next']) {

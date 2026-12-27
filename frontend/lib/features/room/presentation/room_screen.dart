@@ -363,6 +363,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
   late PlaybackModeConfig _playbackModeConfig;
   VideoPlayerController? _videoPlayerController;
   VideoPlayerController? _initializingVideoPlayerController;
+  Completer<void>? _cancelOpening;
   StreamSubscription<AdaptiveVideoTrackSnapshot>?
   _adaptiveVideoTracksSubscription;
   AdaptiveVideoTrackSnapshot _adaptiveVideoTracks =
@@ -3691,11 +3692,17 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
               if (start != null) syncTvVideoStartHeader: start.toString(),
             },
           );
+    final cancelled = _cancelOpening = Completer<void>();
     Future<void> initialize(
       VideoPlayerController controller, {
       bool quality = false,
     }) {
-      final opening = controller.initialize();
+      // Disposing a player before its first event can leave initialize()
+      // pending forever. End the wait inside the deadline to release its timers.
+      final opening = Future.any<void>([
+        controller.initialize(),
+        cancelled.future,
+      ]);
       if (usingDirect) return opening.timeout(const Duration(seconds: 7));
       if (quality || (kIsWeb && isMkvPlaybackUrl(url))) {
         return opening.timeout(const Duration(seconds: 195));
@@ -3721,6 +3728,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
           rethrow;
         }
         if (rendition != null && !_fallbackToOriginal(error)) rethrow;
+        _initializingVideoPlayerController = null;
         _disposeControllerEventually(newController);
         if (usingDirect) {
           _failedDirectAttachment = attachment;
@@ -3753,13 +3761,13 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       }
 
       if (!mounted || !isLatest()) {
-        _disposeControllerEventually(newController);
+        if (!cancelled.isCompleted) _disposeControllerEventually(newController);
         return;
       }
 
       await _browserAutoplay.applyPreferredVolume(newController);
       if (!mounted || !isLatest()) {
-        _disposeControllerEventually(newController);
+        if (!cancelled.isCompleted) _disposeControllerEventually(newController);
         return;
       }
       _videoPlayerController = newController;
@@ -3784,7 +3792,9 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
         });
       }
     } catch (e) {
-      _disposeControllerEventually(newController);
+      if (identical(_initializingVideoPlayerController, newController)) {
+        _disposeControllerEventually(newController);
+      }
       if (mounted && isLatest()) {
         debugPrint(
           'Video initialization failed ($mediaFormat, ${e.runtimeType})',
@@ -3805,7 +3815,8 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
         AppNotifications.showError(context, message);
       }
     } finally {
-      if (identical(_initializingVideoPlayerController, newController)) {
+      if (identical(_cancelOpening, cancelled)) {
+        _cancelOpening = null;
         _initializingVideoPlayerController = null;
         _initializingVideoSourceKey = null;
       }
@@ -4140,6 +4151,8 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
   void _cancelSupersededVideoLoad() {
     _videoInitialization.invalidate();
     _directSession.cancel();
+    _cancelOpening?.complete();
+    _cancelOpening = null;
     final controller = _initializingVideoPlayerController;
     _initializingVideoPlayerController = null;
     _initializingVideoSourceKey = null;
