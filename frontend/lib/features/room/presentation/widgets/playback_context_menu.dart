@@ -3,6 +3,23 @@ import 'package:synctv_app/theme/app_colors.dart';
 import 'package:synctv_app/features/room/presentation/widgets/player_control_popup_style.dart';
 import 'package:synctv_app/l10n/l10n.dart';
 
+/// Tags only the player's transient menus with the route that opened them.
+final class PlaybackMenuSettings extends RouteSettings {
+  PlaybackMenuSettings(BuildContext context) : _owner = ModalRoute.of(context);
+
+  final ModalRoute<dynamic>? _owner;
+
+  static void dismissFor(ModalRoute<dynamic> owner) {
+    if (!owner.isActive || owner.isCurrent) return;
+    owner.navigator?.popUntil((route) {
+      final settings = route.settings;
+      return route is! PopupRoute ||
+          settings is! PlaybackMenuSettings ||
+          !identical(settings._owner, owner);
+    });
+  }
+}
+
 enum PlaybackContextMenuAction {
   toggleLoop,
   toggleShuffle,
@@ -111,6 +128,7 @@ Future<PlaybackContextMenuAction?> showPlaybackContextMenu({
 
   return showMenu<PlaybackContextMenuAction>(
     context: context,
+    routeSettings: PlaybackMenuSettings(context),
     popUpAnimationStyle: playerControlPopupAnimationStyle,
     color: const Color(0xF51C1C22),
     elevation: 18,

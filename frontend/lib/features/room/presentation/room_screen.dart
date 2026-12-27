@@ -92,6 +92,7 @@ import 'package:synctv_app/features/media_library/presentation/rtmp_publish_key_
 import 'package:synctv_app/features/providers/application/provider_gateway.dart';
 import 'package:synctv_app/core/presentation/widgets/app_form_controls.dart';
 import 'package:synctv_app/features/room/presentation/widgets/custom_video_player.dart';
+import 'package:synctv_app/features/room/presentation/widgets/playback_context_menu.dart';
 import 'package:synctv_app/features/room/presentation/widgets/playback_diagnostics.dart';
 import 'package:synctv_app/features/room/presentation/widgets/playback_empty_state.dart';
 import 'package:synctv_app/features/room/presentation/widgets/playback_options_control.dart';
@@ -5386,7 +5387,9 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     // surface all have their own exit paths.
     final exits = ownsBrowserFullscreen
         ? browserFullscreenExits.listen((_) {
-            if (mounted && _fullScreenRouteOpen && route.isCurrent) {
+            if (!mounted || !_fullScreenRouteOpen) return;
+            PlaybackMenuSettings.dismissFor(route);
+            if (route.isCurrent) {
               _closeFullScreenRoute();
               navigator.pop();
             }

@@ -13,6 +13,7 @@ import 'package:synctv_app/features/media_playback/viewer_quality.dart';
 import 'package:synctv_app/features/room/application/danmaku_stream_controller.dart';
 import 'package:synctv_app/l10n/app_localizations.dart';
 import 'package:synctv_app/features/room/presentation/widgets/custom_video_player.dart';
+import 'package:synctv_app/features/room/presentation/widgets/playback_context_menu.dart';
 import 'package:synctv_app/features/room/domain/media_document_parsing.dart';
 import 'package:synctv_app/features/room/presentation/widgets/playback_options_control.dart';
 import 'package:synctv_app/features/room/application/player_volume_preferences_controller.dart';
@@ -1825,6 +1826,61 @@ void main() {
         expect(controller.pauseCalls, 0);
       },
     );
+
+    for (final press in [false, true]) {
+      testWidgets(
+        'playback menus dismiss only their own route, long press=$press',
+        (tester) async {
+          final controller = await mount(
+            tester,
+            size: const Size(568, 320),
+            playing: false,
+            fullScreen: true,
+          );
+          final player = find.byType(CustomVideoPlayer);
+          final context = tester.element(player);
+          final owner = ModalRoute.of(context)!;
+          if (press) {
+            await tester.longPressAt(tester.getCenter(player));
+          } else {
+            await tester.tap(find.byKey(const Key('playback_overflow_button')));
+          }
+          await tester.pumpAndSettle();
+          final menu = press
+              ? find.text('Copy debug information')
+              : find.byKey(const Key('playback_overflow_controls'));
+          expect(menu, findsOneWidget);
+          expect(owner.isCurrent, isFalse);
+          unawaited(
+            showDialog<void>(
+              context: context,
+              builder: (_) =>
+                  const AlertDialog(content: TextField(autofocus: true)),
+            ),
+          );
+          await tester.pumpAndSettle();
+          await tester.enterText(find.byType(TextField), 'Private draft');
+          final input = tester.widget<EditableText>(find.byType(EditableText));
+          PlaybackMenuSettings.dismissFor(owner);
+          await tester.pumpAndSettle();
+          expect(find.byType(AlertDialog), findsOneWidget);
+          expect(input.focusNode.hasFocus, isTrue);
+          expect(input.controller.text, 'Private draft');
+          Navigator.of(context).pop();
+          await tester.pumpAndSettle();
+          expect(menu, findsOneWidget);
+          PlaybackMenuSettings.dismissFor(owner);
+          await tester.pumpAndSettle();
+          expect(menu, findsNothing);
+          expect(owner.isCurrent, isTrue);
+          PlaybackMenuSettings.dismissFor(owner);
+          await tester.pumpAndSettle();
+          expect(owner.isCurrent, isTrue);
+          expect(controller.playCalls, 0);
+          expect(controller.seekPositions, isEmpty);
+        },
+      );
+    }
 
     testWidgets('room rotation keeps a large title above bilingual captions', (
       tester,

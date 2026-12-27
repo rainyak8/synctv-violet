@@ -2856,6 +2856,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
 
     final future = showMenu<bool>(
       context: context,
+      routeSettings: PlaybackMenuSettings(context),
       useRootNavigator: true,
       popUpAnimationStyle: playerControlPopupAnimationStyle,
       color: AppColors.playerScrim,
