@@ -156,6 +156,55 @@ void main() {
       expect(player.ops, ['seek:10000']);
     });
 
+    test('one buffered finish after an automatic stall correction', () async {
+      final player = _FakeSyncPlayer(
+        position: const Duration(milliseconds: 7496),
+        isPlaying: true,
+      );
+      alignment.cancel();
+      final stale = player.position;
+      await run(player, after);
+      expect(player.ops, ['seek:10000']);
+      alignment.observeAutomaticSeek(
+        position: stale,
+        target: player.position,
+        status: after,
+        config: config,
+      );
+      expect(take(elapsed: 650), isFalse);
+      expect(take(ranges: []), isFalse);
+      final later = after.copyWith(currentTime: 12);
+      player.position = const Duration(milliseconds: 11720);
+      final finish = alignment.take(
+        sinceSeek: const Duration(seconds: 2),
+        target: const PlaybackSyncTarget(positionSeconds: 12),
+        position: player.position,
+        playbackRate: 1,
+        buffered: [(span.$1, const Duration(seconds: 13))],
+      );
+      await run(player, later, forceSeek: finish);
+      expect(player.ops, ['seek:10000', 'seek:12000']);
+      alignment.observe(previous: after, next: later, config: config);
+      expect(take(), isFalse);
+    });
+
+    test('automatic alignment excludes rewind, pause, live and free mode', () {
+      for (final (next, mode, from) in [
+        (after, config, 12800),
+        (after.copyWith(isPlaying: false), config, 7200),
+        (status(live: true), config, 7200),
+        (after, const PlaybackModeConfig(freeModeEnabled: true), 7200),
+      ]) {
+        alignment.observeAutomaticSeek(
+          position: Duration(milliseconds: from),
+          target: const Duration(seconds: 10),
+          status: next,
+          config: mode,
+        );
+        expect(take(), isFalse);
+      }
+    });
+
     test('do not cross a hole or shorten the one-second reserve at 1.5x', () {
       expect(
         take(

@@ -132,7 +132,7 @@ class _VideoPlayerSyncPlayer implements SyncedPlaybackPlayer {
   final VideoPlayerController _controller;
   final BrowserAutoplayController _autoplay;
   final Duration? _openedAt;
-  final VoidCallback _onSeek;
+  final ValueChanged<Duration> _onSeek;
 
   @override
   bool get isInitialized => _controller.value.isInitialized;
@@ -151,7 +151,7 @@ class _VideoPlayerSyncPlayer implements SyncedPlaybackPlayer {
   Future<void> pause() => _controller.pause();
   @override
   Future<void> seekTo(Duration position) {
-    _onSeek();
+    _onSeek(position);
     return _controller.seekTo(position);
   }
 
@@ -2455,12 +2455,29 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
               _playbackModeConfig.freeModeEnabled ||
               _usingBaiduDirect ||
               !isMkvPlaybackUrl(status.entry?.url ?? ''));
+      void recordSeek(Duration target) {
+        _recordPlaybackSeek();
+        final automatic =
+            !forceSeek && !alignOnOpen && !finishPlayingSeek && !newRoomCommand;
+        if (kIsWeb &&
+            automatic &&
+            !_viewerQuality.usingRendition &&
+            controller.value.isPlaying) {
+          _seekAlignment.observeAutomaticSeek(
+            position: controller.value.position,
+            target: target,
+            status: status,
+            config: _playbackModeConfig,
+          );
+        }
+      }
+
       await runPlaybackSync(
         player: _VideoPlayerSyncPlayer(
           controller,
           _browserAutoplay,
           openedAt,
-          _recordPlaybackSeek,
+          recordSeek,
         ),
         status: targetStatus,
         config: _playbackModeConfig,

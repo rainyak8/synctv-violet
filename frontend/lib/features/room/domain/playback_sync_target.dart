@@ -192,11 +192,27 @@ bool shouldFollowRoomSeek({
 
 /// A playing seek waits for the next keyframe while the room clock advances.
 /// Offer one local alignment when both positions are in a continuous buffer.
-/// Ordinary clock snapshots and retries must not renew that opportunity.
+/// A clock snapshot alone must not renew that opportunity.
 class BufferedSeekAlignment {
   bool _pending = false;
 
   void cancel() => _pending = false;
+
+  /// A stalled player can fall behind without a room command. Track only
+  /// forward seeks actually issued by drift correction. A buffered finish
+  /// is never itself an automatic seek and cannot schedule another finish.
+  void observeAutomaticSeek({
+    required Duration position,
+    required Duration target,
+    required SyncTvPlaybackStatus status,
+    required PlaybackModeConfig config,
+  }) {
+    _pending =
+        !config.freeModeEnabled &&
+        status.isPlaying &&
+        status.entry?.live == false &&
+        target > position;
+  }
 
   void observe({
     required SyncTvPlaybackStatus? previous,
