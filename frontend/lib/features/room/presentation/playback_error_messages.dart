@@ -1,20 +1,45 @@
 import 'package:synctv_app/l10n/l10n.dart';
 
-String playbackLoadErrorMessage(AppLocalizations l10n, Object error) {
+enum PlaybackLoadFailure {
+  authentication,
+  forbidden,
+  notFound,
+  rateLimited,
+  connection,
+  unsupported,
+  other;
+
+  String message(AppLocalizations l10n) => switch (this) {
+    authentication => l10n.playbackAuthenticationRequired,
+    forbidden => l10n.playbackAccessForbidden,
+    notFound => l10n.playbackNotFound,
+    rateLimited => l10n.playbackRateLimited,
+    connection => l10n.playbackConnectionFailed,
+    unsupported => l10n.playbackFormatUnsupported,
+    other => l10n.playbackLoadFailed,
+  };
+}
+
+String playbackLoadErrorMessage(AppLocalizations l10n, Object error) =>
+    classifyPlaybackLoadFailure(error).message(l10n);
+
+PlaybackLoadFailure classifyPlaybackLoadFailure(Object error) {
   final text = error.toString();
   final lower = text.toLowerCase();
 
   if (_containsStatus(lower, 401)) {
-    return l10n.playbackAuthenticationRequired;
+    return PlaybackLoadFailure.authentication;
   }
   if (_containsStatus(lower, 403)) {
-    return l10n.playbackAccessForbidden;
+    return PlaybackLoadFailure.forbidden;
   }
-  if (_containsStatus(lower, 404) || lower.contains('not found')) {
-    return l10n.playbackNotFound;
+  if (_containsStatus(lower, 404) ||
+      _containsStatus(lower, 410) ||
+      lower.contains('not found')) {
+    return PlaybackLoadFailure.notFound;
   }
   if (_containsStatus(lower, 429) || lower.contains('rate limit')) {
-    return l10n.playbackRateLimited;
+    return PlaybackLoadFailure.rateLimited;
   }
   if (lower.contains('timed out') ||
       lower.contains('timeout') ||
@@ -26,7 +51,7 @@ String playbackLoadErrorMessage(AppLocalizations l10n, Object error) {
       lower.contains('failed to download') ||
       lower.contains('failed to load manifest') ||
       lower.contains('failed loading manifest')) {
-    return l10n.playbackConnectionFailed;
+    return PlaybackLoadFailure.connection;
   }
   if (lower.contains('unsupported') ||
       lower.contains('not supported') ||
@@ -34,10 +59,10 @@ String playbackLoadErrorMessage(AppLocalizations l10n, Object error) {
       lower.contains('codec') ||
       lower.contains('decode') ||
       lower.contains('media_err_src_not_supported')) {
-    return l10n.playbackFormatUnsupported;
+    return PlaybackLoadFailure.unsupported;
   }
 
-  return l10n.playbackLoadFailed;
+  return PlaybackLoadFailure.other;
 }
 
 bool _containsStatus(String text, int status) {

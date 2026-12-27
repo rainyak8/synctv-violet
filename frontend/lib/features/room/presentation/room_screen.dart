@@ -392,7 +392,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
   bool _usingOpenListProxy = false;
   final _directSession = BaiduDirectSession();
   String? _failedDirectAttachment;
-  bool _refreshingPlaybackSource = false;
+  final _refreshingPlaybackSource = ValueNotifier(false);
   bool _videoPlaybackHasProgress = false;
   VideoPlayerController? _recoveringErroredVideoController;
   bool _isDrainingEndedLiveStream = false;
@@ -481,7 +481,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
   bool _pictureInPictureAvailable = false;
   bool _fullScreenRouteOpen = false;
   final ValueNotifier<int> _videoPresentationRevision = ValueNotifier<int>(0);
-  String? _videoError;
+  PlaybackLoadFailure? _videoError;
   String? _roomSessionError;
 
   // Pagination
@@ -3037,9 +3037,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       if (!_fallbackToOriginal(error)) {
         _failedVideoSourceKey = _videoPlayerSourceKey;
         _disposeVideoControllerImmediately();
-        setState(
-          () => _videoError = playbackLoadErrorMessage(context.l10n, error),
-        );
+        setState(() => _videoError = classifyPlaybackLoadFailure(error));
         return;
       }
     } else if (_usingBaiduDirect) {
@@ -3991,14 +3989,14 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
             (openListSource && _recoveringErroredVideoController != null)) {
           _failedVideoSourceKey = sourceKey;
         }
-        final message = playbackLoadErrorMessage(context.l10n, e);
+        final failure = classifyPlaybackLoadFailure(e);
         setState(() {
           _isVideoLoading = false;
-          _videoError = message;
+          _videoError = failure;
         });
         // The fullscreen route listens to presentation changes independently.
         _videoPresentationRevision.value++;
-        AppNotifications.showError(context, message);
+        AppNotifications.showError(context, failure.message(context.l10n));
       }
     } finally {
       if (identical(_cancelOpening, cancelled)) {
@@ -4317,11 +4315,21 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     ];
   }
 
-  ({String label, VoidCallback onPressed})? get _openingQualityAction {
+  ({String label, VoidCallback onPressed})? get _qualityRecoveryAction {
     final selected = _viewerQuality.selected;
     final opening = _currentStatus;
     final source = _initializingVideoSourceKey;
-    if (selected == null || opening == null || source == null) return null;
+    if (selected == null || opening == null) return null;
+    // Only offer a different local route after a connection failure.
+    // A rejected or unavailable source must go through the reload flow.
+    final error = _videoError;
+    final loading = _isVideoLoading;
+    if (loading) {
+      if (source == null || error != null) return null;
+    } else if (error != PlaybackLoadFailure.connection ||
+        selected != ViewerQuality.original) {
+      return null;
+    }
     final revision = _videoPresentationRevision.value;
     final original = selected == ViewerQuality.original;
     final zh = Localizations.localeOf(context).languageCode == 'zh';
@@ -4333,15 +4341,16 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
         final status = _currentStatus;
         if (!mounted ||
             _isDisposing ||
-            !_isVideoLoading ||
+            _isVideoLoading != loading ||
             _roomSessionError != null ||
-            _videoError != null ||
+            _videoError != error ||
             _videoPlayerController != null ||
             _videoPresentationRevision.value != revision ||
             _initializingVideoSourceKey != source ||
             _viewerQuality.selected != selected ||
             status == null ||
             !opening.hasSamePlaybackSource(status) ||
+            opening.entry?.id != status.entry?.id ||
             opening.entry?.playbackAttachmentIdentity !=
                 status.entry?.playbackAttachmentIdentity ||
             !_viewerQuality.select(
@@ -4367,22 +4376,32 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     final entry = _currentStatus?.entry;
     final hasPlayback =
         entry?.url.isNotEmpty == true && entry?.isLiveStreamPlayable == true;
-    final opening =
-        _isVideoLoading &&
+    final visible =
         hasPlayback &&
         entry?.isAvailable == true &&
         (fullscreen || !_fullScreenRouteOpen);
-    return PlaybackEmptyState(
-      key: ValueKey(_videoPresentationRevision.value),
-      roomName: widget.room.roomName,
-      loadingTitle: opening ? entry?.name : null,
-      loadingAction: opening ? _openingQualityAction : null,
-      error: _roomSessionError ?? _videoError,
-      loading: _isVideoLoading,
-      hasPlayback: hasPlayback,
-      onReload: hasPlayback && _roomSessionError == null
-          ? () => unawaited(_reloadCurrentPlaybackUrl())
-          : null,
+    final opening = visible && _isVideoLoading;
+    final recovery =
+        visible &&
+        !_isVideoLoading &&
+        _roomSessionError == null &&
+        _videoError != null;
+    return ValueListenableBuilder<bool>(
+      valueListenable: _refreshingPlaybackSource,
+      builder: (_, refreshing, _) => PlaybackEmptyState(
+        key: ValueKey(_videoPresentationRevision.value),
+        roomName: widget.room.roomName,
+        loadingTitle: opening ? entry?.name : null,
+        loadingAction: opening ? _qualityRecoveryAction : null,
+        recoveryAction: recovery ? _qualityRecoveryAction : null,
+        refreshing: refreshing,
+        error: _roomSessionError ?? _videoError?.message(context.l10n),
+        loading: _isVideoLoading,
+        hasPlayback: hasPlayback,
+        onReload: hasPlayback && _roomSessionError == null
+            ? () => unawaited(_reloadCurrentPlaybackUrl())
+            : null,
+      ),
     );
   }
 
@@ -4505,6 +4524,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     }
     _danmakuController.dispose();
     _videoPresentationRevision.dispose();
+    _refreshingPlaybackSource.dispose();
     _playbackController.dispose();
     _browserAutoplay.dispose();
     _realtimeEngine = null;
@@ -4630,7 +4650,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       danmakuController: _danmakuController,
       overlayPreferences: _playbackOverlayPreferences,
       emptyState: PlaybackEmptyState(
-        error: _roomSessionError ?? _videoError,
+        error: _roomSessionError ?? _videoError?.message(context.l10n),
         loading: _isVideoLoading,
         hasPlayback: _currentStatus?.entry?.url.isNotEmpty == true,
         iconSize: 30,
@@ -4982,11 +5002,12 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
   Future<void> _reloadCurrentPlaybackUrl() async {
     final requested = _currentStatus;
     final url = requested?.entry?.url ?? '';
-    if (requested == null ||
+    if (!mounted ||
+        _isDisposing ||
+        requested == null ||
         url.isEmpty ||
-        _refreshingPlaybackSource ||
-        _roomSessionError != null ||
-        _isDisposing) {
+        _refreshingPlaybackSource.value ||
+        _roomSessionError != null) {
       return;
     }
     final revision = _videoPresentationRevision.value;
@@ -5002,7 +5023,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
         (kIsWeb &&
             _failedVideoSourceKey != null &&
             isOpenListPlaybackSource(_resourceUrlResolver.resolve(url)))) {
-      _refreshingPlaybackSource = true;
+      _refreshingPlaybackSource.value = true;
       try {
         final snapshot = await _playbackGateway.refreshPlaybackSource(
           widget.room.roomId,
@@ -5030,7 +5051,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
         }
         return;
       } finally {
-        _refreshingPlaybackSource = false;
+        if (mounted && !_isDisposing) _refreshingPlaybackSource.value = false;
       }
     }
     await _applyPlaybackStatus(status, forceReloadVideo: true, forceSeek: true);

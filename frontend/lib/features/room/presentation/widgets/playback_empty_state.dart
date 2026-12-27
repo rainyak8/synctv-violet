@@ -6,10 +6,15 @@ import 'package:synctv_app/theme/violet_mark.dart';
 import 'package:synctv_app/l10n/l10n.dart';
 import 'package:synctv_app/core/presentation/widgets/app_form_controls.dart';
 
+// The bottom row sits 12 px above the edge and uses 48 px hit targets.
+const _controlClearance = 64.0;
+
 class PlaybackEmptyState extends StatelessWidget {
   final String? roomName;
   final String? loadingTitle;
   final ({String label, VoidCallback onPressed})? loadingAction;
+  final ({String label, VoidCallback onPressed})? recoveryAction;
+  final bool refreshing;
   final String? error;
   final bool loading;
   final bool hasPlayback;
@@ -22,6 +27,8 @@ class PlaybackEmptyState extends StatelessWidget {
     this.roomName,
     this.loadingTitle,
     this.loadingAction,
+    this.recoveryAction,
+    this.refreshing = false,
     required this.error,
     required this.loading,
     required this.hasPlayback,
@@ -64,11 +71,29 @@ class PlaybackEmptyState extends StatelessWidget {
       color: Colors.black,
       child: LayoutBuilder(
         builder: (context, bounds) {
-          final compact = bounds.maxHeight < 260;
+          final largeText = MediaQuery.textScalerOf(context).scale(15) > 18;
+          final compact =
+              bounds.maxHeight < 260 ||
+              (retry && largeText && bounds.maxHeight < 320);
+          final shortError =
+              compact &&
+              retry &&
+              (bounds.maxHeight < 190 ||
+                  (largeText && bounds.maxWidth < 440)) &&
+              recoveryAction != null;
+          final caption = shortError
+              ? message.split(RegExp(r'[。.]')).first
+              : message;
           // A room can overlay its queue and source controls along the bottom.
-          final reserve = retry && roomName != null && bounds.maxHeight >= 150;
+          final reserve = retry && roomName != null && bounds.maxHeight >= 134;
           final status = AppSingleChildScrollView(
-            padding: EdgeInsets.all(compact ? 8 : 24),
+            padding: EdgeInsets.all(
+              shortError
+                  ? 4
+                  : compact
+                  ? 8
+                  : 24,
+            ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -92,14 +117,19 @@ class PlaybackEmptyState extends StatelessWidget {
                 Semantics(
                   liveRegion: !waiting,
                   child: Text(
-                    message,
+                    caption,
+                    semanticsLabel: shortError ? message : null,
+                    textScaler: shortError
+                        ? MediaQuery.textScalerOf(context)
+                              .clamp(maxScaleFactor: 1.3)
+                        : null,
                     textAlign: TextAlign.center,
                     style: type.bodyLarge?.copyWith(
                       color: error == null ? Colors.white70 : Colors.white,
                       fontSize: compact
                           ? textSize.clamp(12, 15).toDouble()
                           : textSize,
-                      height: 1.4,
+                      height: shortError ? 1.25 : 1.4,
                       fontWeight: error == null
                           ? FontWeight.w500
                           : FontWeight.w600,
@@ -114,26 +144,31 @@ class PlaybackEmptyState extends StatelessWidget {
               constraints: const BoxConstraints(maxWidth: 460),
               child: retry
                   ? Padding(
-                      padding: EdgeInsets.fromLTRB(12, 0, 12, reserve ? 56 : 8),
+                      padding: EdgeInsets.fromLTRB(
+                        12,
+                        0,
+                        12,
+                        reserve ? _controlClearance : 8,
+                      ),
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Flexible(child: status),
-                          FittedBox(
-                            fit: BoxFit.scaleDown,
-                            child: AppOverlayActionButton(
-                              onPressed: onReload,
-                              label: context.l10n.reloadPlaybackSource,
-                              icon: Icons.refresh_rounded,
-                              foregroundColor: Colors.black,
-                              backgroundColor: Colors.white,
-                              borderRadius: 5,
-                              minimumSize: const Size(120, 44),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 18,
-                                vertical: 10,
-                              ),
-                            ),
+                          Flexible(
+                            child: shortError
+                                ? LayoutBuilder(
+                                    builder: (_, space) => FittedBox(
+                                      fit: BoxFit.scaleDown,
+                                      child: SizedBox(
+                                        width: space.maxWidth,
+                                        child: status,
+                                      ),
+                                    ),
+                                  )
+                                : status,
+                          ),
+                          MediaQuery.withClampedTextScaling(
+                            maxScaleFactor: compact ? 1.4 : 2,
+                            child: _recoveryButtons(context, bounds.maxWidth),
                           ),
                         ],
                       ),
@@ -142,6 +177,51 @@ class PlaybackEmptyState extends StatelessWidget {
             ),
           );
         },
+      ),
+    );
+  }
+
+  Widget _recoveryButtons(BuildContext context, double width) {
+    final action = recoveryAction;
+    final short = action != null && width < 440;
+    final reload = AppOverlayActionButton(
+      key: const Key('playback_retry_source'),
+      onPressed: refreshing ? null : onReload,
+      label: refreshing
+          ? context.l10n.loading
+          : short
+          ? context.l10n.retry
+          : context.l10n.reloadPlaybackSource,
+      fitLabel: true,
+      icon: refreshing ? Icons.hourglass_top_rounded : Icons.refresh_rounded,
+      foregroundColor: Colors.black,
+      backgroundColor: Colors.white,
+      textStyle: refreshing ? const TextStyle(color: Colors.black) : null,
+      borderRadius: 5,
+      minimumSize: const Size(120, 44),
+      padding: EdgeInsets.symmetric(horizontal: short ? 8 : 14, vertical: 8),
+    );
+    if (action == null) return reload;
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 414),
+      child: Row(
+        children: [
+          Expanded(child: reload),
+          const SizedBox(width: 12),
+          Expanded(
+            child: AppOverlayActionButton(
+              key: const Key('playback_recovery_quality'),
+              onPressed: action.onPressed,
+              label: action.label,
+              fitLabel: true,
+              foregroundColor: Colors.white,
+              backgroundColor: const Color(0xff303035),
+              borderRadius: 5,
+              minimumSize: const Size(120, 44),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -226,11 +306,12 @@ class _LoadingMediaState extends State<_LoadingMedia> {
           );
           final gap = compact ? (action == null ? 14.0 : 6.0) : 18.0;
           final bottom = reserve
-              ? 56.0
+              ? _controlClearance
               : (compact && bounds.maxHeight >= 110 ? 28.0 : 8.0);
+          final top = reserve && compact ? 4.0 : 8.0;
           return Center(
             child: Padding(
-              padding: EdgeInsets.fromLTRB(16, 8, 16, bottom),
+              padding: EdgeInsets.fromLTRB(16, top, 16, bottom),
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 600),
                 child: Column(
@@ -266,7 +347,15 @@ class _LoadingMediaState extends State<_LoadingMedia> {
                           },
                         ),
                       ),
-                    status,
+                    if (reserve && compact)
+                      ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxHeight: bounds.maxHeight - bottom - top - 44 - 6,
+                        ),
+                        child: status,
+                      )
+                    else
+                      status,
                     if (action != null) ...[
                       SizedBox(height: compact ? 6 : 18),
                       MediaQuery.withClampedTextScaling(

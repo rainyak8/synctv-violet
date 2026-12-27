@@ -31,6 +31,7 @@ void main() {
       Size(390, 219),
       Size(568, 320),
       Size(280, 158),
+      Size(240, 134),
       Size(240, 108),
     ]) {
       await t.pumpWidget(
@@ -58,6 +59,9 @@ void main() {
       expect(clock.bottom, lessThanOrEqualTo(action.top));
       expect(clock.right, lessThanOrEqualTo(frame.right));
       expect(action.bottom, lessThanOrEqualTo(frame.bottom));
+      if (size.height >= 134) {
+        expect(action.bottom, lessThanOrEqualTo(frame.bottom - 64));
+      }
       expect(t.takeException(), isNull);
     }
   });
@@ -98,7 +102,7 @@ void main() {
       final frame = tester.getRect(find.byType(PlaybackEmptyState));
       expect(
         tester.getRect(action).bottom,
-        lessThanOrEqualTo(frame.bottom - 56),
+        lessThanOrEqualTo(frame.bottom - 64),
       );
       expect(tester.getRect(action).height, greaterThanOrEqualTo(44));
       await tester.tap(action);
@@ -213,6 +217,122 @@ void main() {
     await tester.tap(reload);
     expect(retries, 1);
     expect(tester.takeException(), isNull);
+  });
+
+  for (final size in [
+    const Size(240, 134),
+    const Size(280, 158),
+    const Size(390, 219),
+    const Size(568, 320),
+    const Size(812, 285),
+  ]) {
+    testWidgets('recovery action pairs survive reload and scale at $size', (
+      t,
+    ) async {
+      final l10n = await AppLocalizations.delegate.load(const Locale('en'));
+      final calls = <String>[];
+      Widget stage({bool refreshing = false, bool failed = true}) => _app(
+        PlaybackEmptyState(
+          roomName: 'Cinema',
+          error: failed ? l10n.playbackConnectionFailed : null,
+          hasPlayback: true,
+          loading: !failed,
+          refreshing: refreshing,
+          onReload: () => calls.add('reload'),
+          recoveryAction: (
+            label: 'Switch to 480p',
+            onPressed: () => calls.add('quality'),
+          ),
+        ),
+        2.5,
+        size: size,
+      );
+      await t.pumpWidget(stage());
+      final retry = find.byKey(const Key('playback_retry_source'));
+      final quality = find.byKey(const Key('playback_recovery_quality'));
+      final frame = t.getRect(find.byType(PlaybackEmptyState));
+      for (final button in [retry, quality]) {
+        final rect = t.getRect(button.hitTestable());
+        expect(rect.height, greaterThanOrEqualTo(44));
+        expect(rect.width, greaterThanOrEqualTo(88));
+        expect(rect.bottom, lessThanOrEqualTo(frame.bottom - 64));
+        expect(rect.top, greaterThan(frame.top));
+      }
+      expect(
+        t.getRect(quality).left - t.getRect(retry).right,
+        greaterThanOrEqualTo(8),
+      );
+      if (size.height < 260) {
+        final line = find.textContaining('Could not connect');
+        expect(
+          t.getRect(line).bottom,
+          lessThanOrEqualTo(t.getRect(quality).top),
+        );
+      }
+      await t.tap(retry);
+      await t.pumpWidget(stage(refreshing: true));
+      expect(find.text(l10n.loading), findsOneWidget);
+      final pending = t.widget<RichText>(
+        find.descendant(
+          of: find.text(l10n.loading),
+          matching: find.byType(RichText),
+        ),
+      );
+      final color = pending.text.style!.color!;
+      expect(
+        1.05 / (color.computeLuminance() + .05),
+        greaterThanOrEqualTo(4.5),
+      );
+      expect(
+        t
+            .widget<TextButton>(
+              find.descendant(of: retry, matching: find.byType(TextButton)),
+            )
+            .enabled,
+        isFalse,
+      );
+      await t.tap(retry, warnIfMissed: false);
+      await t.tap(quality);
+      expect(calls, ['reload', 'quality']);
+      await t.pumpWidget(stage(failed: false));
+      expect(quality, findsNothing);
+      expect(retry, findsNothing);
+      expect(t.takeException(), isNull);
+    });
+  }
+
+  testWidgets('recovery action keeps its full target with enlarged labels', (
+    t,
+  ) async {
+    for (final size in [
+      const Size(280, 158),
+      const Size(320, 180),
+      const Size(568, 320),
+    ]) {
+      var calls = 0;
+      await t.pumpWidget(
+        _app(
+          PlaybackEmptyState(
+            roomName: 'Screening',
+            error: 'Offline',
+            loading: false,
+            hasPlayback: true,
+            onReload: () => calls++,
+          ),
+          2.5,
+          size: size,
+        ),
+      );
+      final retry = find.widgetWithIcon(TextButton, Icons.refresh_rounded);
+      final frame = t.getRect(find.byType(PlaybackEmptyState));
+      final rect = t.getRect(retry);
+      expect(rect.height, greaterThanOrEqualTo(44));
+      expect(rect.bottom, lessThanOrEqualTo(frame.bottom - 64));
+      await t.tapAt(rect.topCenter + const Offset(0, 2));
+      await t.pump();
+      expect(calls, 1);
+      expect(t.takeException(), isNull);
+    }
   });
 
   for (final scale in [1.0, 3.0]) {
