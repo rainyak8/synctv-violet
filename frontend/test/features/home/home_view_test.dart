@@ -671,6 +671,106 @@ void main() {
     expect(searches, ['']);
   });
 
+  void editQuery(WidgetTester tester, String text, {bool composing = false}) {
+    tester.testTextInput.updateEditingValue(
+      TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+        composing: composing
+            ? TextRange(start: 0, end: text.length)
+            : TextRange.empty,
+      ),
+    );
+  }
+
+  testWidgets('search waits for an unchanged IME commit and submits once', (
+    tester,
+  ) async {
+    final queries = <String>[];
+    await tester.pumpWidget(
+      HomeShowcaseApp(callbacks: homeShowcaseCallbacks(onSearch: queries.add)),
+    );
+    await tester.showKeyboard(find.byType(TextField));
+    editQuery(tester, '影片', composing: true);
+    await tester.pump(const Duration(milliseconds: 700));
+    expect(queries, isEmpty);
+    editQuery(tester, '影片');
+    await tester.pump(const Duration(milliseconds: 349));
+    expect(queries, isEmpty);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(queries, ['影片']);
+    editQuery(tester, 'violet', composing: true);
+    await tester.pump(const Duration(milliseconds: 500));
+    editQuery(tester, 'violet');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pump(const Duration(seconds: 1));
+    expect(queries, ['影片', 'violet']);
+  });
+
+  testWidgets(
+    'search cancels stale composition on edits and identity changes',
+    (tester) async {
+      final queries = <String>[];
+      final callbacks = homeShowcaseCallbacks(onSearch: queries.add);
+      await tester.pumpWidget(HomeShowcaseApp(callbacks: callbacks));
+      final field = find.byType(TextField);
+      await tester.showKeyboard(field);
+      final controller = tester.widget<TextField>(field).controller!;
+      editQuery(tester, 'pian', composing: true);
+      await tester.pump(const Duration(milliseconds: 600));
+      editQuery(tester, '片');
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(queries, ['片']);
+      editQuery(tester, 'draft', composing: true);
+      await tester.pump(const Duration(milliseconds: 500));
+      controller.text = 'restored';
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(queries, ['片']);
+      editQuery(tester, 'private', composing: true);
+      await tester.pump(const Duration(milliseconds: 650));
+      await tester.pumpWidget(
+        HomeShowcaseApp(state: signedOut(), callbacks: callbacks),
+      );
+      expect(tester.widget<TextField>(field).controller, same(controller));
+      controller.clearComposing();
+      await tester.pump(const Duration(seconds: 1));
+      expect(queries, ['片']);
+      await tester.showKeyboard(field);
+      editQuery(tester, 'next');
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(queries, ['片', 'next']);
+      editQuery(tester, 'stale');
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pumpWidget(HomeShowcaseApp(callbacks: callbacks));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(queries, ['片', 'next']);
+    },
+  );
+
+  testWidgets('search pauses when the IME resumes an existing edit', (
+    tester,
+  ) async {
+    final queries = <String>[];
+    await tester.pumpWidget(
+      HomeShowcaseApp(callbacks: homeShowcaseCallbacks(onSearch: queries.add)),
+    );
+    final field = find.byType(TextField);
+    await tester.showKeyboard(field);
+    editQuery(tester, 'film');
+    await tester.pump(const Duration(milliseconds: 250));
+    editQuery(tester, 'film', composing: true);
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(queries, isEmpty);
+    editQuery(tester, 'film');
+    await tester.pump(const Duration(milliseconds: 200));
+    tester.widget<TextField>(field).controller!.selection =
+        const TextSelection.collapsed(offset: 2);
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(queries, ['film']);
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(queries, ['film']);
+  });
+
   testWidgets('search debounces typing and submit cancels a pending request', (
     tester,
   ) async {

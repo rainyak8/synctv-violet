@@ -1587,6 +1587,7 @@ class _RoomSearch extends StatefulWidget {
 
 class _RoomSearchState extends State<_RoomSearch> {
   Timer? _searchDebounce;
+  String? _pendingQuery;
 
   HomeViewState get state => widget.state;
   HomeViewCallbacks get callbacks => widget.callbacks;
@@ -1597,32 +1598,52 @@ class _RoomSearchState extends State<_RoomSearch> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.searchController != searchController ||
         oldWidget.state.identity != state.identity) {
-      _searchDebounce?.cancel();
+      _cancelSearch(oldWidget.searchController);
     }
   }
 
   @override
   void dispose() {
-    _searchDebounce?.cancel();
+    _cancelSearch(searchController);
     super.dispose();
   }
 
-  void _submitSearch(String value) {
+  void _cancelSearch(TextEditingController controller) {
     _searchDebounce?.cancel();
+    if (_pendingQuery == null) return;
+    controller.removeListener(_onEditingChanged);
+    _pendingQuery = null;
+  }
+
+  void _submitSearch(String value) {
+    _cancelSearch(searchController);
     callbacks.search(value);
   }
 
   void _scheduleSearch(String value) {
-    _searchDebounce?.cancel();
     if (value.trim().isEmpty) {
       _submitSearch(value);
-    } else {
-      _searchDebounce = Timer(const Duration(milliseconds: 350), () {
-        if (searchController.text == value &&
-            searchController.value.composing.isCollapsed) {
-          _submitSearch(value);
-        }
-      });
+      return;
+    }
+    _cancelSearch(searchController);
+    _pendingQuery = value;
+    // An IME can commit the same text by clearing only its composing range.
+    // TextField.onChanged then stays silent. Observe just this pending edit.
+    searchController.addListener(_onEditingChanged);
+    _onEditingChanged();
+  }
+
+  void _onEditingChanged() {
+    final edit = searchController.value;
+    if (edit.text != _pendingQuery) {
+      _cancelSearch(searchController);
+    } else if (!edit.composing.isCollapsed) {
+      _searchDebounce?.cancel();
+    } else if (_searchDebounce?.isActive != true) {
+      _searchDebounce = Timer(
+        const Duration(milliseconds: 350),
+        () => _submitSearch(edit.text),
+      );
     }
   }
 
