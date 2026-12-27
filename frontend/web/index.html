@@ -62,7 +62,17 @@
       letter-spacing: -.03em;
     }
     #startup svg { width: .84em; fill: var(--brand); }
-    #startup p { margin: 0; max-width: 280px; text-align: center; line-height: 1.5; }
+    #startup-feedback {
+      position: absolute;
+      top: calc(50% + 48px);
+      width: min(340px, 100% - 48px);
+      padding-bottom: 24px;
+      text-align: center;
+      line-height: 1.5;
+    }
+    /* Keep Retry under the pointer as a status wraps or changes language. */
+    #startup-feedback [role="status"] { min-height: 3em; align-content: center; }
+    #startup p { margin: 0; text-wrap: balance; }
     #startup progress {
       width: min(160px, 60vw);
       height: 3px;
@@ -77,6 +87,8 @@
       to { background-position: 100% 0; }
     }
     #startup button {
+      margin-top: 12px;
+      min-width: 9em;
       min-height: 44px;
       padding: 8px 20px;
       border: 0;
@@ -87,16 +99,30 @@
       font-weight: 700;
       cursor: pointer;
     }
+    #startup:lang(zh) button { min-width: 6.5em; }
     #startup button:hover { opacity: .86; }
     #startup button:focus-visible { outline: 2px solid var(--brand); outline-offset: 4px; }
     #startup [hidden] { display: none; }
+    @media (max-height: 460px) {
+      #startup { gap: 14px; justify-content: flex-start; padding-block: 16px; }
+      #startup > * { flex-shrink: 0; }
+      #startup h1 { margin-top: auto; }
+      #startup-feedback {
+        position: static;
+        width: 100%;
+        min-height: calc(3em + 56px);
+        max-width: 340px;
+        margin-bottom: auto;
+        padding-bottom: 0;
+      }
+    }
     @media (prefers-reduced-motion: reduce) {
       #startup progress { animation: none; background-position: center; }
     }
   </style>
 </head>
 <body>
-  <div id="startup" role="status" aria-live="polite">
+  <div id="startup">
     <h1 aria-label="Violet">
       <svg viewBox="0 0 40 36" aria-hidden="true">
         <path d="M0 0H11L24 36H13Z M29 0H40L26 36L20.5 20.75Z"/>
@@ -104,8 +130,12 @@
       iolet
     </h1>
     <progress aria-label="Loading"></progress>
-    <p id="startup-error" hidden></p>
-    <button id="startup-retry" type="button" hidden>Retry</button>
+    <div id="startup-feedback">
+      <div role="status" aria-live="polite">
+        <p id="startup-error" hidden></p>
+      </div>
+      <button id="startup-retry" type="button" hidden>Retry</button>
+    </div>
   </div>
   <!-- Register recovery before fetching the Flutter bootstrap script. -->
   <script src="startup.js"></script>

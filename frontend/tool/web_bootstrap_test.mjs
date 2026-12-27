@@ -15,6 +15,9 @@ function boot({
   visualViewport = new EventTarget(),
   firstFrame = true,
   language = 'en',
+  storedLocale = null,
+  online = true,
+  fetch = async () => ({ status: 200 }),
   storedTheme = null,
   prefersLight = false,
   load = () => Promise.resolve(),
@@ -26,9 +29,17 @@ function boot({
   const frames = [];
   const errors = [];
   let reloads = 0;
-  const progress = { hidden: false };
+  const progress = { hidden: false, setAttribute(name, value) { this[name] = value; } };
   const message = { hidden: true, textContent: '' };
   const retry = Object.assign(new EventTarget(), { hidden: true, textContent: '' });
+  const timers = new Map();
+  let now = 0;
+  function advance(ms) {
+    now += ms;
+    for (const [callback, deadline] of timers) {
+      if (deadline <= now && timers.delete(callback)) callback();
+    }
+  }
   const startup = {
     isConnected: true,
     remove() { this.isConnected = false; },
@@ -45,6 +56,7 @@ function boot({
     localStorage: {
       getItem(key) {
         if (storedTheme instanceof Error) throw storedTheme;
+        if (key === 'flutter.synctv.locale') return storedLocale;
         return key === 'flutter.synctv.theme_mode' ? storedTheme : null;
       },
     },
@@ -60,7 +72,10 @@ function boot({
   const context = {
     window,
     document: { documentElement: root, getElementById: (id) => elements[id], baseURI: 'https://example.com/app/' },
-    navigator: { language },
+    fetch, AbortController,
+    navigator: { language, onLine: online },
+    setTimeout(callback, ms) { timers.set(callback, now + ms); return callback; },
+    clearTimeout(callback) { timers.delete(callback); },
     location: { reload: () => reloads++ },
     _flutter: { loader: { load } },
     HTMLScriptElement, URL, Event, CustomEvent,
@@ -78,6 +93,11 @@ function boot({
   }
   return {
     window, queries, frames, errors, progress, message, retry, startup, resourceError, root, themeColor,
+    advance, timers,
+    network(value) {
+      context.navigator.onLine = value;
+      window.dispatchEvent(new Event(value ? 'online' : 'offline'));
+    },
     get reloads() { return reloads; },
   };
 }
@@ -97,6 +117,169 @@ test('loading colors honor the saved Flutter mode and default to dark', () => {
     assert.equal(app.themeColor.content, light ? '#F6F6F6' : '#0A0A0A');
     app.resourceError('flutter_bootstrap.js');
     assert.equal(app.retry.hidden, false);
+  }
+});
+
+test('slow loading remains pending until Flutter paints or the user chooses to reload', () => {
+  const app = boot({ firstFrame: false });
+  app.advance(2999);
+  assert.equal(app.message.hidden, true);
+  app.advance(1);
+  assert.match(app.message.textContent, /loading/i);
+  assert.equal(app.message.hidden, false);
+  assert.equal(app.retry.hidden, true);
+  app.advance(16999);
+  assert.equal(app.retry.hidden, true);
+  app.advance(1);
+  assert.match(app.message.textContent, /waiting/i);
+  assert.equal(app.retry.hidden, false);
+  assert.equal(app.retry.textContent, 'Reload page');
+  app.advance(90000);
+  assert.equal(app.errors.length, 0);
+  assert.equal(app.reloads, 0);
+  assert.equal(app.progress.hidden, false);
+  app.retry.dispatchEvent(new Event('click'));
+  assert.equal(app.reloads, 1);
+});
+
+test('stored locale controls the loading status and the recovery action', () => {
+  for (const [language, storedLocale, zh] of [
+    ['en', '"simplifiedChinese"', true], ['zh-CN', '"english"', false],
+    ['zh-TW', '"system"', true], ['en', 'invalid', false], ['zh-CN', 'invalid', true],
+  ]) {
+    const app = boot({ firstFrame: false, language, storedLocale, storedTheme: '"light"' });
+    assert.equal(app.startup.lang, zh ? 'zh-CN' : 'en');
+    assert.equal(app.progress['aria-label'], zh ? '正在加载' : 'Loading');
+    assert.equal(app.root.dataset.theme, 'light');
+    app.advance(20000);
+    assert.equal(app.retry.textContent, zh ? '重新加载' : 'Reload page');
+    app.resourceError('main.dart.js');
+    assert.equal(app.retry.textContent, zh ? '重试' : 'Retry');
+    assert.equal(app.progress.hidden, true);
+  }
+});
+
+test('an offline hint cannot prevent reloading even when the server rejects HEAD', async () => {
+  const requests = [];
+  const app = boot({
+    firstFrame: false, online: false,
+    fetch: async (url, opts) => {
+      requests.push({ url: String(url), ...opts });
+      return { status: 405, ok: false };
+    },
+  });
+  assert.match(app.message.textContent, /offline/i);
+  assert.equal(app.retry.hidden, false);
+  app.advance(24000);
+  assert.match(app.message.textContent, /offline/i);
+  assert.equal(app.reloads, 0);
+  assert.equal(requests.length, 0);
+  app.retry.dispatchEvent(new Event('click'));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(requests.length, 1);
+  const [request] = requests;
+  assert.equal(request.url, 'https://example.com/app/');
+  assert.equal(request.method, 'HEAD');
+  assert.equal(request.cache, 'no-store');
+  assert.equal(request.credentials, 'omit');
+  assert.equal(request.mode, 'same-origin');
+  assert.equal(request.referrerPolicy, 'no-referrer');
+  assert.equal(request.redirect, 'manual');
+  assert.equal(app.reloads, 1);
+});
+
+test('a failed offline retry keeps the same page and allows another attempt', async () => {
+  let attempts = 0;
+  const app = boot({
+    firstFrame: false, online: false,
+    fetch: async () => {
+      if (++attempts === 1) throw Error('Network unreachable');
+      return { status: 200 };
+    },
+  });
+  app.retry.dispatchEvent(new Event('click'));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(app.reloads, 0);
+  assert.equal(app.retry.hidden, false);
+  assert.match(app.message.textContent, /try again/i);
+  app.retry.dispatchEvent(new Event('click'));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(attempts, 2);
+  assert.equal(app.reloads, 1);
+});
+
+for (const reason of ['timeout', 'reconnect', 'first frame']) {
+  test(`a pending offline retry cannot navigate after ${reason}`, async () => {
+    const requests = [];
+    const app = boot({
+      firstFrame: false, online: false,
+      fetch: (_, { signal }) => new Promise((resolve) => requests.push({ signal, resolve })),
+    });
+    app.retry.dispatchEvent(new Event('click'));
+    app.retry.dispatchEvent(new Event('click'));
+    assert.equal(requests.length, 1);
+    const [pending] = requests;
+    assert.match(app.message.textContent, /checking/i);
+    assert.equal(pending.signal.aborted, false);
+    if (reason === 'timeout') app.advance(4000);
+    if (reason === 'reconnect') app.network(true);
+    if (reason === 'first frame') app.window.dispatchEvent(new Event('flutter-first-frame'));
+    assert.equal(pending.signal.aborted, true);
+    pending.resolve({ status: 200 });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(app.reloads, 0);
+    if (reason === 'first frame') {
+      assert.equal(app.timers.size, 0);
+    } else {
+      assert.equal(app.retry.hidden, false);
+      app.retry.dispatchEvent(new Event('click'));
+      if (reason === 'timeout') assert.equal(requests.length, 2);
+      if (reason === 'reconnect') {
+        assert.equal(requests.length, 1);
+        assert.equal(app.reloads, 1);
+      }
+    }
+  });
+}
+
+test('network changes do not discard the current page or invent success', () => {
+  const app = boot({ firstFrame: false });
+  app.network(false);
+  app.advance(24000);
+  app.network(true);
+  assert.match(app.message.textContent, /waiting/i);
+  assert.equal(app.progress.hidden, false);
+  assert.equal(app.reloads, 0);
+  app.retry.dispatchEvent(new Event('click'));
+  assert.equal(app.reloads, 1);
+});
+
+test('a real error during offline loading stays failed after reconnecting', () => {
+  const app = boot({ firstFrame: false });
+  app.network(false);
+  app.resourceError('flutter_bootstrap.js');
+  assert.equal(app.progress.hidden, true);
+  assert.match(app.message.textContent, /offline/i);
+  app.network(true);
+  app.advance(60000);
+  assert.equal(app.message.textContent, 'Unable to load Violet.');
+  assert.equal(app.retry.textContent, 'Retry');
+  assert.equal(app.progress.hidden, true);
+  assert.equal(app.reloads, 0);
+});
+
+test('first frame releases pending recovery and ignores stale events', () => {
+  for (const delay of [0, 3500, 22000]) {
+    const app = boot({ firstFrame: false });
+    app.advance(delay);
+    app.window.dispatchEvent(new Event('flutter-first-frame'));
+    const { textContent } = app.message;
+    app.advance(60000);
+    app.network(false);
+    app.retry.dispatchEvent(new Event('click'));
+    assert.equal(app.reloads, 0);
+    assert.equal(app.timers.size, 0);
+    assert.equal(app.message.textContent, textContent);
   }
 });
 
