@@ -533,8 +533,16 @@
         // clock request can get through. Stable high RTT is not a queue.
         if (prior?.previousEnd && prior.firstPacket - prior.began >= Math.max(500, 1.5 * prior.bestStart) &&
             prior.firstPacket - prior.previousEnd <= 90 && i - prior.first > 16) return;
-        if (prior && (i - prior.first) * (performance.now() - prior.firstPacket) >
-            5000 * (prior.first - prior.start)) return;
+        if (prior) {
+          const elapsed = performance.now() - prior.firstPacket;
+          const received = prior.first - prior.start;
+          if ((i - prior.first) * elapsed > 5000 * received) return;
+          // A paused decoder can cancel and reopen a slow range when the
+          // next one competes for bandwidth. Below 2 MiB/s overlap only
+          // the final 384 KiB. Exclude header latency from the estimate.
+          if (this.video.paused && this.video.seeking && i - prior.first > 12 &&
+              received * BLOCK * 1000 < 2 * MiB * elapsed) return;
+        }
       }
       const first = i++;
       const width = runway >= 4 && this.rate > MiB ? 64 : 32;

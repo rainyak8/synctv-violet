@@ -1091,29 +1091,34 @@ test('expiry takes priority over a transport cooldown', async t => {
 });
 
 test('a paused HTTP/2 seek can overlap the next range until the target is buffered', async t => {
-  for (const phase of ['seeking', 'paused', 'no-metadata', 'buffered', 'revoked']) {
+  for (const phase of ['seeking', 'fast', 'playing', 'paused', 'no-metadata', 'buffered', 'revoked']) {
     const state = {
-      ...video, paused: true, seeking: phase !== 'paused',
+      ...video, paused: phase !== 'playing', seeking: phase !== 'paused',
       readyState: phase === 'no-metadata' ? 0 : 1,
       buffered: phase === 'buffered' ? {length: 1, start: () => 0, end: () => 30} : video.buffered,
     };
-    let stream, blocks = 0, requested;
+    let stream, blocks = 0, requested, now = 1;
     const failures = [];
     const {open, read, requests} = setup(t, (row, n, signal) => {
       if (n === 1) return indexResponse(row);
       if (n === 2) {
-        stream = steppedInput(row.body, signal, () => { blocks++; });
+        stream = steppedInput(row.body, signal, () => {
+          blocks++;
+          now += phase === 'fast' ? 10 : 24;
+        });
         row.body = stream.body;
       }
       if (n === 3) {
         requested = blocks;
         if (phase === 'revoked') row.status = 403;
       }
-    }, {index: true, video: state, clock: timings(), advance: () => stream?.advance()});
+    }, {index: true, video: state, clock: {...timings(), now: () => now}, advance: () => stream?.advance()});
     const session = await open(signed, 'mp4', undefined, {onFailure: x => failures.push(x)});
     const result = await read(session, 'bytes=' + 42 * block + '-');
-    const seeking = phase === 'seeking' || phase === 'revoked';
-    assert(seeking ? requested >= 6 && requested < 30 : requested === 30, phase + ':' + requested);
+    // The first window spans 30 blocks. Keep 24 blocks of overlap for
+    // playback and fast transfers, 12 for a slower paused seek.
+    const overlap = {fast: 24, playing: 24, seeking: 12, revoked: 12};
+    assert.equal(30 - requested, overlap[phase] ?? 0, phase);
     assert(session.stats().peak <= 2);
     if (phase === 'revoked') {
       assert.equal(result.end, 'error');
