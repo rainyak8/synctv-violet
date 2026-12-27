@@ -71,6 +71,72 @@ bool shouldDeferPlaybackDrift({
   );
 }
 
+/// After a sustained stall, check the next few buffer updates without
+/// waiting for a periodic sample. A new stall starts a separate interval.
+class BufferedStallRecovery {
+  Duration? _start;
+  Duration? _resumed;
+  Duration? _resumePosition;
+
+  bool get pending => _start != null;
+
+  void cancel() {
+    _start = null;
+    _resumed = null;
+    _resumePosition = null;
+  }
+
+  bool observe({
+    required bool buffering,
+    required Duration now,
+    required Duration position,
+  }) {
+    if (buffering) {
+      if (_resumed != null) cancel();
+      _start ??= now;
+      return false;
+    }
+    final start = _start;
+    if (start == null) return false;
+    final resumed = _resumed ??= now;
+    final elapsed = now - resumed;
+    final advanced = position - (_resumePosition ??= position);
+    if (resumed - start < const Duration(milliseconds: 350) ||
+        elapsed >= const Duration(seconds: 2) ||
+        advanced.isNegative ||
+        advanced > elapsed * 4 + const Duration(milliseconds: 500)) {
+      cancel();
+      return false;
+    }
+    // Chrome may still report a large buffered range during starvation.
+    // Wait for the media clock to move past the first ready sample.
+    return elapsed >= const Duration(milliseconds: 150) &&
+        advanced >= const Duration(milliseconds: 100);
+  }
+
+  // A lagging polled clock alone is not evidence of a stall. Check the
+  // real player clock again before seeking, including the buffer boundary.
+  static bool canCatchUp({
+    required PlaybackSyncTarget target,
+    required Duration position,
+    required double playbackRate,
+    required PlaybackModeConfig config,
+    required Iterable<(Duration, Duration)> buffered,
+  }) {
+    if (config.freeModeEnabled ||
+        target.isAtEnd ||
+        playbackRate <= 0 ||
+        target.positionSeconds - position.inMilliseconds / 1000 <=
+            config.autoSeekDriftThresholdSeconds) {
+      return false;
+    }
+    final through = (target.positionSeconds + playbackRate) * 1000;
+    return buffered.any(
+      (r) => r.$1 <= position && r.$2.inMilliseconds >= through,
+    );
+  }
+}
+
 /// A periodic snapshot can arrive between Safari's seeking and seeked events.
 /// Do not let it overwrite the gesture or WebKit's transient pause.
 bool canDriveRoomPlayer({

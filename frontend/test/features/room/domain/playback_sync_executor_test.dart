@@ -117,6 +117,117 @@ void main() {
     });
   }
 
+  group('buffered stall recovery', () {
+    final recovery = BufferedStallRecovery();
+    setUp(recovery.cancel);
+    bool sample(int ms, {bool buffering = false, int? position}) =>
+        recovery.observe(
+          buffering: buffering,
+          now: Duration(milliseconds: ms),
+          position: Duration(milliseconds: position ?? ms),
+        );
+    test('short waits and replayed ready events cannot arm recovery', () {
+      expect(sample(0), isFalse);
+      expect(sample(100, buffering: true), isFalse);
+      expect(sample(449), isFalse);
+      expect(sample(5000), isFalse);
+      expect(recovery.pending, isFalse);
+    });
+    test('the first wait starts the clock and recovery expires even on repeated updates', () {
+      expect(sample(100, buffering: true), isFalse);
+      expect(sample(430, buffering: true), isFalse);
+      expect(sample(450), isFalse);
+      expect(sample(599), isFalse);
+      expect(sample(600), isTrue);
+      expect(sample(2449), isTrue);
+      expect(sample(2450), isFalse);
+      expect(recovery.pending, isFalse);
+    });
+    test('a new wait or a superseding command drops the old opportunity', () {
+      sample(0, buffering: true);
+      expect(sample(750), isFalse);
+      sample(800, buffering: true);
+      expect(sample(825), isFalse);
+      sample(900, buffering: true);
+      expect(sample(1600), isFalse);
+      expect(sample(1750), isTrue);
+      recovery.cancel();
+      expect(sample(1800), isFalse);
+    });
+    test('a ready event and frozen clock cannot trigger a seek', () {
+      sample(0, buffering: true);
+      expect(sample(700), isFalse);
+      expect(sample(1800, position: 700), isFalse);
+      expect(sample(2050, position: 799), isFalse);
+      expect(sample(2300, position: 800), isTrue);
+    });
+    test('a discontinuous clock cancels recovery', () {
+      for (final next in [690, 30000]) {
+        sample(0, buffering: true);
+        expect(sample(700), isFalse);
+        expect(sample(900, position: next), isFalse);
+        expect(recovery.pending, isFalse);
+      }
+    });
+    bool catchUp({
+      int current = 8700,
+      int start = 8000,
+      int end = 11500,
+      bool atEnd = false,
+      double speed = 1.5,
+      PlaybackModeConfig config = PlaybackModeConfig.defaults,
+    }) => BufferedStallRecovery.canCatchUp(
+      position: Duration(milliseconds: current),
+      target: PlaybackSyncTarget(positionSeconds: 10, isAtEnd: atEnd),
+      playbackRate: speed,
+      config: config,
+      buffered: [(Duration(milliseconds: start), Duration(milliseconds: end))],
+    );
+    test(
+      'obey the automatic threshold on both the poll and the browser clock',
+      () {
+        expect(catchUp(), isTrue);
+        expect(catchUp(current: 8801), isFalse);
+        expect(catchUp(current: 10500), isFalse);
+        expect(catchUp(atEnd: true), isFalse);
+        expect(
+          catchUp(config: const PlaybackModeConfig(freeModeEnabled: true)),
+          isFalse,
+        );
+        expect(
+          catchUp(
+            config: const PlaybackModeConfig(
+              autoSeekDriftThresholdSeconds: 1.5,
+            ),
+          ),
+          isFalse,
+        );
+      },
+    );
+    test(
+      'require one uninterrupted second after the room target at its rate',
+      () {
+        expect(catchUp(end: 11499), isFalse);
+        expect(catchUp(start: 8701), isFalse);
+        expect(catchUp(speed: 0), isFalse);
+        expect(catchUp(end: 11000, speed: 1), isTrue);
+        expect(
+          BufferedStallRecovery.canCatchUp(
+            position: const Duration(milliseconds: 8700),
+            target: const PlaybackSyncTarget(positionSeconds: 10),
+            playbackRate: 1,
+            config: PlaybackModeConfig.defaults,
+            buffered: const [
+              (Duration(seconds: 8), Duration(seconds: 9)),
+              (Duration(seconds: 9), Duration(seconds: 12)),
+            ],
+          ),
+          isFalse,
+        );
+      },
+    );
+  });
+
   group('playing seek completion', () {
     final before = status(currentTime: 1).copyWith(version: 5);
     final after = status().copyWith(version: 6, clientOperationId: 'seek');

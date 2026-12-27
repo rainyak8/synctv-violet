@@ -511,6 +511,8 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
   int _playbackSyncGeneration = 0;
   final _sincePlaybackSeek = Stopwatch();
   final _seekAlignment = BufferedSeekAlignment();
+  final _stallRecovery = BufferedStallRecovery();
+  final _stallClock = Stopwatch()..start();
   Object? _pendingUserSeek;
   int _committedUserSeeks = 0;
   final PlaybackOperationTracker<SyncTvPlaybackStatus>
@@ -2312,6 +2314,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
   }
 
   void _recordPlaybackSeek() {
+    _stallRecovery.cancel();
     _sincePlaybackSeek
       ..reset()
       ..start();
@@ -2338,6 +2341,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
 
   void _invalidatePlaybackSync() {
     _seekAlignment.cancel();
+    _stallRecovery.cancel();
     _playbackSyncGeneration++;
     _syncReleaseTimer?.cancel();
     _syncReleaseTimer = null;
@@ -2349,6 +2353,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     bool forceSeek = false,
     bool alignOnOpen = false,
     bool finishPlayingSeek = false,
+    bool afterStall = false,
     bool newRoomCommand = false,
     Duration? localResume,
   }) async {
@@ -2406,9 +2411,9 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
             );
       Duration? openedAt;
       var alreadyAligned = false;
-      if (finishPlayingSeek) {
+      if (finishPlayingSeek || afterStall) {
         // The polled value can lag the browser by an entire tick. Only
-        // complete the original seek if the browser itself is still behind.
+        // correct the position if the browser itself is still behind.
         try {
           openedAt = await controller.position;
         } catch (_) {
@@ -2423,6 +2428,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
                 openedAt.inMilliseconds / 1000) {
           return;
         }
+        if (afterStall && !_canCatchUp(status, controller, openedAt)) return;
       }
       if (kIsWeb &&
           alignOnOpen &&
@@ -2472,7 +2478,11 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
         userSeeksAtPositioning = _committedUserSeeks;
         _recordPlaybackSeek();
         final automatic =
-            !forceSeek && !alignOnOpen && !finishPlayingSeek && !newRoomCommand;
+            !forceSeek &&
+            !alignOnOpen &&
+            !finishPlayingSeek &&
+            !newRoomCommand &&
+            !afterStall;
         if (kIsWeb && automatic && controller.value.isPlaying) {
           _seekAlignment.observeAutomaticSeek(
             position: controller.value.position,
@@ -2537,6 +2547,49 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       duration: controller.value.duration,
       now: SyncedClock.now(),
     );
+  }
+
+  bool _canCatchUp(
+    SyncTvPlaybackStatus status,
+    VideoPlayerController controller,
+    Duration position,
+  ) => BufferedStallRecovery.canCatchUp(
+    target: _playbackSyncTarget(status, controller),
+    position: position,
+    playbackRate: status.playbackRate,
+    config: _playbackModeConfig,
+    buffered: controller.value.buffered.map((r) => (r.start, r.end)),
+  );
+
+  void _observePlaybackStall(VideoPlayerController controller) {
+    final value = controller.value;
+    if (!value.isBuffering && !_stallRecovery.pending) return;
+    final status = _currentStatus;
+    if (_isSyncing ||
+        _pendingUserSeek != null ||
+        _awaitingRoomClock ||
+        _pausedBySystem ||
+        _playbackModeConfig.freeModeEnabled ||
+        controller.nativeFullscreenInteractionPending ||
+        !value.isPlaying ||
+        status == null ||
+        !status.isPlaying ||
+        status.entry?.live != false ||
+        !_videoPlaybackHasProgress ||
+        (_sincePlaybackSeek.isRunning &&
+            _sincePlaybackSeek.elapsed < const Duration(milliseconds: 2600))) {
+      _stallRecovery.cancel();
+      return;
+    }
+    if (_stallRecovery.observe(
+          buffering: value.isBuffering,
+          now: _stallClock.elapsed,
+          position: value.position,
+        ) &&
+        _canCatchUp(status, controller, value.position)) {
+      _stallRecovery.cancel();
+      unawaited(_performSync(status, afterStall: true));
+    }
   }
 
   void _retryAutomaticPlaybackSync() {
@@ -3009,6 +3062,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     if (_usingBaiduDirect && value.isPlaying && !value.isBuffering) {
       _directSession.observePosition(value.position);
     }
+    if (kIsWeb) _observePlaybackStall(controller);
     if (_isSyncing) return;
 
     final position = _boundedPlaybackTime(
@@ -3098,6 +3152,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
   }
 
   UserSeekSession _beginUserSeek() {
+    _stallRecovery.cancel();
     final token = _pendingUserSeek = Object();
     final controller = _videoPlayerController;
     final sourceCurrent = _playbackSourceGuard;
@@ -3343,8 +3398,13 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
         previousStatus != null &&
         (!previousStatus.hasSamePlaybackSource(status) || generationChanged);
     if (sourceChanged || recoveredRoomClock || !status.isPlaying) {
+      _stallRecovery.cancel();
       _seekAlignment.cancel();
     } else if (kIsWeb && (hasRoomClock || skipPlayerSync)) {
+      if (_stallRecovery.pending &&
+          roomPlaybackCommandChanged(previous: previousStatus, next: status)) {
+        _stallRecovery.cancel();
+      }
       _seekAlignment.observe(
         previous: previousStatus,
         next: status,
@@ -3960,6 +4020,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       _videoPlayerController = newController;
       _sincePlaybackSeek.stop();
       _seekAlignment.cancel();
+      _stallRecovery.cancel();
       if (usingDirect) {
         _directSession.beginPlayback(mkv: isMkvPlaybackUrl(url));
       }
