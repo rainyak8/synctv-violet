@@ -3,7 +3,6 @@ import 'dart:io';
 final _projectRoot = Directory.current.absolute;
 
 const _generatedRoot = 'lib/src/generated/';
-const _packagePrefix = 'package:synctv_app/';
 
 int checkArchitecture([List<String> args = const <String>[]]) {
   final sourceRoot = Directory(args.isEmpty ? 'lib' : args.single);
@@ -203,11 +202,13 @@ bool _startsWithAny(String value, List<String> prefixes) {
 }
 
 String _relativePath(String path) {
-  final absolute = File(path).absolute.path;
+  final absolute = File(path).absolute.uri.normalizePath().toFilePath();
   final root = _projectRoot.path;
-  return absolute.startsWith('$root${Platform.pathSeparator}')
+  final relative = absolute.startsWith('$root${Platform.pathSeparator}')
       ? absolute.substring(root.length + 1)
       : path;
+  // Rule prefixes and package imports use forward slashes on every platform.
+  return relative.replaceAll(Platform.pathSeparator, '/');
 }
 
 class _Violation {
