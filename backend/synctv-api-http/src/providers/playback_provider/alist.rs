@@ -98,6 +98,7 @@ impl PlaybackProviderHttpResponse for AlistThumbnailResponse {
             ("urlIndex" = u32, Path),
             ("X-Violet-Direct" = Option<String>, Header, description = "Set to 1 with Range bytes=0-0 to request a temporary browser playback URL"),
             ("X-Violet-Index" = Option<String>, Header, description = "Set to gzip or gzip-delta4 with Range bytes=0- to accept an MP4 prefix as application/gzip with X-Violet-Index-Range, X-Violet-Index-Validator, X-Violet-Index-Stamp and, when present on the source, X-Violet-Index-Last-Modified"),
+            ("X-Violet-Index-Blocks" = Option<String>, Header, description = "With gzip-delta4, refs-v1 also accepts delta4-refs-v1 blocks that refer to earlier bytes of the same prefix. Check X-Violet-Index-Filter before decoding."),
             ("X-Violet-Still" = Option<String>, Header, description = "With account bearer auth and Range bytes=0-0, use 1/check for member cards or public/public-check for discovery cards. Match X-Violet-Frame on successful revalidation."),
             ("X-Violet-Target" = Option<String>, Header, description = "Current targetHash, required only for a dynamic AList still"),
             ("Range" = Option<String>, Header),
@@ -192,9 +193,14 @@ fn streaming_window(headers: &HeaderMap, req: &GetAlistFileStreamRequest) -> boo
     if req.head
         || req.mode_name != "direct"
         || req.url_index != 0
-        || ["x-violet-direct", "x-violet-still", "x-violet-index"]
-            .iter()
-            .any(|&name| headers.contains_key(name))
+        || [
+            "x-violet-direct",
+            "x-violet-still",
+            "x-violet-index",
+            "x-violet-index-blocks",
+        ]
+        .iter()
+        .any(|&name| headers.contains_key(name))
         || !headers.get_all("x-violet-window").iter().eq(["stream"])
         || !headers.get_all(header::RANGE).iter().eq([range])
     {
@@ -219,6 +225,10 @@ fn vary_direct(mut response: Response) -> Response {
     response
         .headers_mut()
         .append(header::VARY, HeaderValue::from_static("X-Violet-Index"));
+    response.headers_mut().append(
+        header::VARY,
+        HeaderValue::from_static("X-Violet-Index-Blocks"),
+    );
     response
         .headers_mut()
         .append(header::VARY, HeaderValue::from_static("X-Violet-Window"));
@@ -678,6 +688,7 @@ mod tests {
             "range",
             "x-violet-window",
             "x-violet-index",
+            "x-violet-index-blocks",
             "x-violet-still",
             "x-violet-direct",
         ] {
