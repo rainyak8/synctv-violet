@@ -3298,6 +3298,9 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       }
     } else {
       final controller = _videoPlayerController;
+      final pausing = kIsWeb && hasRoomClock && !status.isPlaying
+          ? controller?.value
+          : null;
       final roomSeek =
           controller != null &&
           shouldFollowRoomSeek(
@@ -3306,6 +3309,11 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
             config: _playbackModeConfig,
             deferDriftSeek: _deferDriftSeek(status, controller),
             recoveredRoomClock: recoveredRoomClock,
+            playingPosition:
+                pausing != null && pausing.isPlaying && !pausing.isBuffering
+                ? pausing.position
+                : null,
+            buffered: pausing?.buffered.map((r) => (r.start, r.end)) ?? const [],
             nativeInteractionPending:
                 controller.nativeFullscreenInteractionPending,
           );

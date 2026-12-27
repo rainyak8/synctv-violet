@@ -126,6 +126,8 @@ bool shouldFollowRoomSeek({
   required bool deferDriftSeek,
   required bool nativeInteractionPending,
   bool recoveredRoomClock = false,
+  Duration? playingPosition,
+  Iterable<(Duration, Duration)> buffered = const [],
 }) {
   if (config.freeModeEnabled) return false;
   // An offline viewer may have missed a pause or a short scrub. Reconcile
@@ -133,6 +135,26 @@ bool shouldFollowRoomSeek({
   // position itself did not change during the outage.
   if (recoveredRoomClock && !next.isPlaying && !nativeInteractionPending) {
     return true;
+  }
+  // A pause can leave two decoders on different frames even when the
+  // room clock advanced normally. Use the manual tolerance once, only
+  // when both positions are in one continuous buffered range.
+  if (playingPosition != null &&
+      !nativeInteractionPending &&
+      previous?.isPlaying == true &&
+      !next.isPlaying &&
+      next.entry?.live == false &&
+      roomPlaybackCommandChanged(previous: previous, next: next)) {
+    final target = next.currentTime * Duration.millisecondsPerSecond;
+    if (buffered.any(
+      (range) =>
+          range.$1 <= playingPosition &&
+          playingPosition < range.$2 &&
+          range.$1.inMilliseconds <= target &&
+          target < range.$2.inMilliseconds,
+    )) {
+      return true;
+    }
   }
   // Pause and scrub can be coalesced into one update before it arrives.
   return (deferDriftSeek || nativeInteractionPending || !next.isPlaying) &&

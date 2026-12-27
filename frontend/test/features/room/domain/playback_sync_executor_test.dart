@@ -446,6 +446,72 @@ void main() {
     }
   });
 
+  group('remote pause on a continuous buffer', () {
+    final playing = status(
+      currentTime: 1442.338,
+      playbackRate: 1.5,
+    ).copyWith(generatedAtMillis: 16784, version: 210);
+    final pause = playing.copyWith(
+      isPlaying: false,
+      currentTime: 1489.358,
+      generatedAtMillis: 48135,
+      version: 211,
+    );
+    const start = Duration(seconds: 1420);
+    const end = Duration(seconds: 1493);
+    const ranges = [(start, end)];
+    const lagging = Duration(milliseconds: 1488683);
+
+    bool follow({
+      SyncTvPlaybackStatus? previous,
+      SyncTvPlaybackStatus? next,
+      Duration? position = lagging,
+      List<(Duration, Duration)> buffered = ranges,
+      bool free = false,
+      bool gesture = false,
+    }) => shouldFollowRoomSeek(
+      previous: previous ?? playing,
+      next: next ?? pause,
+      config: PlaybackModeConfig(freeModeEnabled: free),
+      deferDriftSeek: false,
+      nativeInteractionPending: gesture,
+      playingPosition: position,
+      buffered: buffered,
+    );
+
+    test('one correction after a rate change, none on replay', () async {
+      for (final position in [const Duration(milliseconds: 1489175), lagging]) {
+        final player = _FakeSyncPlayer(
+          duration: const Duration(hours: 1),
+          position: position,
+          playbackSpeed: 1.5,
+          isPlaying: true,
+        );
+        await run(player, pause, forceSeek: follow(position: position));
+        await run(player, pause, forceSeek: follow(previous: pause));
+        expect(player.ops, ['pause', if (position == lagging) 'seek:1489358']);
+      }
+    });
+
+    test('no added seeks across gaps, cold media or native gestures', () {
+      const gap = Duration(seconds: 1489);
+      expect(follow(buffered: []), isFalse);
+      expect(follow(buffered: [(start, gap), (gap, end)]), isFalse);
+      expect(
+        follow(buffered: [(start, const Duration(milliseconds: 1489358))]),
+        isFalse,
+      );
+      expect(follow(position: null), isFalse);
+      expect(follow(gesture: true), isFalse);
+      expect(follow(free: true), isFalse);
+      expect(follow(previous: pause), isFalse);
+      expect(follow(next: pause.copyWith(version: 210)), isFalse);
+      expect(follow(next: pause.copyWith(isPlaying: true)), isFalse);
+      expect(follow(next: pause.copyWith(playingMediaId: 'other')), isFalse);
+      expect(follow(), isTrue);
+    });
+  });
+
   test('clock progress and rate changes are not remote seeks', () {
     final previous = status(
       currentTime: 20,
