@@ -123,12 +123,9 @@ Future<String?> parseInviteOrShowError({
       );
     }
     return null;
-  } catch (error) {
+  } catch (_) {
     if (context.mounted) {
-      AppNotifications.showError(
-        context,
-        context.l10n.processInviteFailed('$error'),
-      );
+      AppNotifications.showError(context, context.l10n.openInviteServerFailed);
     }
     return null;
   }

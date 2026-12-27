@@ -11,6 +11,7 @@ import 'package:synctv_app/core/presentation/dependency_scope.dart';
 import 'package:synctv_app/theme/app_colors.dart';
 import 'package:synctv_app/core/network/resource_url_resolver.dart';
 import 'package:synctv_app/features/account/application/account_gateway.dart';
+import 'package:synctv_app/features/room_invite/presentation/room_entry_error.dart';
 import 'package:synctv_app/contracts/account_models.dart';
 import 'package:synctv_app/contracts/public_models.dart';
 import 'package:synctv_app/contracts/synctv_models.dart';
@@ -1543,7 +1544,7 @@ class _AccountCenterPageBase extends State<AccountCenterPage> {
       if (mounted) await _refreshRoomMembership();
     } catch (e) {
       if (mounted) {
-        AppNotifications.showError(context, context.l10n.openRoomFailed('$e'));
+        AppNotifications.showError(context, roomEntryError(context.l10n, e));
       }
     }
   }

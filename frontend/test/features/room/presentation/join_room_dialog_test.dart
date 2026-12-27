@@ -140,9 +140,11 @@ void main() {
         activeSubmit('ignored');
         await tester.pump();
         expect(calls, [password ? ' value ' : 'value']);
-        pending.completeError(StateError('offline'));
+        pending.completeError(StateError('offline /api/raw'));
         await tester.pumpAndSettle();
-        expect(find.textContaining('offline'), findsOneWidget);
+        expect(find.text('This room is currently unavailable'), findsOneWidget);
+        expect(find.textContaining('offline'), findsNothing);
+        expect(find.textContaining('/api/'), findsNothing);
         expect(
           tester.widget<AppTextField>(find.byType(AppTextField)).enabled,
           isTrue,

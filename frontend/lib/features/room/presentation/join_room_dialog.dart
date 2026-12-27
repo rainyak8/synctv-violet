@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:synctv_app/contracts/synctv_models.dart';
 import 'package:synctv_app/l10n/l10n.dart';
+import 'package:synctv_app/features/room_invite/presentation/room_entry_error.dart';
 import 'package:synctv_app/core/presentation/widgets/app_form_controls.dart';
 
 Future<void> showJoinRoomDialog({
@@ -70,9 +71,7 @@ class _JoinRoomDialogState extends State<_JoinRoomDialog> {
       await widget.onSubmitted(context, value);
     } catch (error) {
       if (mounted && _current) {
-        setState(
-          () => _errorText = context.l10n.findRoomFailed(error.toString()),
-        );
+        setState(() => _errorText = roomEntryError(context.l10n, error));
       }
     } finally {
       if (mounted) setState(() => _joining = false);
@@ -206,9 +205,7 @@ class _RoomPasswordDialogState extends State<_RoomPasswordDialog> {
       }
     } catch (error) {
       if (mounted && _current) {
-        setState(
-          () => _errorText = context.l10n.joinRoomFailed(error.toString()),
-        );
+        setState(() => _errorText = roomEntryError(context.l10n, error));
       }
     } finally {
       if (mounted) setState(() => _joining = false);

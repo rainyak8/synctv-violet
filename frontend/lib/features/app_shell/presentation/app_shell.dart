@@ -25,6 +25,7 @@ import 'package:synctv_app/core/localization/presentation/language_selector_dial
 import 'package:synctv_app/core/theme/presentation/theme_mode_selector_dialog.dart';
 import 'package:synctv_app/core/presentation/widgets/app_form_controls.dart';
 import 'package:synctv_app/features/room_invite/presentation/room_invite_flow.dart';
+import 'package:synctv_app/features/room_invite/presentation/room_entry_error.dart';
 import 'package:synctv_app/features/room_invite/domain/room_invite.dart';
 import 'package:synctv_app/features/server_settings/presentation/server_settings_dialog.dart';
 import 'package:synctv_app/features/providers/presentation/binding/platform_binding_dialog.dart';
@@ -337,6 +338,42 @@ class _AppShellState extends State<AppShell> {
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
       final epoch = _homeStateEpoch.capture();
+      final route = ModalRoute.of(context);
+      final session = _gateway.sessionChanges.value;
+      // An invite must never reopen a room over a newer page or session.
+      bool current() =>
+          _homeStateEpoch.isCurrent(epoch) &&
+          _gateway.sessionChanges.value == session &&
+          route?.isCurrent == true;
+
+      Future<void> lookup(String roomId) async {
+        final SyncTvRoom room;
+        try {
+          room = await _gateway.getRoom(roomId);
+        } catch (error) {
+          if (!mounted || !current()) return;
+          final retry = canRetryRoomLookup(error);
+          AppNotifications.showError(
+            context,
+            roomEntryError(context.l10n, error),
+            duration: Duration(seconds: retry ? 6 : 3),
+            action: retry
+                ? SnackBarAction(
+                    label: context.l10n.retry,
+                    onPressed: () {
+                      if (mounted && current()) unawaited(lookup(roomId));
+                    },
+                  )
+                : null,
+          );
+          return;
+        }
+        _inviteFeedTimer?.cancel();
+        if (!mounted || !current()) return;
+        if (!room.joined) loadFeedIfNeeded();
+        await _handleJoinRoom(room);
+      }
+
       try {
         final roomId = RoomInviteService.parse(value).roomId;
         // A stalled lookup should not leave the rest of the app unusable.
@@ -346,17 +383,12 @@ class _AppShellState extends State<AppShell> {
             loadFeedIfNeeded,
           );
         }
-        final room = await _gateway.getRoom(roomId);
-        _inviteFeedTimer?.cancel();
-        if (mounted && _homeStateEpoch.isCurrent(epoch)) {
-          if (!room.joined) loadFeedIfNeeded();
-          await _handleJoinRoom(room);
-        }
-      } catch (e) {
-        if (mounted && _homeStateEpoch.isCurrent(epoch)) {
-          AppNotifications.showError(
+        await lookup(roomId);
+      } on FormatException {
+        if (mounted && current()) {
+          AppNotifications.showWarning(
             context,
-            context.l10n.openRoomFailed(e.toString()),
+            context.l10n.roomIdOrInviteRequired,
           );
         }
       } finally {
@@ -652,30 +684,39 @@ class _AppShellState extends State<AppShell> {
       return;
     }
     final epoch = _homeStateEpoch.capture();
+    final id = await parseInviteOrShowError(
+      context: dialogContext,
+      value: value,
+    );
+    // Resolving an invite may intentionally activate a different server.
+    if (!mounted || !_homeStateEpoch.isCurrent(epoch)) return;
+    final session = _gateway.sessionChanges.value;
+    bool sameSession() =>
+        _homeStateEpoch.isCurrent(epoch) &&
+        _gateway.sessionChanges.value == session;
     bool isCurrent() =>
         mounted &&
-        _homeStateEpoch.isCurrent(epoch) &&
+        sameSession() &&
         dialogContext.mounted &&
         ModalRoute.of(dialogContext)?.isCurrent == true;
+    if (!isCurrent() || id == null || id.isEmpty) return;
+    final SyncTvRoom room;
     try {
-      final id = await parseInviteOrShowError(
-        context: dialogContext,
-        value: value,
-      );
-      if (!isCurrent() || id == null || id.isEmpty) return;
-      final room = await _gateway.getRoom(id);
-      if (!isCurrent()) return;
-      if (!dialogContext.mounted) return;
-      Navigator.pop(dialogContext);
-      await _handleJoinRoom(room);
-    } catch (e) {
-      if (mounted && isCurrent()) {
-        AppNotifications.showError(
-          context,
-          context.l10n.findRoomFailed(e.toString()),
-        );
-      }
+      room = await _gateway.getRoom(id);
+    } catch (_) {
+      if (isCurrent()) rethrow;
+      return;
     }
+    if (!isCurrent() || !dialogContext.mounted) return;
+    Navigator.pop(dialogContext);
+    // Let the invite dialog release its modal guard before opening login.
+    await Future<void>.value();
+    if (!mounted ||
+        !sameSession() ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    await _handleJoinRoom(room);
   }
 
   void _showAdminSettingsPage() {
@@ -973,10 +1014,7 @@ class _AppShellState extends State<AppShell> {
       }
     } catch (e) {
       if (mounted && _homeStateEpoch.isCurrent(epoch)) {
-        AppNotifications.showError(
-          context,
-          context.l10n.joinRoomFailed(e.toString()),
-        );
+        AppNotifications.showError(context, roomEntryError(context.l10n, e));
       }
     } finally {
       if (identical(_joiningRoomOperations[room.roomId], operation)) {

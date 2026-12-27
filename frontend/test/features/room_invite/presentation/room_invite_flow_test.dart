@@ -262,6 +262,12 @@ void main() {
       }
       expect(await result, outcome == 'success' ? 'room_test' : isNull);
       if (outcome == 'activation failure') expect(gateway.clockCalls, 0);
+      if (outcome == 'activation failure' || outcome == 'clock failure') {
+        await tester.pumpAndSettle();
+        expect(find.text('Could not open the invite server'), findsOneWidget);
+        expect(find.textContaining('activation failed'), findsNothing);
+        expect(find.textContaining('clock failed'), findsNothing);
+      }
       await tester.pump(const Duration(seconds: 4));
       expect(tester.takeException(), isNull);
     });

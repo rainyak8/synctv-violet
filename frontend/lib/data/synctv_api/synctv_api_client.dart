@@ -11,6 +11,7 @@ import 'package:protobuf/well_known_types/google/protobuf/field_mask.pb.dart'
 
 import 'package:synctv_app/src/generated/proto/admin.pb.dart' as admin;
 import 'package:synctv_app/contracts/account_models.dart';
+import 'package:synctv_app/core/network/request_failure.dart';
 import 'package:synctv_app/core/network/server_endpoint_identity.dart';
 import 'package:synctv_app/core/network/server_http_client.dart';
 import 'package:synctv_app/src/generated/proto/client.pb.dart' as client;
@@ -97,7 +98,8 @@ class _FileObjectDownloadResult {
   final Int64 totalSizeBytes;
 }
 
-class SyncTvApiException implements Exception {
+class SyncTvApiException implements HttpStatusFailure {
+  @override
   final int statusCode;
   final String message;
   final int? code;

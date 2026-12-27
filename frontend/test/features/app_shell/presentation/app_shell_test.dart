@@ -3,6 +3,9 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:synctv_app/data/synctv_api/synctv_api_client.dart'
+    show SyncTvApiException;
 import 'package:synctv_app/contracts/account_models.dart';
 import 'package:synctv_app/contracts/public_models.dart';
 import 'package:synctv_app/contracts/synctv_models.dart';
@@ -29,6 +32,234 @@ import 'package:synctv_app/src/generated/proto/client.pbenum.dart' as client;
 import 'package:synctv_app/src/generated/proto/common.pbenum.dart' as common;
 
 void main() {
+  SyncTvApiException lookupFailure(int status) => SyncTvApiException(
+    'internal detail /api/raw',
+    statusCode: status,
+    requestMethod: 'GET',
+    requestUri: Uri.parse('https://invalid.test/api/rooms/local/discovery'),
+  );
+
+  for (final (error, message, retry) in [
+    (lookupFailure(404), 'Room not found', false),
+    (lookupFailure(403), 'This room is currently unavailable', false),
+    (lookupFailure(401), 'Your login expired. Log in again.', false),
+    (lookupFailure(410), 'This room is currently unavailable', false),
+    (lookupFailure(408), 'Request timeout', true),
+    (lookupFailure(429), 'This room is currently unavailable', true),
+    (lookupFailure(503), 'This room is currently unavailable', true),
+    (
+      http.ClientException('/api/raw'),
+      'Check your connection or choose another server.',
+      true,
+    ),
+    (
+      StateError('404 offline /api/raw'),
+      'This room is currently unavailable',
+      false,
+    ),
+    (
+      const FormatException('/api/raw'),
+      'This room is currently unavailable',
+      false,
+    ),
+  ]) {
+    testWidgets(
+      'invite lookup safely presents ${error.runtimeType} ${error is SyncTvApiException ? error.statusCode : ""}',
+      (tester) async {
+        final harness = await _pumpShell(
+          tester,
+          authenticated: true,
+          initialInvite: '/rooms/join?room_id=local',
+          waitForHome: false,
+        );
+        harness.home.room.completeError(error);
+        await tester.pumpAndSettle();
+        expect(find.text(message), findsOneWidget);
+        expect(find.textContaining('/api/'), findsNothing);
+        expect(find.textContaining('internal detail'), findsNothing);
+        expect(find.text('Retry'), retry ? findsOneWidget : findsNothing);
+        expect(harness.home.discoveryPages, [1]);
+        await tester.pump(const Duration(seconds: 6));
+        expect(harness.home.roomLookups, ['local']);
+      },
+    );
+  }
+
+  for (final changed in [true, false]) {
+    testWidgets('invite retry respects the session, changed=$changed', (
+      tester,
+    ) async {
+      final harness = await _pumpShell(
+        tester,
+        initialInvite: '/rooms/join?room_id=local',
+      );
+      harness.home.room.completeError(TimeoutException('/api/raw'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('/api/'), findsNothing);
+      await tester.pump(const Duration(seconds: 4));
+      expect(find.text('Request timeout'), findsOneWidget);
+      final action = tester
+          .widget<AppActionButton>(
+            find.widgetWithText(AppActionButton, 'Retry'),
+          )
+          .onPressed!;
+      if (changed) harness.home.sessionChanges.value++;
+      harness.home.room = Completer<SyncTvRoom>();
+      action();
+      action();
+      await tester.pumpAndSettle();
+      if (changed) {
+        expect(harness.home.roomLookups, ['local']);
+        expect(find.byType(AuthPanel), findsNothing);
+      } else {
+        expect(harness.home.roomLookups, ['local', 'local']);
+        harness.home.room.complete(
+          SyncTvRoom(
+            roomId: 'local',
+            roomName: 'Example',
+            creatorId: 'creator',
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<AuthPanel>(find.byType(AuthPanel)).initialGuestRoomId,
+          'local',
+        );
+        harness.navigator.currentState!.pop();
+        await tester.pumpAndSettle();
+      }
+    });
+  }
+
+  for (final fail in [true, false]) {
+    testWidgets('late invite retry leaves the current page alone, fail=$fail', (
+      tester,
+    ) async {
+      final harness = await _pumpShell(
+        tester,
+        initialInvite: '/rooms/join?room_id=local',
+      );
+      harness.home.room.completeError(lookupFailure(503));
+      await tester.pumpAndSettle();
+      harness.home.room = Completer<SyncTvRoom>();
+      await tester.tap(find.text('Retry'));
+      await tester.pump();
+      expect(harness.home.roomLookups, ['local', 'local']);
+      unawaited(
+        harness.navigator.currentState!.push<void>(
+          MaterialPageRoute(
+            builder: (_) => const Scaffold(body: Text('Other page')),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      if (fail) {
+        harness.home.room.completeError(lookupFailure(404));
+      } else {
+        harness.home.room.complete(
+          SyncTvRoom(
+            roomId: 'local',
+            roomName: 'Example',
+            creatorId: 'creator',
+          ),
+        );
+      }
+      await tester.pumpAndSettle();
+      expect(find.text('Other page'), findsOneWidget);
+      expect(find.text('Room not found'), findsNothing);
+      expect(find.byType(AuthPanel), findsNothing);
+      expect(harness.home.joins, 0);
+      harness.navigator.currentState!.pop();
+      await tester.pumpAndSettle();
+    });
+  }
+
+  testWidgets('manual invite lookup cannot follow a session switch', (
+    tester,
+  ) async {
+    final harness = await _pumpShell(tester);
+    tester.widget<HomeView>(find.byType(HomeView)).callbacks.openJoinRoom();
+    await tester.pumpAndSettle();
+    final field = find.descendant(
+      of: find.widgetWithText(AppTextField, 'Room ID or invite link'),
+      matching: find.byType(TextField),
+    );
+    await tester.enterText(field, 'local');
+    await tester.pump();
+    await tester.tap(find.text('Continue'));
+    await tester.pump();
+    harness.home.sessionChanges.value++;
+    harness.home.room.complete(
+      SyncTvRoom(roomId: 'local', roomName: 'Example', creatorId: 'creator'),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(AuthPanel), findsNothing);
+    expect(tester.widget<TextField>(field).controller!.text, 'local');
+    expect(harness.home.roomLookups, ['local']);
+    harness.navigator.currentState!.pop();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('manual lookup can retry without retyping and reach sign in', (
+    tester,
+  ) async {
+    final harness = await _pumpShell(tester);
+    tester.widget<HomeView>(find.byType(HomeView)).callbacks.openJoinRoom();
+    await tester.pumpAndSettle();
+    final field = find.descendant(
+      of: find.widgetWithText(AppTextField, 'Room ID or invite link'),
+      matching: find.byType(TextField),
+    );
+    await tester.enterText(field, 'local');
+    await tester.pump();
+    await tester.tap(find.text('Continue'));
+    await tester.pump();
+    harness.home.room.completeError(lookupFailure(404));
+    await tester.pumpAndSettle();
+    expect(find.text('Room not found'), findsOneWidget);
+    expect(find.textContaining('/api/'), findsNothing);
+    expect(tester.widget<TextField>(field).controller!.text, 'local');
+    harness.home.room = Completer<SyncTvRoom>();
+    await tester.tap(find.text('Continue'));
+    await tester.pump();
+    harness.home.room.complete(
+      SyncTvRoom(roomId: 'local', roomName: 'Example', creatorId: 'creator'),
+    );
+    await tester.pumpAndSettle();
+    expect(harness.home.roomLookups, ['local', 'local']);
+    expect(find.byType(AuthPanel), findsOneWidget);
+    harness.navigator.currentState!.pop();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets(
+    'a rejected join does not expose internal data and approval still works',
+    (tester) async {
+      final harness = await _pumpShell(tester, authenticated: true);
+      final room = SyncTvRoom(
+        roomId: 'local',
+        roomName: 'Example',
+        creatorId: 'creator',
+        canJoin: true,
+      );
+      void open() => tester
+          .widget<HomeView>(find.byType(HomeView))
+          .callbacks
+          .openRoom(room);
+      harness.home.joinFailure = lookupFailure(403);
+      open();
+      await tester.pumpAndSettle();
+      expect(find.text('This room is currently unavailable'), findsOneWidget);
+      expect(find.textContaining('/api/'), findsNothing);
+      harness.home.joinFailure = null;
+      open();
+      await tester.pumpAndSettle();
+      expect(find.text('Join request submitted for approval'), findsOneWidget);
+      expect(harness.home.joins, 2);
+      await tester.pump(const Duration(seconds: 5));
+    },
+  );
+
   testWidgets('only an eligible guest entry repeats the selected public name', (
     tester,
   ) async {
@@ -97,6 +328,8 @@ void main() {
     );
     expect(harness.home.roomLookups, isEmpty);
     expect(find.byType(AuthPanel), findsNothing);
+    expect(find.text('Enter a room ID or invitation link'), findsOneWidget);
+    expect(find.textContaining('FormatException'), findsNothing);
     await tester.pump(const Duration(seconds: 5));
   });
 
@@ -1287,7 +1520,16 @@ class _HomeGateway implements HomeGateway {
   String username = 'Old user';
   int userFetchFailures = 0;
   Completer<SyncTvUser>? pendingUser;
-  final room = Completer<SyncTvRoom>();
+  var room = Completer<SyncTvRoom>();
+  Object? joinFailure;
+  int joins = 0;
+  @override
+  Future<JoinRoomResult> joinRoom(String roomId, String password) async {
+    joins++;
+    if (joinFailure case final Object failure) throw failure;
+    return const RoomJoinReviewPending();
+  }
+
   final roomLookups = <String>[];
   List<RoomLabelInfo> labels = const [];
   List<RoomCategoryInfo> categories = const [];
