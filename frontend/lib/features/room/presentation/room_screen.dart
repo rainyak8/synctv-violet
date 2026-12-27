@@ -2353,7 +2353,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     bool forceSeek = false,
     bool alignOnOpen = false,
     bool finishPlayingSeek = false,
-    bool afterStall = false,
+    Duration? stalledLead,
     bool newRoomCommand = false,
     Duration? localResume,
   }) async {
@@ -2411,7 +2411,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
             );
       Duration? openedAt;
       var alreadyAligned = false;
-      if (finishPlayingSeek || afterStall) {
+      if (finishPlayingSeek || stalledLead != null) {
         // The polled value can lag the browser by an entire tick. Only
         // correct the position if the browser itself is still behind.
         try {
@@ -2428,7 +2428,10 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
                 openedAt.inMilliseconds / 1000) {
           return;
         }
-        if (afterStall && !_canCatchUp(status, controller, openedAt)) return;
+        if (stalledLead != null &&
+            !_canCatchUp(status, controller, openedAt, stalledLead)) {
+          return;
+        }
       }
       if (kIsWeb &&
           alignOnOpen &&
@@ -2482,7 +2485,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
             !alignOnOpen &&
             !finishPlayingSeek &&
             !newRoomCommand &&
-            !afterStall;
+            stalledLead == null;
         if (kIsWeb && automatic && controller.value.isPlaying) {
           _seekAlignment.observeAutomaticSeek(
             position: controller.value.position,
@@ -2553,9 +2556,11 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     SyncTvPlaybackStatus status,
     VideoPlayerController controller,
     Duration position,
+    Duration stalledLead,
   ) => BufferedStallRecovery.canCatchUp(
     target: _playbackSyncTarget(status, controller),
     position: position,
+    stalledLead: stalledLead,
     playbackRate: status.playbackRate,
     config: _playbackModeConfig,
     buffered: controller.value.buffered.map((r) => (r.start, r.end)),
@@ -2585,10 +2590,17 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
           buffering: value.isBuffering,
           now: _stallClock.elapsed,
           position: value.position,
+          buffered: value.buffered.map((r) => (r.start, r.end)),
         ) &&
-        _canCatchUp(status, controller, value.position)) {
+        _canCatchUp(
+          status,
+          controller,
+          value.position,
+          _stallRecovery.stalledLead,
+        )) {
+      final lead = _stallRecovery.stalledLead;
       _stallRecovery.cancel();
-      unawaited(_performSync(status, afterStall: true));
+      unawaited(_performSync(status, stalledLead: lead));
     }
   }
 

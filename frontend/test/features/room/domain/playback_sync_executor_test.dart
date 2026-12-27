@@ -125,6 +125,7 @@ void main() {
           buffering: buffering,
           now: Duration(milliseconds: ms),
           position: Duration(milliseconds: position ?? ms),
+          buffered: const [],
         );
     test('short waits and replayed ready events cannot arm recovery', () {
       expect(sample(0), isFalse);
@@ -173,16 +174,40 @@ void main() {
       int current = 8700,
       int start = 8000,
       int end = 11500,
+      Duration stalledLead = Duration.zero,
       bool atEnd = false,
       double speed = 1.5,
       PlaybackModeConfig config = PlaybackModeConfig.defaults,
     }) => BufferedStallRecovery.canCatchUp(
       position: Duration(milliseconds: current),
+      stalledLead: stalledLead,
       target: PlaybackSyncTarget(positionSeconds: 10, isAtEnd: atEnd),
       playbackRate: speed,
       config: config,
       buffered: [(Duration(milliseconds: start), Duration(milliseconds: end))],
     );
+    test('ignore the unusable buffer already reported during starvation', () {
+      for (final end in [64, 63]) {
+        recovery.observe(
+          buffering: true,
+          now: Duration(milliseconds: 64 - end),
+          position: const Duration(seconds: 8),
+          buffered: [
+            (Duration.zero, Duration(seconds: end)),
+            (const Duration(seconds: 70), const Duration(seconds: 90)),
+          ],
+        );
+      }
+      sample(2400, position: 8000);
+      expect(sample(2600, position: 8300), isTrue);
+      final lead = recovery.stalledLead;
+      expect(lead, const Duration(seconds: 56));
+      expect(catchUp(stalledLead: lead, end: 66063), isFalse);
+      expect(catchUp(stalledLead: lead, end: 67499), isFalse);
+      expect(catchUp(stalledLead: lead, end: 67500), isTrue);
+      sample(2800, buffering: true);
+      expect(recovery.stalledLead, Duration.zero);
+    });
     test(
       'obey the automatic threshold on both the poll and the browser clock',
       () {
@@ -214,6 +239,7 @@ void main() {
         expect(
           BufferedStallRecovery.canCatchUp(
             position: const Duration(milliseconds: 8700),
+            stalledLead: Duration.zero,
             target: const PlaybackSyncTarget(positionSeconds: 10),
             playbackRate: 1,
             config: PlaybackModeConfig.defaults,

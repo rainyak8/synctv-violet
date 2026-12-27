@@ -77,23 +77,34 @@ class BufferedStallRecovery {
   Duration? _start;
   Duration? _resumed;
   Duration? _resumePosition;
+  Duration _stalledLead = Duration.zero;
 
   bool get pending => _start != null;
+  Duration get stalledLead => _stalledLead;
 
   void cancel() {
     _start = null;
     _resumed = null;
     _resumePosition = null;
+    _stalledLead = Duration.zero;
   }
 
   bool observe({
     required bool buffering,
     required Duration now,
     required Duration position,
+    required Iterable<(Duration, Duration)> buffered,
   }) {
     if (buffering) {
       if (_resumed != null) cancel();
       _start ??= now;
+      // A stalled decoder can report tens of seconds of unusable data.
+      // Only credit the growth beyond that lead when playback resumes.
+      for (final (start, end) in buffered) {
+        if (start <= position && end - position > _stalledLead) {
+          _stalledLead = end - position;
+        }
+      }
       return false;
     }
     final start = _start;
@@ -119,6 +130,7 @@ class BufferedStallRecovery {
   static bool canCatchUp({
     required PlaybackSyncTarget target,
     required Duration position,
+    required Duration stalledLead,
     required double playbackRate,
     required PlaybackModeConfig config,
     required Iterable<(Duration, Duration)> buffered,
@@ -130,7 +142,9 @@ class BufferedStallRecovery {
             config.autoSeekDriftThresholdSeconds) {
       return false;
     }
-    final through = (target.positionSeconds + playbackRate) * 1000;
+    final through =
+        (target.positionSeconds + playbackRate) * 1000 +
+        stalledLead.inMilliseconds;
     return buffered.any(
       (r) => r.$1 <= position && r.$2.inMilliseconds >= through,
     );
