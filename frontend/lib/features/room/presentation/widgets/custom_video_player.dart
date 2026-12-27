@@ -1826,6 +1826,9 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
   int _speedGeneration = 0;
   bool _playedOriginal = false;
   Timer? _stallTimer;
+  Timer? _progressTimer;
+  Duration? _lastOriginalPosition;
+  Duration _continuousProgress = Duration.zero;
   bool _offerSmooth = false;
 
   // Subtitles
@@ -2051,6 +2054,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
   @override
   void dispose() {
     _stallTimer?.cancel();
+    _progressTimer?.cancel();
     _bufferingDelay?.cancel();
     _playerFocus.dispose();
     widget.subtitleSelection?.removeListener(_restoreSubtitleSelection);
@@ -2132,8 +2136,42 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
   void _resetStall() {
     _stallTimer?.cancel();
     _stallTimer = null;
+    _progressTimer?.cancel();
+    _progressTimer = null;
+    _lastOriginalPosition = null;
+    _continuousProgress = Duration.zero;
     _offerSmooth = false;
     _playedOriginal = false;
+  }
+
+  bool get _progressOverdue => _progressTimer?.isActive == false;
+
+  // A seek can finish on a single frame, briefly clearing "waiting" before
+  // the next range stalls. Only sustained clock movement proves recovery.
+  void _observeOriginalClock(VideoPlayerValue value) {
+    final position = value.position;
+    final step = position - (_lastOriginalPosition ?? position);
+    _lastOriginalPosition = position;
+    if (value.isBuffering ||
+        step.isNegative ||
+        step > const Duration(seconds: 1)) {
+      _continuousProgress = Duration.zero;
+      return;
+    }
+    _continuousProgress += step;
+    if (_continuousProgress < const Duration(seconds: 1)) return;
+    _continuousProgress = Duration.zero;
+    _progressTimer?.cancel();
+    _progressTimer = Timer(const Duration(seconds: 12), () {
+      if (!mounted || !_playingOriginal || _stallTimer?.isActive == false) {
+        return;
+      }
+      // Share the existing single-use action with a continuous wait. Keep
+      // its identity until the picture advances again, even across seeks.
+      _stallTimer?.cancel();
+      _stallTimer = _progressTimer;
+      setState(() => _offerSmooth = true);
+    });
   }
 
   // Delay the whole overlay, including the compact header substitution,
@@ -2156,8 +2194,14 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
       if (_playedOriginal) _resetStall();
       return;
     }
-    if (!widget.controller.value.isBuffering) {
-      if (_stallTimer != null) _resetStall();
+    final value = widget.controller.value;
+    if (_playedOriginal || !value.isBuffering) _observeOriginalClock(value);
+    if (!value.isBuffering) {
+      if (_stallTimer != null && !_progressOverdue) {
+        _stallTimer!.cancel();
+        _stallTimer = null;
+        _offerSmooth = false;
+      }
       _playedOriginal = true;
     } else if (_playedOriginal) {
       _stallTimer ??= Timer(const Duration(seconds: 5), () {
@@ -2175,7 +2219,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
         !_offerSmooth ||
         !identical(stall, _stallTimer) ||
         !_playingOriginal ||
-        !widget.controller.value.isBuffering) {
+        (!widget.controller.value.isBuffering && !_progressOverdue)) {
       return;
     }
     // Keep the completed timer until playback recovers so the same stall

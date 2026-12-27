@@ -1046,6 +1046,136 @@ void main() {
     }
 
     final options = find.byKey(const Key('playback_wait_options'));
+
+    Future<void> playSecond(WidgetTester tester) async {
+      for (var i = 0; i < 10; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+        controller.value = controller.value.copyWith(
+          position:
+              controller.value.position + const Duration(milliseconds: 100),
+        );
+      }
+      await tester.pump();
+    }
+
+    for (final desktop in [true, false]) {
+      testWidgets(
+        'stalled clock survives short seek recoveries, desktop=$desktop',
+        (tester) async {
+          await tester.binding.setSurfaceSize(
+            desktop ? const Size(1080, 608) : const Size(568, 260),
+          );
+          addTearDown(() => tester.binding.setSurfaceSize(null));
+          await tester.pumpWidget(app(desktop: desktop, control: false));
+          await playSecond(tester);
+          for (var i = 0; i < 3; i++) {
+            buffering(true);
+            await tester.pump(const Duration(milliseconds: 3600));
+            expect(action, findsNothing);
+            buffering(false);
+            await tester.pump(const Duration(milliseconds: 100));
+            controller.value = controller.value.copyWith(
+              position:
+                  controller.value.position + const Duration(milliseconds: 100),
+            );
+            await tester.pump(const Duration(milliseconds: 299));
+            controller.value = controller.value.copyWith(
+              position: controller.value.position + const Duration(seconds: 4),
+            );
+            expect(action, findsNothing);
+            await tester.pump(const Duration(milliseconds: 1));
+          }
+          buffering(true);
+          await tester.pump();
+          expect(action.hitTestable(), findsOneWidget);
+          expect(options, findsNothing);
+          expect(selected, isEmpty);
+          final callback = tester
+              .widget<AppOverlayActionButton>(action)
+              .onPressed!;
+          buffering(false);
+          await tester.pump(const Duration(milliseconds: 50));
+          expect(action.hitTestable(), findsOneWidget);
+          buffering(true);
+          await tester.pump();
+          await tester.tap(
+            action,
+            kind: desktop ? PointerDeviceKind.mouse : PointerDeviceKind.touch,
+          );
+          callback();
+          await tester.pump(const Duration(seconds: 30));
+          expect(selected, [ViewerQuality.smooth]);
+          expect(action, findsNothing);
+          expect(controller.seekPositions, isEmpty);
+          expect(controller.pauseCalls, 0);
+          expect(controller.playCalls, 0);
+          expect(controller.playbackSpeeds, isEmpty);
+        },
+      );
+    }
+
+    testWidgets(
+      'stalled clock without a waiting event clears on sustained motion',
+      (tester) async {
+        await tester.pumpWidget(app());
+        await tester.pump(const Duration(seconds: 20));
+        expect(action, findsNothing);
+        await playSecond(tester);
+        await tester.pump(const Duration(milliseconds: 11999));
+        expect(action, findsNothing);
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(action.hitTestable(), findsOneWidget);
+        final stale = tester.widget<AppOverlayActionButton>(action).onPressed!;
+        await playSecond(tester);
+        expect(action, findsNothing);
+        stale();
+        expect(selected, isEmpty);
+        await tester.pump(const Duration(seconds: 12));
+        expect(action.hitTestable(), findsOneWidget);
+        await tester.pumpWidget(app(entry: 'two'));
+        stale();
+        await tester.pump(const Duration(seconds: 14));
+        expect(selected, isEmpty);
+        expect(action, findsNothing);
+      },
+    );
+
+    for (final change in [
+      'pause',
+      'live',
+      'quality',
+      'replacement',
+      'permission',
+      'attachment',
+      'dispose',
+    ]) {
+      testWidgets('stalled clock invalidates a pending offer on $change', (
+        tester,
+      ) async {
+        await tester.pumpWidget(app());
+        await playSecond(tester);
+        await tester.pump(const Duration(seconds: 11));
+        if (change == 'pause') await controller.pause();
+        if (change == 'replacement') controller = createPlayer();
+        await tester.pumpWidget(
+          change == 'dispose'
+              ? const SizedBox()
+              : app(
+                  live: change == 'live',
+                  quality: change == 'quality'
+                      ? ViewerQuality.adaptive
+                      : ViewerQuality.original,
+                  control: change != 'permission',
+                  entry: change == 'attachment' ? 'two' : 'one',
+                ),
+        );
+        await tester.pump(const Duration(seconds: 14));
+        expect(action, findsNothing);
+        expect(selected, isEmpty);
+        expect(tester.takeException(), isNull);
+      });
+    }
+
     testWidgets(
       'paused wait offers a local choice without taking playback control',
       (tester) async {
