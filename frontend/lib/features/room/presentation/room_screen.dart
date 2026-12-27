@@ -5679,13 +5679,8 @@ class _RoomScreenState extends _RoomScreenBase
 class _RoomMiniBadge extends StatelessWidget {
   final String label;
   final Color color;
-  final BorderSide? borderSide;
 
-  const _RoomMiniBadge({
-    required this.label,
-    required this.color,
-    this.borderSide,
-  });
+  const _RoomMiniBadge({required this.label, required this.color});
 
   @override
   Widget build(BuildContext context) {
@@ -5694,7 +5689,6 @@ class _RoomMiniBadge extends StatelessWidget {
       borderRadius: BorderRadius.circular(4),
       color: color,
       backgroundColor: color.withValues(alpha: 0.1),
-      borderSide: borderSide,
       textStyle: TextStyle(fontSize: 10, color: color),
       label: Text(label),
     );

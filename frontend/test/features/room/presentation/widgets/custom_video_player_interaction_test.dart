@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter/gestures.dart'
     show PointerScrollEvent, kSecondaryMouseButton;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synctv_app/core/presentation/widgets/app_form_controls.dart';
@@ -57,6 +59,8 @@ final class _EmptySubtitleSource implements SubtitleSource {
 }
 
 final class _RecordingSubtitleSource implements SubtitleSource {
+  _RecordingSubtitleSource([this.text = 'Subtitle']);
+  final String text;
   final List<Uri> requests = [];
   final List<Map<String, String>> requestHeaders = [];
 
@@ -67,9 +71,7 @@ final class _RecordingSubtitleSource implements SubtitleSource {
   }) async {
     requests.add(uri);
     requestHeaders.add(Map<String, String>.from(headers));
-    return Uint8List.fromList(
-      'WEBVTT\n\n00:00:00.000 --> 00:00:10.000\nSubtitle'.codeUnits,
-    );
+    return utf8.encode('WEBVTT\n\n00:00:00.000 --> 00:00:10.000\n$text');
   }
 }
 
@@ -1492,6 +1494,8 @@ void main() {
       Widget? diagnostics,
       bool fullScreen = false,
       bool captions = false,
+      String captionText = 'Subtitle',
+      ValueChanged<Duration>? onSeek,
       VoidCallback? onFullScreen,
     }) async {
       await tester.binding.setSurfaceSize(size);
@@ -1526,7 +1530,7 @@ void main() {
           home: CustomVideoPlayer(
             volumePreferences: _volumePreferences(),
             subtitleSource: captions
-                ? _RecordingSubtitleSource()
+                ? _RecordingSubtitleSource(captionText)
                 : const _EmptySubtitleSource(),
             subtitles: captions
                 ? const {
@@ -1547,6 +1551,7 @@ void main() {
             canControlPlayback: owner,
             isLive: live,
             onToggleFullScreen: onFullScreen ?? () {},
+            onUserSeek: onSeek,
             onSurfaceFullScreen: () {},
             onSync: () {},
             onPrevious: onPrevious ?? () {},
@@ -1692,7 +1697,12 @@ void main() {
       },
     );
 
-    for (final size in const [Size(320, 180), Size(568, 320), Size(844, 390)]) {
+    for (final size in const [
+      Size(320, 180),
+      Size(568, 320),
+      Size(844, 390),
+      Size(1024, 576),
+    ]) {
       testWidgets('captions and touch controls clear the safe area at $size', (
         tester,
       ) async {
@@ -1724,7 +1734,14 @@ void main() {
         for (final key in [
           'playback_next_button',
           'playback_previous_button',
+          'playback_play_pause_button',
+          'playback_overflow_button',
           'playback_fullscreen_button',
+          if (size.width >= 844) 'playback_sync_button',
+          if (size.width >= 1024) ...[
+            'playback_subtitles_button',
+            'playback_video_danmaku_button',
+          ],
         ]) {
           final button = tester.getRect(find.byKey(Key(key)));
           expect(button.shortestSide, greaterThanOrEqualTo(44));
@@ -1755,7 +1772,12 @@ void main() {
       testWidgets('pointer cancellation over $surface never commits a seek', (
         tester,
       ) async {
-        final controller = await mount(tester, size: const Size(320, 180));
+        final reports = <Duration>[];
+        final controller = await mount(
+          tester,
+          size: const Size(320, 180),
+          onSeek: reports.add,
+        );
         final start = slider(tester).value;
         final touch = await tester.startGesture(
           surface == 'movie'
@@ -1772,6 +1794,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 100));
         await tester.pump();
         expect(controller.seekPositions, isEmpty);
+        expect(reports, isEmpty);
         expect(slider(tester).value, start);
         expect(find.byKey(const Key('playback_seek_target')), findsNothing);
       });
@@ -1882,12 +1905,17 @@ void main() {
     testWidgets(
       'dragging previews the destination without seeking or showing stale buffer',
       (tester) async {
-        final controller = await mount(tester);
+        final controller = await mount(tester, size: const Size(1200, 700));
         final initial = slider(tester);
         initial.onChangeStart!(initial.value);
         initial.onChanged!(4023150);
         await tester.pump();
-        expect(find.text('01:07:03'), findsOneWidget);
+        expect(find.text('01:07:03'), findsNWidgets(2));
+        expect(find.text('+45:24'), findsOneWidget);
+        controller.value = controller.value.copyWith(
+          position: const Duration(minutes: 21, seconds: 44),
+        );
+        await tester.pump();
         expect(find.text('+45:24'), findsOneWidget);
         expect(slider(tester).secondaryTrackValue, isNull);
         expect(controller.seekPositions, isEmpty);
@@ -1898,6 +1926,186 @@ void main() {
         expect(controller.seekPositions, [
           const Duration(milliseconds: 4023150),
         ]);
+      },
+    );
+
+    testWidgets(
+      'a touch scrub previews an absolute time and reports once after landing',
+      (tester) async {
+        final reports = <Duration>[];
+        final controller = await mount(tester, onSeek: reports.add);
+        final gate = controller.pendingSeek = Completer<void>();
+        final clock = find.byKey(const Key('playback_position_clock'));
+        final normalColor = tester.widget<Text>(clock).style!.color;
+        final drag = await tester.startGesture(tester.getCenter(track));
+        for (final pixels in [30.0, 55.0, -12.0, 15.0]) {
+          await drag.moveBy(Offset(pixels, 0));
+          await tester.pump();
+        }
+        final target = Duration(milliseconds: slider(tester).value.round());
+        final time = formatPlayerDuration(target);
+        expect(tester.widget<Text>(clock).data, time);
+        expect(tester.widget<Text>(clock).style!.color, isNot(normalColor));
+        final preview = find.byKey(const Key('playback_time_preview'));
+        expect(
+          find.descendant(of: preview, matching: find.byType(Text)),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: preview, matching: find.text(time)),
+          findsOneWidget,
+        );
+        expect(controller.seekPositions, isEmpty);
+        expect(reports, isEmpty);
+        await drag.up();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(controller.seekPositions, [target]);
+        expect(reports, isEmpty);
+        expect(preview, findsNothing);
+        expect(
+          tester
+              .widget<Text>(find.byKey(const Key('playback_seek_target')))
+              .data,
+          time,
+        );
+        expect(tester.widget<Text>(clock).style!.color, isNot(normalColor));
+        gate.complete();
+        await tester.pump();
+        expect(reports, [target]);
+        expect(tester.widget<Text>(clock).data, time);
+        expect(tester.widget<Text>(clock).style!.color, normalColor);
+      },
+    );
+
+    for (final size in const [
+      Size(320, 180),
+      Size(568, 320),
+      Size(844, 390),
+      Size(1200, 675),
+    ]) {
+      testWidgets('a long bilingual cue clears seek and transport at $size', (
+        tester,
+      ) async {
+        const lines =
+            '下一班火车要等到天亮以后，我们可以先在候车室里避一避雨。\n'
+            'The next train leaves after dawn. We can wait for the rain to stop inside the station.';
+        final controller = await mount(
+          tester,
+          size: size,
+          fullScreen: size.width > 320 && size.width < 1000,
+          captions: true,
+          captionText: lines,
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+        final rail = slider(tester);
+        rail.onChangeStart!(rail.value);
+        rail.onChanged!(7800);
+        await tester.pump();
+        expect(find.text(lines), findsOneWidget);
+        expect(
+          tester
+              .renderObject<RenderParagraph>(find.text(lines))
+              .didExceedMaxLines,
+          isFalse,
+        );
+        final caption = tester.getRect(
+          find.byKey(const Key('playback_caption')),
+        );
+        expect(caption.top, greaterThan(0));
+        expect(caption.bottom, lessThanOrEqualTo(tester.getRect(track).top));
+        final preview = find.byKey(const Key('playback_time_preview'));
+        if (size.width == 320) {
+          expect(preview, findsNothing);
+        } else {
+          expect(preview, findsOneWidget);
+          expect(tester.getRect(preview).overlaps(caption), isFalse);
+        }
+        expect(tester.takeException(), isNull);
+        expect(controller.seekPositions, isEmpty);
+        final gate = controller.pendingSeek = Completer<void>();
+        rail.onChangeEnd!(7800);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        final pendingCaption = tester.getRect(
+          find.byKey(const Key('playback_caption')),
+        );
+        final busy = tester.getRect(
+          find.byKey(const Key('playback_buffering')),
+        );
+        expect(busy.overlaps(pendingCaption), isFalse);
+        expect(
+          tester
+              .renderObject<RenderParagraph>(find.text(lines))
+              .didExceedMaxLines,
+          isFalse,
+        );
+        expect(controller.seekPositions, [const Duration(milliseconds: 7800)]);
+        gate.complete();
+        await tester.pump();
+      });
+    }
+
+    testWidgets(
+      'fullscreen edge double taps seek, the centre pauses and cancellation sends nothing',
+      (tester) async {
+        final reports = <Duration>[];
+        final controller = await mount(
+          tester,
+          size: const Size(844, 390),
+          fullScreen: true,
+          onSeek: reports.add,
+        );
+        Future<void> twice(double dx, {bool cancel = false}) async {
+          final point = Offset(dx, 145);
+          await tester.tapAt(point);
+          await tester.pump(const Duration(milliseconds: 80));
+          final second = await tester.startGesture(point);
+          if (cancel) {
+            await second.cancel();
+          } else {
+            await second.up();
+          }
+          await tester.pump(const Duration(milliseconds: 400));
+        }
+
+        await twice(724, cancel: true);
+        expect(reports, isEmpty);
+        expect(controller.seekPositions, isEmpty);
+        await twice(724);
+        await twice(110);
+        expect(reports, [
+          const Duration(minutes: 21, seconds: 49),
+          const Duration(minutes: 21, seconds: 39),
+        ]);
+        expect(controller.seekPositions, reports);
+        expect(controller.pauseCalls, 0);
+        await twice(420);
+        expect(controller.pauseCalls, 1);
+        expect(controller.seekPositions, hasLength(2));
+      },
+    );
+
+    testWidgets(
+      'J and L seek by ten seconds and volume keys wake a hidden player',
+      (tester) async {
+        final controller = await mount(tester, size: const Size(1200, 700));
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(_bottomBarVisible(tester), isFalse);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyM);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(_bottomBarVisible(tester), isTrue);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyJ);
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyL);
+        await tester.pump();
+        expect(controller.seekPositions, [
+          const Duration(minutes: 21, seconds: 29),
+          const Duration(minutes: 21, seconds: 39),
+        ]);
+        expect(controller.pauseCalls, 0);
       },
     );
 

@@ -10,6 +10,43 @@ import 'package:synctv_app/l10n/l10n.dart';
 import '../../../test_app.dart';
 
 void main() {
+  testWidgets(
+    'a nested playlist uses one row when six full touch targets fit',
+    (tester) async {
+      final calls = <int>[];
+      Widget action(int index) => AppIconButton(
+        key: ValueKey(index),
+        icon: index == 0 ? Icons.arrow_back_rounded : Icons.add_rounded,
+        tooltip: 'Action $index',
+        onPressed: () => calls.add(index),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          builder: buildThemedTestApp,
+          home: Scaffold(
+            body: SizedBox(
+              width: 264,
+              child: RoomPlaylistToolbar(
+                title: 'This playlist has a long title',
+                parent: action(0),
+                actions: [for (var i = 1; i < 6; i++) action(i)],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.getSize(find.byType(RoomPlaylistToolbar)).height, 44);
+      for (var i = 0; i < 6; i++) {
+        final target = find.byKey(ValueKey(i));
+        expect(tester.getSize(target), const Size.square(44));
+        await tester.tap(target);
+      }
+      expect(calls, [0, 1, 2, 3, 4, 5]);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   for (final scale in [1.0, 2.0]) {
     testWidgets('playlist controls fit a 320px panel at ${scale}x', (
       tester,
@@ -140,6 +177,17 @@ void main() {
       expect(find.text('01'), findsOneWidget);
       expect(find.text('02'), findsNothing);
       expect(find.byIcon(Icons.graphic_eq_rounded), findsOneWidget);
+      expect(byAppTooltip('Episode 2'), findsOneWidget);
+      final marker = find.descendant(
+        of: find.widgetWithText(RoomPlaylistRow, 'Episode 2'),
+        matching: find.byWidgetPredicate(
+          (widget) =>
+              widget is DecoratedBox &&
+              widget.decoration is BoxDecoration &&
+              (widget.decoration as BoxDecoration).border is BorderDirectional,
+        ),
+      );
+      expect(marker, findsOneWidget);
       expect(
         tester
             .widgetList<ListTile>(find.byType(ListTile))

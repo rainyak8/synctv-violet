@@ -1745,6 +1745,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
   final _playerFocus = FocusNode();
   late bool _wasPlaying;
   Size _viewportSize = Size.zero;
+  double? _doubleTapX;
   bool? _loopPlaybackOverride;
   bool? _shufflePlaybackOverride;
   bool _playModeChangePending = false;
@@ -1898,6 +1899,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
   void didUpdateWidget(CustomVideoPlayer oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.isFullScreen != oldWidget.isFullScreen) {
+      _doubleTapX = null;
       _applyFullScreenSystemUi(fullScreen: widget.isFullScreen);
     }
     // The room can reuse the same player for two entries with the same URL.
@@ -1909,6 +1911,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
       _seekGeneration++;
       _playGeneration++;
       _speedGeneration++;
+      _doubleTapX = null;
       _seekTarget = null;
       _bufferingDelay?.cancel();
       _bufferingDelay = null;
@@ -3160,6 +3163,23 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     await _seekFromUser(clamped);
   }
 
+  void _handlePictureDoubleTap() {
+    final x = _doubleTapX;
+    _doubleTapX = null;
+    if (x == null) return;
+    final width = _viewportSize.width;
+    // Preserve the familiar pause gesture on small inline players. Only
+    // the outer quarters of a wide fullscreen picture act as seek zones.
+    if (widget.isFullScreen &&
+        width >= 500 &&
+        (x < width * 0.25 || x > width * 0.75)) {
+      if (!_showControls) setState(() => _showControls = true);
+      unawaited(_seekRelative(Duration(seconds: x < width / 2 ? -10 : 10)));
+      return;
+    }
+    unawaited(_togglePlayPause());
+  }
+
   Duration _displayPosition(VideoPlayerValue value) {
     if (widget.isLive) {
       return livePlaybackPosition(
@@ -3201,7 +3221,11 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
       slider: true,
       enabled: canSeek,
       label: context.l10n.playbackProgress,
-      value: '${_formatDuration(position)} / ${_formatDuration(duration)}',
+      value: [
+        if (_isDragging || _isSliderDragging || _awaitingSeek)
+          context.l10n.target,
+        '${_formatDuration(position)} / ${_formatDuration(duration)}',
+      ].join(' '),
       increasedValue: _formatDuration(
         position + step > duration ? duration : position + step,
       ),
@@ -3220,7 +3244,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
             current: value.position,
             target: position,
             visible: _showControls,
-            // On a short inline video the delta would cover the caption.
+            // On a short inline video the preview would cover the caption.
             // The transport clock already previews the destination.
             showPreview:
                 _currentSubtitle.isEmpty ||
@@ -3267,6 +3291,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
 
   Widget _buildClock(VideoPlayerValue value) => LayoutBuilder(
     builder: (context, bounds) {
+      final preview = _isDragging || _isSliderDragging || _awaitingSeek;
       // Keep elapsed time visible on phones even with queue controls active.
       final showTotal =
           !widget.isLive &&
@@ -3290,7 +3315,13 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                   position: _displayPosition(value),
                   liveLabel: context.l10n.live,
                 ),
-                style: style,
+                key: const Key('playback_position_clock'),
+                style: preview
+                    ? style.copyWith(
+                        color: AppColors.playerAccentSoft,
+                        fontWeight: FontWeight.w700,
+                      )
+                    : style,
               ),
               if (showTotal)
                 Text(
@@ -3368,29 +3399,33 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
       _togglePlayPause();
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.arrowLeft) {
+    final seconds = switch (key) {
+      LogicalKeyboardKey.arrowLeft => -5,
+      LogicalKeyboardKey.arrowRight => 5,
+      LogicalKeyboardKey.keyJ => -10,
+      LogicalKeyboardKey.keyL => 10,
+      _ => null,
+    };
+    if (seconds != null) {
       if (!widget.canControlPlayback || widget.isLive) {
         return KeyEventResult.ignored;
       }
-      _seekRelative(const Duration(seconds: -5));
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.arrowRight) {
-      if (!widget.canControlPlayback || widget.isLive) {
-        return KeyEventResult.ignored;
-      }
-      _seekRelative(const Duration(seconds: 5));
+      _showDesktopControls();
+      unawaited(_seekRelative(Duration(seconds: seconds)));
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.arrowUp) {
+      _showDesktopControls();
       _setPlayerVolume(widget.controller.value.volume + 0.05);
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.arrowDown) {
+      _showDesktopControls();
       _setPlayerVolume(widget.controller.value.volume - 0.05);
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.keyM) {
+      _showDesktopControls();
       _toggleMute();
       return KeyEventResult.handled;
     }
@@ -4363,6 +4398,16 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                 0.0,
                 contentHeight - topEdge - subtitleBottom,
               );
+              final captionWidth = max(
+                1.0,
+                constraints.maxWidth - 40 - inset.horizontal,
+              );
+              // Give the text its final line width before FittedBox scales it
+              // down. Wrapping at the original size first can squeeze a long
+              // bilingual cue into a narrow column with empty space either side.
+              final lineHeight = _overlayStyle.subtitleFontSize * 1.2;
+              final reflow = ((lineHeight * 4 + 8) / max(1.0, captionHeight))
+                  .clamp(1.0, 1.65);
               return Stack(
                 fit: StackFit.expand,
                 children: [
@@ -4415,12 +4460,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                                 ),
                                 child: ConstrainedBox(
                                   constraints: BoxConstraints(
-                                    maxWidth: max(
-                                      1,
-                                      constraints.maxWidth -
-                                          40 -
-                                          inset.horizontal,
-                                    ),
+                                    maxWidth: captionWidth * reflow,
                                   ),
                                   child: Text(
                                     _currentSubtitle,
@@ -4436,7 +4476,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                                       shadows: _subtitleShadows,
                                     ),
                                     textAlign: TextAlign.center,
-                                    maxLines: 4,
+                                    maxLines: 12,
                                     overflow: TextOverflow.ellipsis,
                                   ),
                                 ),
@@ -4662,12 +4702,14 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
           !_isVerticalDragging &&
           (!_isSliderDragging || _awaitingSeek));
 
-  // The entire band between the title and the rail may be captions on
-  // a compact frame. Keep the playback status above that band.
+  // A long bilingual cue can reach the middle of even a wide frame.
+  // Keep the seek or buffering status above the caption band.
   bool get _cueInHeader =>
-      (_currentSubtitle.isNotEmpty || (!_isDragging && _seekTarget != null)) &&
-      !_isDesktopMode &&
-      (!widget.isFullScreen || MediaQuery.sizeOf(context).height < 380);
+      _currentSubtitle.isNotEmpty ||
+      (!_isDragging &&
+          _seekTarget != null &&
+          !_isDesktopMode &&
+          (!widget.isFullScreen || MediaQuery.sizeOf(context).height < 380));
 
   Widget _buildCue(EdgeInsets safe, bool muted) {
     return Positioned.fill(
@@ -4762,6 +4804,8 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
   @override
   Widget build(BuildContext context) {
     final videoValue = widget.controller.value;
+    final canDoubleTap =
+        !_isDesktopMode && widget.canControlPlayback && !widget.isLive;
     final safe = MediaQuery.paddingOf(context);
     final temporarilyMuted =
         widget.browserAutoplay?.isTemporarilyMuted(widget.controller) == true;
@@ -4831,12 +4875,13 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                 GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   excludeFromSemantics: true,
-                  onDoubleTap:
-                      _isDesktopMode ||
-                          !widget.canControlPlayback ||
-                          widget.isLive
-                      ? null
-                      : _togglePlayPause,
+                  onDoubleTapDown: canDoubleTap
+                      ? (details) => _doubleTapX = details.localPosition.dx
+                      : null,
+                  onDoubleTapCancel: canDoubleTap
+                      ? () => _doubleTapX = null
+                      : null,
+                  onDoubleTap: canDoubleTap ? _handlePictureDoubleTap : null,
                   child: _buildVideoContent(videoValue),
                 ),
                 if (_dragLabel.isNotEmpty && !_isDragging)
@@ -4928,7 +4973,9 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                                       controlsWidth,
                                       desktop: _isDesktopMode,
                                     );
-                                final iconSize = controlsWidth < 360
+                                final iconSize = widget.isFullScreen
+                                    ? 24.0
+                                    : controlsWidth < 360
                                     ? 20.0
                                     : 22.0;
                                 final playIconSize = controlsWidth < 360
@@ -4941,6 +4988,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                                     ? 0.0
                                     : 4.0;
                                 final playPauseControl = _PlayerIconButton(
+                                  key: const Key('playback_play_pause_button'),
                                   onPressed:
                                       widget.canControlPlayback ||
                                           _canResumeLocally
@@ -4981,9 +5029,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                                           build: (onChanged) =>
                                               _buildHoverVolumeControl(
                                                 widget.controller.value,
-                                                iconSize: widget.isFullScreen
-                                                    ? 24
-                                                    : 20,
+                                                iconSize: iconSize,
                                                 onChanged: onChanged,
                                               ),
                                           onPressed: () {
@@ -5311,7 +5357,13 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                                         for (final entry in controls)
                                           if (entry.visible) ...[
                                             SizedBox(width: controlGap),
-                                            entry.build(() {}),
+                                            ConstrainedBox(
+                                              constraints: BoxConstraints(
+                                                minWidth: _transportHeight,
+                                                minHeight: _transportHeight,
+                                              ),
+                                              child: entry.build(() {}),
+                                            ),
                                           ],
                                         if (showOverflow) ...[
                                           SizedBox(width: controlGap),
@@ -5447,11 +5499,17 @@ class _TimelinePreview extends StatefulWidget {
 class _TimelinePreviewState extends State<_TimelinePreview> {
   static const _trackInset = 12.0;
   double? _pointer;
+  Duration? _dragOrigin;
   bool _focused = false;
 
   @override
   void didUpdateWidget(_TimelinePreview oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!widget.dragging) {
+      _dragOrigin = null;
+    } else if (!oldWidget.dragging) {
+      _dragOrigin = oldWidget.current;
+    }
     if (!widget.canSeek ||
         !widget.visible ||
         widget.duration != oldWidget.duration) {
@@ -5546,11 +5604,9 @@ class _TimelinePreviewState extends State<_TimelinePreview> {
           );
     final x = _trackInset + span * (rtl ? 1 - fraction : fraction);
     final position = Duration(milliseconds: (fraction * duration).round());
-    final delta = position - widget.current;
-    final label = widget.dragging
-        ? '${delta.isNegative ? '−' : '+'}${formatPlayerDuration(delta.abs())}'
-        : formatPlayerDuration(position);
-    final extent = min(width, 98.0);
+    final delta = position - (_dragOrigin ?? widget.current);
+    final showDistance = widget.dragging && width >= 640;
+    final extent = min(width, showDistance ? 186.0 : 98.0);
     return Positioned(
       left: (x - extent / 2).clamp(0.0, width - extent),
       width: extent,
@@ -5567,16 +5623,35 @@ class _TimelinePreviewState extends State<_TimelinePreview> {
             ),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-              child: Text(
-                label,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
                 textDirection: TextDirection.ltr,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w600,
-                  height: 1.15,
-                  fontFeatures: [FontFeature.tabularFigures()],
-                ),
+                children: [
+                  Text(
+                    formatPlayerDuration(position),
+                    textDirection: TextDirection.ltr,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      height: 1.15,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                  if (showDistance) ...[
+                    const SizedBox(width: 10),
+                    Text(
+                      '${delta.isNegative ? '−' : '+'}${formatPlayerDuration(delta.abs())}',
+                      textDirection: TextDirection.ltr,
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 13,
+                        height: 1.15,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ],
               ),
             ),
           ),

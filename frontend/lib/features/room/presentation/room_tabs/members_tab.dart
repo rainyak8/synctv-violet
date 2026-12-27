@@ -1,66 +1,237 @@
 part of '../room_screen.dart';
 
+class RoomMemberRow extends StatelessWidget {
+  const RoomMemberRow({
+    super.key,
+    required this.member,
+    required this.isCreator,
+    required this.isMe,
+    required this.blocked,
+    required this.onReportMember,
+    required this.onReportUser,
+    required this.onToggleBlock,
+    this.onMakeAdmin,
+    this.onRemoveAdmin,
+    this.onRemove,
+  });
+
+  final SyncTvUser member;
+  final bool isCreator;
+  final bool isMe;
+  final bool blocked;
+  final VoidCallback onReportMember;
+  final VoidCallback onReportUser;
+  final VoidCallback onToggleBlock;
+  final VoidCallback? onMakeAdmin;
+  final VoidCallback? onRemoveAdmin;
+  final VoidCallback? onRemove;
+
+  Widget _menu(BuildContext context) {
+    final labels = context.l10n;
+    final danger = Theme.of(context).colorScheme.error;
+    Widget action(
+      IconData icon,
+      String title,
+      VoidCallback callback, {
+      bool destructive = false,
+    }) {
+      final ink = destructive ? danger : null;
+      return MenuItemButton(
+        leadingIcon: Icon(icon, size: 20, color: ink),
+        onPressed: callback,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: math.max(100, MediaQuery.sizeOf(context).width - 112),
+          ),
+          child: Text(title, style: TextStyle(color: ink)),
+        ),
+      );
+    }
+
+    return AppMenuAnchor(
+      menuChildren: [
+        if (onMakeAdmin case final callback?)
+          action(
+            Icons.admin_panel_settings_outlined,
+            labels.makeAdmin,
+            callback,
+          ),
+        if (onRemoveAdmin case final callback?)
+          action(Icons.remove_moderator_outlined, labels.removeAdmin, callback),
+        action(Icons.flag_outlined, labels.reportMember, onReportMember),
+        action(Icons.person_search_outlined, labels.reportUser, onReportUser),
+        action(
+          Icons.person_off_outlined,
+          blocked ? labels.unblockUser : labels.blockUser,
+          onToggleBlock,
+          destructive: !blocked,
+        ),
+        if (onRemove case final callback?)
+          action(
+            Icons.remove_circle_outline,
+            labels.removeMember,
+            callback,
+            destructive: true,
+          ),
+      ],
+      builder: (context, controller, _) => AppIconButton(
+        key: ValueKey('room_member_actions-${member.id}'),
+        icon: Icons.more_horiz_rounded,
+        tooltip: '${labels.moreActions} · ${member.username}',
+        onPressed: () =>
+            controller.isOpen ? controller.close() : controller.open(),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final online = member.onlineCount > 0;
+    final status = online
+        ? context.l10n.onlineConnections(member.connectionCount)
+        : context.l10n.offlineJoinedAt(
+            DateTime.fromMillisecondsSinceEpoch(member.createdAt * 1000)
+                .toString()
+                .substring(0, 10),
+          );
+    return Padding(
+      padding: const EdgeInsetsDirectional.fromSTEB(16, 8, 8, 8),
+      child: Row(
+        children: [
+          _RoomAvatarFrame(
+            highlighted: isCreator,
+            color: colors.primary,
+            child: AppAvatar(
+              name: member.username,
+              backgroundColor: colors.primary.withValues(alpha: 0.1),
+              foregroundColor: colors.primary,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    AppTooltip(
+                      message: member.username,
+                      excludeFromSemantics: true,
+                      child: Text(
+                        member.username,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    if (isMe)
+                      _RoomMiniBadge(
+                        label: context.l10n.me,
+                        color: colors.onSurfaceVariant,
+                      ),
+                    if (blocked)
+                      _RoomMiniBadge(
+                        label: context.l10n.userBlocked,
+                        color: colors.error,
+                      ),
+                    if (isCreator)
+                      _RoomMiniBadge(
+                        label: context.l10n.roomOwner,
+                        color: colors.tertiary,
+                      )
+                    else if (member.role.isRoomAdministrator)
+                      _RoomMiniBadge(
+                        label: context.l10n.administrator,
+                        color: colors.secondary,
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Row(
+                  children: [
+                    if (online) ...[
+                      Icon(
+                        Icons.circle,
+                        size: 6,
+                        color: theme.brightness == Brightness.dark
+                            ? AppColors.successOverlay
+                            : AppColors.successDeep,
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    Flexible(
+                      child: AppTooltip(
+                        message: status,
+                        excludeFromSemantics: true,
+                        child: Text(
+                          status,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: colors.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          if (!isMe) _menu(context),
+        ],
+      ),
+    );
+  }
+}
+
 mixin _RoomMembersTab on _RoomScreenBase {
   @override
   Widget _buildMembersTab() {
     final theme = Theme.of(context);
-    final primaryColor = Theme.of(context).primaryColor;
-
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.all(16.0),
+          padding: const EdgeInsetsDirectional.fromSTEB(16, 4, 8, 0),
           child: Row(
             children: [
               Expanded(
-                child: AppTooltip(
-                  message: context.l10n.roomPresenceSummary(
-                    _onlineMemberCount,
-                    _onlineGuestCount,
+                child: Text(
+                  context.l10n.roomMembers,
+                  style: theme.textTheme.labelLarge?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
                   ),
-                  child: Text(
-                    context.l10n.roomOnlineTotal(
-                      _onlineMemberCount + _onlineGuestCount,
-                    ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontWeight: FontWeight.bold,
-                      fontSize: 16,
-                    ),
-                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                 ),
               ),
-              const SizedBox(width: 8),
-              AppBadge(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 6,
-                ),
-                borderRadius: BorderRadius.circular(20),
-                icon: Icons.circle,
-                iconSize: 8,
-                color: AppColors.success,
-                backgroundColor: AppColors.success.withValues(alpha: 0.1),
-                textStyle: const TextStyle(
-                  color: AppColors.success,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 12,
-                ),
-                label: Text(context.l10n.live),
+              AppIconButton(
+                tooltip: _membersLoading
+                    ? context.l10n.refreshingMembers
+                    : context.l10n.refresh,
+                icon: Icons.refresh_rounded,
+                loading: _membersLoading,
+                onPressed: _observeRoomMembers,
               ),
             ],
           ),
         ),
         Expanded(
           child: AppRefreshIndicator(
-            onRefresh: () async => _observeRoomMembers(),
+            onRefresh: _observeRoomMembers,
             child: AppListView.builder(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
+              physics: const AlwaysScrollableScrollPhysics(),
               itemCount: _members.length,
               itemBuilder: (context, index) {
                 final member = _members[index];
-
                 final viewerIsCreator = _isRoomCreator;
                 final viewerIsRoomAdmin =
                     _selfMember?.role ==
@@ -89,198 +260,33 @@ mixin _RoomMembersTab on _RoomScreenBase {
                     _canManageMemberPermissions && viewerLevel > targetLevel;
                 final canKick = _canRemoveMembers && viewerLevel > targetLevel;
 
-                final memberActions = <Widget>[
-                  if (!isMe) ...[
-                    if (!isTargetCreator &&
-                        canManageRole &&
-                        member.role.isRoomMember)
-                      AppIconButton(
-                        icon: Icons.admin_panel_settings_outlined,
-                        tooltip: context.l10n.makeAdmin,
-                        onPressed: () => _setRoomAdmin(member),
-                        size: AppIconButtonSize.sm,
-                        iconSize: 18,
-                        style: AppIconButtonStyle.tonal,
-                      ),
-                    if (!isTargetCreator && canManageRole && isTargetAdmin)
-                      AppIconButton(
-                        icon: Icons.remove_moderator_outlined,
-                        tooltip: context.l10n.removeAdmin,
-                        onPressed: () => _removeRoomAdmin(member),
-                        size: AppIconButtonSize.sm,
-                        iconSize: 18,
-                        style: AppIconButtonStyle.outlined,
-                      ),
-                    if (!isTargetCreator && canKick)
-                      AppIconButton(
-                        icon: Icons.remove_circle_outline,
-                        tooltip: context.l10n.removeMember,
-                        onPressed: () => _kickMember(member),
-                        size: AppIconButtonSize.sm,
-                        iconSize: 18,
-                        style: AppIconButtonStyle.destructiveSubtle,
-                      ),
-                    AppIconButton(
-                      icon: Icons.flag_outlined,
-                      tooltip: context.l10n.reportMember,
-                      onPressed: () => _showReportRoomMemberDialog(member),
-                      size: AppIconButtonSize.sm,
-                      iconSize: 18,
-                      style: AppIconButtonStyle.outlined,
-                    ),
-                    AppIconButton(
-                      icon: Icons.person_search_outlined,
-                      tooltip: context.l10n.reportUser,
-                      onPressed: () => _showReportUserDialog(member),
-                      size: AppIconButtonSize.sm,
-                      iconSize: 18,
-                      style: AppIconButtonStyle.outlined,
-                    ),
-                    AppIconButton(
-                      icon: Icons.person_off_outlined,
-                      tooltip: isBlocked
-                          ? context.l10n.unblockUser
-                          : context.l10n.blockUser,
-                      onPressed: isBlocked
-                          ? () => _unblockUserFromRoom(member)
-                          : () => _blockUser(
-                              userId: member.id,
-                              username: member.username,
-                            ),
-                      size: AppIconButtonSize.sm,
-                      iconSize: 18,
-                      style: isBlocked
-                          ? AppIconButtonStyle.tonal
-                          : AppIconButtonStyle.destructiveSubtle,
-                    ),
-                  ],
-                ];
-
-                return AppPanelSurface(
-                  margin: const EdgeInsets.only(bottom: 8),
-                  color: theme.cardColor,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: theme.dividerColor.withValues(alpha: 0.1),
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 12,
-                    ),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Stack(
-                          children: [
-                            _RoomAvatarFrame(
-                              highlighted: isTargetCreator,
-                              color: primaryColor,
-                              child: AppAvatar(
-                                name: member.username,
-                                backgroundColor: primaryColor.withValues(
-                                  alpha: 0.1,
-                                ),
-                                foregroundColor: primaryColor,
-                              ),
-                            ),
-                            if (isTargetCreator)
-                              const Positioned(
-                                right: 0,
-                                bottom: 0,
-                                child: Icon(
-                                  Icons.star,
-                                  size: 14,
-                                  color: AppColors.warning,
-                                ),
-                              ),
-                          ],
+                return RoomMemberRow(
+                  key: ValueKey(member.id),
+                  member: member,
+                  isMe: isMe,
+                  isCreator: isTargetCreator,
+                  blocked: isBlocked,
+                  onMakeAdmin:
+                      !isTargetCreator &&
+                          canManageRole &&
+                          member.role.isRoomMember
+                      ? () => _setRoomAdmin(member)
+                      : null,
+                  onRemoveAdmin:
+                      !isTargetCreator && canManageRole && isTargetAdmin
+                      ? () => _removeRoomAdmin(member)
+                      : null,
+                  onRemove: !isTargetCreator && canKick
+                      ? () => _kickMember(member)
+                      : null,
+                  onReportMember: () => _showReportRoomMemberDialog(member),
+                  onReportUser: () => _showReportUserDialog(member),
+                  onToggleBlock: isBlocked
+                      ? () => _unblockUserFromRoom(member)
+                      : () => _blockUser(
+                          userId: member.id,
+                          username: member.username,
                         ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Wrap(
-                                spacing: 8,
-                                runSpacing: 4,
-                                crossAxisAlignment: WrapCrossAlignment.center,
-                                children: [
-                                  ConstrainedBox(
-                                    constraints: const BoxConstraints(
-                                      maxWidth: 132,
-                                    ),
-                                    child: Text(
-                                      member.username,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.bold,
-                                      ),
-                                    ),
-                                  ),
-                                  if (isMe)
-                                    _RoomMiniBadge(
-                                      label: context.l10n.me,
-                                      color: theme.primaryColor,
-                                    ),
-                                  if (isBlocked)
-                                    _RoomMiniBadge(
-                                      label: context.l10n.userBlocked,
-                                      color: theme.colorScheme.error,
-                                    ),
-                                  if (isTargetAdmin) ...[
-                                    _RoomMiniBadge(
-                                      label: context.l10n.administrator,
-                                      color: Colors.blue,
-                                      borderSide: BorderSide(
-                                        color: Colors.blue.withValues(
-                                          alpha: 0.5,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ],
-                              ),
-                              const SizedBox(height: 4),
-                              Text(
-                                member.onlineCount > 0
-                                    ? context.l10n.onlineConnections(
-                                        member.connectionCount,
-                                      )
-                                    : context.l10n.offlineJoinedAt(
-                                        DateTime.fromMillisecondsSinceEpoch(
-                                          member.createdAt * 1000,
-                                        ).toString().substring(0, 10),
-                                      ),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  color: member.onlineCount > 0
-                                      ? AppColors.success
-                                      : theme.disabledColor,
-                                  fontSize: 12,
-                                ),
-                              ),
-                              if (memberActions.isNotEmpty) ...[
-                                const SizedBox(height: 8),
-                                Align(
-                                  alignment: Alignment.centerRight,
-                                  child: Wrap(
-                                    alignment: WrapAlignment.end,
-                                    spacing: 4,
-                                    runSpacing: 4,
-                                    children: memberActions,
-                                  ),
-                                ),
-                              ],
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
                 );
               },
             ),
