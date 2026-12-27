@@ -185,6 +185,62 @@ bool shouldFollowRoomSeek({
       );
 }
 
+/// A playing seek waits for the next keyframe while the room clock advances.
+/// Offer one local alignment when both positions are in a continuous buffer.
+/// Ordinary clock snapshots and retries must not renew that opportunity.
+class BufferedSeekAlignment {
+  bool _pending = false;
+
+  void cancel() => _pending = false;
+
+  void observe({
+    required SyncTvPlaybackStatus? previous,
+    required SyncTvPlaybackStatus next,
+    required PlaybackModeConfig config,
+  }) {
+    if (config.freeModeEnabled ||
+        !next.isPlaying ||
+        next.entry?.live != false ||
+        previous == null ||
+        !previous.hasSamePlaybackSource(next)) {
+      cancel();
+    } else if (roomPlaybackCommandChanged(previous: previous, next: next)) {
+      _pending =
+          previous.isPlaying &&
+          roomPositionJumped(
+            previous: previous,
+            next: next,
+            driftThresholdSeconds: config.manualSeekDriftThresholdSeconds,
+          );
+    }
+  }
+
+  bool take({
+    required Duration? sinceSeek,
+    required PlaybackSyncTarget target,
+    required Duration position,
+    required double playbackRate,
+    required Iterable<(Duration, Duration)> buffered,
+  }) {
+    if (!_pending || sinceSeek == null) return false;
+    if (sinceSeek >= const Duration(seconds: 12) || target.isAtEnd) {
+      cancel();
+      return false;
+    }
+    if (sinceSeek < const Duration(milliseconds: 800)) return false;
+    final through = (target.positionSeconds + playbackRate) * 1000;
+    final ready = buffered.any(
+      (r) =>
+          r.$1 <= position &&
+          position < r.$2 &&
+          r.$1.inMilliseconds <= target.positionSeconds * 1000 &&
+          r.$2.inMilliseconds >= through,
+    );
+    if (ready) cancel();
+    return ready;
+  }
+}
+
 /// Only a real browser position can confirm that the startup hint worked.
 /// Keep normal open alignment when native HLS ignored it or the room jumped.
 bool openedAtRoomPosition({

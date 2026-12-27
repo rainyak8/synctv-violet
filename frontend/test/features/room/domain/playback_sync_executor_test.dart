@@ -117,6 +117,103 @@ void main() {
     });
   }
 
+  group('playing seek completion', () {
+    final before = status(currentTime: 1).copyWith(version: 5);
+    final after = status().copyWith(version: 6, clientOperationId: 'seek');
+    final span = (const Duration(seconds: 8), const Duration(seconds: 12));
+    const config = PlaybackModeConfig();
+    const target = PlaybackSyncTarget(positionSeconds: 10);
+    const behind = Duration(milliseconds: 9280);
+    late BufferedSeekAlignment alignment;
+    setUp(() {
+      alignment = BufferedSeekAlignment()
+        ..observe(previous: before, next: after, config: config);
+    });
+
+    bool take({
+      int elapsed = 2000,
+      double speed = 1,
+      List<(Duration, Duration)>? ranges,
+    }) => alignment.take(
+      sinceSeek: Duration(milliseconds: elapsed),
+      target: target,
+      position: behind,
+      playbackRate: speed,
+      buffered: ranges ?? [span],
+    );
+
+    test('one correction after a 720 ms stall, none on replay', () async {
+      final player = _FakeSyncPlayer(position: behind, isPlaying: true);
+      await run(player, after);
+      expect(player.ops, isEmpty);
+      expect(take(elapsed: 799), isFalse);
+      expect(take(ranges: []), isFalse);
+      await run(player, after, forceSeek: take());
+      expect(player.ops, ['seek:10000']);
+      alignment.observe(previous: after, next: after, config: config);
+      player.position = behind;
+      await run(player, after, forceSeek: take());
+      expect(player.ops, ['seek:10000']);
+    });
+
+    test('do not cross a hole or shorten the one-second reserve at 1.5x', () {
+      expect(
+        take(
+          ranges: [
+            (span.$1, const Duration(milliseconds: 9400)),
+            (const Duration(milliseconds: 9800), span.$2),
+          ],
+        ),
+        isFalse,
+      );
+      expect(
+        take(
+          speed: 1.5,
+          ranges: [(span.$1, const Duration(milliseconds: 11499))],
+        ),
+        isFalse,
+      );
+      expect(take(speed: 1.5), isTrue);
+      expect(take(speed: 1.5), isFalse);
+    });
+
+    test('leave a nearly aligned player alone', () async {
+      final player = _FakeSyncPlayer(
+        position: const Duration(milliseconds: 9880),
+        isPlaying: true,
+      );
+      await run(player, after, forceSeek: take());
+      expect(player.ops, isEmpty);
+      expect(take(), isFalse);
+    });
+
+    test('pause, changed source, new speed and free mode supersede a seek', () {
+      for (final next in [
+        after.copyWith(isPlaying: false),
+        status(live: true),
+        after.copyWith(version: 7, playbackRate: 1.5),
+      ]) {
+        alignment.observe(previous: before, next: after, config: config);
+        alignment.observe(previous: after, next: next, config: config);
+        expect(take(), isFalse);
+      }
+      alignment.observe(
+        previous: before,
+        next: after,
+        config: const PlaybackModeConfig(freeModeEnabled: true),
+      );
+      expect(take(), isFalse);
+    });
+
+    test('expiry and cancellation prevent stale catch-up', () {
+      expect(take(elapsed: 12000), isFalse);
+      expect(take(), isFalse);
+      alignment.observe(previous: before, next: after, config: config);
+      alignment.cancel();
+      expect(take(), isFalse);
+    });
+  });
+
   test(
     'sync corrects rate, pauses, and skips seek inside drift tolerance',
     () async {

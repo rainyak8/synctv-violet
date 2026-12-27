@@ -509,6 +509,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
   bool _pausedBySystem = false;
   int _playbackSyncGeneration = 0;
   final _sincePlaybackSeek = Stopwatch();
+  final _seekAlignment = BufferedSeekAlignment();
   final PlaybackOperationTracker<SyncTvPlaybackStatus>
   _playbackOperationTracker = PlaybackOperationTracker();
   bool _serverTimeSyncInFlight = false;
@@ -2329,6 +2330,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
   }
 
   void _invalidatePlaybackSync() {
+    _seekAlignment.cancel();
     _playbackSyncGeneration++;
     _syncReleaseTimer?.cancel();
     _syncReleaseTimer = null;
@@ -2339,6 +2341,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     SyncTvPlaybackStatus status, {
     bool forceSeek = false,
     bool alignOnOpen = false,
+    bool finishPlayingSeek = false,
     bool newRoomCommand = false,
     Duration? localResume,
   }) async {
@@ -2389,6 +2392,24 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
             );
       Duration? openedAt;
       var alreadyAligned = false;
+      if (finishPlayingSeek) {
+        // The polled value can lag the browser by an entire tick. Only
+        // complete the original seek if the browser itself is still behind.
+        try {
+          openedAt = await controller.position;
+        } catch (_) {
+          return;
+        }
+        if (!isCurrentSync() ||
+            openedAt == null ||
+            !controller.value.isPlaying ||
+            controller.value.isBuffering ||
+            _playbackModeConfig.freeModeEnabled ||
+            _playbackSyncTarget(status, controller).positionSeconds <=
+                openedAt.inMilliseconds / 1000) {
+          return;
+        }
+      }
       if (kIsWeb &&
           alignOnOpen &&
           status.entry?.live != true &&
@@ -2443,7 +2464,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
         status: targetStatus,
         config: _playbackModeConfig,
         deferAutoSeek: deferAutoSeek || alreadyAligned,
-        forceSeek: !alreadyAligned && (forceSeek || align),
+        forceSeek: !alreadyAligned && (forceSeek || align || finishPlayingSeek),
         isCurrentSync: isCurrentSync,
         onPlayerMutated: () => _refreshPlaybackUi(controller),
         onSyncError: (error) {
@@ -2513,6 +2534,24 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
                 _playbackModeConfig.autoSeekDriftThresholdSeconds,
             freeModeEnabled: _playbackModeConfig.freeModeEnabled,
           );
+      final value = controller.value;
+      if (kIsWeb &&
+          !positionRequiresCorrection &&
+          targetIsPlaying &&
+          value.isPlaying &&
+          !value.isBuffering &&
+          _seekAlignment.take(
+            sinceSeek: _sincePlaybackSeek.isRunning
+                ? _sincePlaybackSeek.elapsed
+                : null,
+            target: target,
+            position: value.position,
+            playbackRate: status.playbackRate,
+            buffered: value.buffered.map((r) => (r.start, r.end)),
+          )) {
+        unawaited(_performSync(status, finishPlayingSeek: true));
+        return;
+      }
     }
 
     if (playbackSyncCorrectionRequired(
@@ -3004,6 +3043,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
 
   void _handleUserSeek(Duration position) {
     if (_isCurrentPlaybackLive) return;
+    _seekAlignment.cancel();
     _recordPlaybackSeek();
     _dispatchPlaybackControlIntent(
       _newPlaybackControlIntent(
@@ -3204,6 +3244,15 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     final sourceChanged =
         previousStatus != null &&
         (!previousStatus.hasSamePlaybackSource(status) || generationChanged);
+    if (sourceChanged || recoveredRoomClock || !status.isPlaying) {
+      _seekAlignment.cancel();
+    } else if (kIsWeb && (hasRoomClock || skipPlayerSync)) {
+      _seekAlignment.observe(
+        previous: previousStatus,
+        next: status,
+        config: _playbackModeConfig,
+      );
+    }
     // An errored controller is rebuilt on the next status push. Status pushes
     // arrive about once per second, so without a cooldown a source that keeps
     // failing (or an error surfaced on every push) turns into a rebuild
@@ -3797,6 +3846,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       }
       _videoPlayerController = newController;
       _sincePlaybackSeek.stop();
+      _seekAlignment.cancel();
       if (usingDirect) {
         _directSession.beginPlayback(mkv: isMkvPlaybackUrl(url));
       }
