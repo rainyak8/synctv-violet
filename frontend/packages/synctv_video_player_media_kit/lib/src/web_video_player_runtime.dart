@@ -132,6 +132,7 @@ class WebVideoPlayerRuntime
   String? _readerFailure;
   WebPlaybackEngine? _engineKind;
   bool _mkvHls = false;
+  void Function()? _retryWithoutHevc;
   void Function()? _onAdaptiveSeek;
   bool _sharpeningEnabled = true;
   web.SVGSVGElement? _sharpeningSvg;
@@ -563,6 +564,31 @@ class WebVideoPlayerRuntime
     });
   }
 
+  // Keep the signed provider URL byte-for-byte intact, including escaping.
+  // Explicit quality choices and third-party manifests never opt in.
+  String? _hevcMaster(String source) {
+    if (!_mkvHls) return null;
+    const path = '/api/violet-mkv/v1/';
+    final prefix = source.startsWith(path)
+        ? path
+        : web.window.location.origin + path;
+    if (!source.startsWith(prefix)) return null;
+    if (!const ['master', 'external'].any(
+      (name) => source.startsWith(
+        '$name.m3u8/api/playback-providers/',
+        prefix.length,
+      ),
+    )) {
+      return null;
+    }
+    if (!web.MediaSource.isTypeSupported(
+      'video/mp4; codecs="hvc1.2.4.L153.B0, mp4a.40.2"',
+    )) {
+      return null;
+    }
+    return source.replaceRange(prefix.length, prefix.length, 'hevc-');
+  }
+
   Future<bool> _openHls(
     String uri,
     int generation,
@@ -577,6 +603,23 @@ class WebVideoPlayerRuntime
         message: 'HLS.js cannot initialize in this browser.',
       );
     }
+    _attachHls(
+      constructor,
+      uri,
+      generation,
+      startSeconds,
+      hevc: _hevcMaster(uri),
+    );
+    return true;
+  }
+
+  void _attachHls(
+    JSFunction constructor,
+    String uri,
+    int generation,
+    double? startSeconds, {
+    String? hevc,
+  }) {
     final rendition = _renditionPath.firstMatch(Uri.parse(uri).path)?[1];
     final rewindSeconds = rendition == null
         ? 24
@@ -669,6 +712,27 @@ class WebVideoPlayerRuntime
     }.jsify();
     final hls = constructor.callAsConstructor<JSObject>(config);
     _engine = hls;
+    if (hevc != null) {
+      _retryWithoutHevc = () {
+        _retryWithoutHevc = null;
+        final position = _video.currentTime;
+        final playing = !_video.paused;
+        // Invalidate the old callbacks before destroy can fire more errors.
+        _engine = null;
+        _engineCallbacks.clear();
+        _playback.pause();
+        hls.callMethod<JSAny?>('destroy'.toJS);
+        _video.removeAttribute('src');
+        _video.load();
+        _attachHls(
+          constructor,
+          uri,
+          generation,
+          position.isFinite && position > 0 ? position : startSeconds,
+        );
+        if (playing) unawaited(play().catchError(reportOpenError));
+      };
+    }
 
     final events = constructor.getProperty<JSObject>('Events'.toJS);
     final fatalErrorPolicy = WebHlsFatalErrorPolicy();
@@ -680,11 +744,18 @@ class WebVideoPlayerRuntime
       );
       // All levels of a rendition use the same signed grant. Stop before
       // hls.js can try another level after that grant has been rejected.
-      if (rendition != null &&
+      if ((rendition != null || hevc != null) &&
           (statusCode == 401 || statusCode == 403 || statusCode == 410)) {
         denied = true;
+        _retryWithoutHevc = null;
         hls.callMethod<JSAny?>('stopLoad'.toJS);
         _reportHlsFatal(data, statusCode: statusCode);
+        return;
+      }
+      final retry = _retryWithoutHevc;
+      if (retry != null &&
+          (statusCode == 404 || _readBool(data, 'fatal') == true)) {
+        retry();
         return;
       }
       // hls.js emits ERROR as fatal only after its internal retries are
@@ -711,7 +782,7 @@ class WebVideoPlayerRuntime
         case WebHlsFatalErrorAction.startLoad:
           if (details == 'manifestLoadError' ||
               details == 'manifestLoadTimeOut') {
-            hls.callMethod<JSAny?>('loadSource'.toJS, uri.toJS);
+            hls.callMethod<JSAny?>('loadSource'.toJS, (hevc ?? uri).toJS);
           } else {
             hls.callMethod<JSAny?>('startLoad'.toJS);
           }
@@ -733,6 +804,19 @@ class WebVideoPlayerRuntime
       _,
       _,
     ) {
+      // The gateway returns ordinary AVC playlists for non-HEVC files.
+      // Only a real HEVC child warrants another attempt on decode failure.
+      if (hevc != null &&
+          !_readObjectArray(hls, 'levels').any((level) {
+            final child = _readString(level, 'uri');
+            final path = child == null ? null : Uri.tryParse(child)?.path;
+            return path != null &&
+                path.startsWith(
+                  '/api/violet-mkv/v1/hevc-video.m3u8/api/playback-providers/',
+                );
+          })) {
+        _retryWithoutHevc = null;
+      }
       if (adaptive && bufferedSegments < 2) {
         hls.setProperty('autoLevelCapping'.toJS, 0.toJS);
       }
@@ -776,9 +860,10 @@ class WebVideoPlayerRuntime
         _emitAdaptiveTracks();
       }
     });
-    hls.callMethod<JSAny?>('loadSource'.toJS, uri.toJS);
-    hls.callMethod<JSAny?>('attachMedia'.toJS, _video);
-    return true;
+    hls.callMethod<JSAny?>('loadSource'.toJS, (hevc ?? uri).toJS);
+    if (identical(hls, _engine)) {
+      hls.callMethod<JSAny?>('attachMedia'.toJS, _video);
+    }
   }
 
   Future<bool> _openDash(String uri, int generation) async {
@@ -1523,6 +1608,11 @@ class WebVideoPlayerRuntime
         // itself guards the same null case), and MEDIA_ERR_ABORTED fires when
         // the source is swapped. Neither should tear the player down.
         if (error == null || error.code == 1) return;
+        final retry = _retryWithoutHevc;
+        if (retry != null) {
+          retry();
+          return;
+        }
         final original = _nativeRetry;
         if (_reader != null) {
           _releaseReader(failed: true);
@@ -1803,6 +1893,7 @@ class WebVideoPlayerRuntime
   @override
   void reportOpenError(Object error, StackTrace stackTrace) {
     if (_disposed || _events.isClosed) return;
+    _retryWithoutHevc = null;
     if (_directMonitor != null) {
       if (!_directMonitor!.isActive) return;
       _directMonitor?.cancel();
@@ -1823,6 +1914,7 @@ class WebVideoPlayerRuntime
   }
 
   Future<void> _resetMedia() async {
+    _retryWithoutHevc = null;
     _releaseReader();
     _readerFailure = null;
     _fullscreen.reset();
