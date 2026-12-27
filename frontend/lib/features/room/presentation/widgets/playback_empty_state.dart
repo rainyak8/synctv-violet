@@ -9,6 +9,7 @@ import 'package:synctv_app/core/presentation/widgets/app_form_controls.dart';
 class PlaybackEmptyState extends StatelessWidget {
   final String? roomName;
   final String? loadingTitle;
+  final ({String label, VoidCallback onPressed})? loadingAction;
   final String? error;
   final bool loading;
   final bool hasPlayback;
@@ -20,6 +21,7 @@ class PlaybackEmptyState extends StatelessWidget {
     super.key,
     this.roomName,
     this.loadingTitle,
+    this.loadingAction,
     required this.error,
     required this.loading,
     required this.hasPlayback,
@@ -43,13 +45,19 @@ class PlaybackEmptyState extends StatelessWidget {
     }
     final title = loadingTitle?.trim();
     // Some providers fall back to the original URL for a missing name.
+    final safeTitle =
+        title != null &&
+        title.isNotEmpty &&
+        !RegExp(r'://|[?&][^=\s]+=').hasMatch(title);
     if (loading &&
         error == null &&
         hasPlayback &&
-        title != null &&
-        title.isNotEmpty &&
-        !RegExp(r'://|[?&][^=\s]+=').hasMatch(title)) {
-      return _LoadingMedia(title: title, label: message);
+        (safeTitle || loadingAction != null)) {
+      return _LoadingMedia(
+        title: safeTitle ? title : null,
+        label: message,
+        action: loadingAction,
+      );
     }
     final retry = error != null && !loading && onReload != null;
     return ColoredBox(
@@ -142,10 +150,15 @@ class PlaybackEmptyState extends StatelessWidget {
 /// Show the episode while it opens. Elapsed time is real wait time and
 /// conveys no estimate of remaining transfer or transcoding progress.
 class _LoadingMedia extends StatefulWidget {
-  const _LoadingMedia({required this.title, required this.label});
+  const _LoadingMedia({
+    required this.title,
+    required this.label,
+    required this.action,
+  });
 
-  final String title;
+  final String? title;
   final String label;
+  final ({String label, VoidCallback onPressed})? action;
 
   @override
   State<_LoadingMedia> createState() => _LoadingMediaState();
@@ -177,63 +190,104 @@ class _LoadingMediaState extends State<_LoadingMedia> {
       child: LayoutBuilder(
         builder: (context, bounds) {
           final compact = bounds.maxHeight < 260 || bounds.maxWidth < 500;
+          final action = _seconds >= 7 ? widget.action : null;
+          final reserve = action != null && bounds.maxHeight >= 134;
           final elapsed = _seconds == 0
               ? ''
               : '  ·  ${_seconds ~/ 60}:${(_seconds % 60).toString().padLeft(2, '0')}';
+          final label = Semantics(
+            liveRegion: true,
+            child: Text(
+              '${widget.label}$elapsed',
+              semanticsLabel: widget.label,
+              maxLines: 1,
+              style: type.bodyMedium?.copyWith(
+                color: Colors.white70,
+                fontSize: compact ? 13 : 15,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          );
+          final status = Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const ExcludeSemantics(
+                child: AppLoadingIndicator(
+                  centered: false,
+                  size: AppLoadingSize.sm,
+                  color: AppColors.playerAccent,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Flexible(
+                child: FittedBox(fit: BoxFit.scaleDown, child: label),
+              ),
+            ],
+          );
+          final gap = compact ? (action == null ? 14.0 : 6.0) : 18.0;
+          final bottom = reserve
+              ? 56.0
+              : (compact && bounds.maxHeight >= 110 ? 28.0 : 8.0);
           return Center(
             child: Padding(
-              padding: EdgeInsets.fromLTRB(24, 8, 24, compact ? 28 : 8),
+              padding: EdgeInsets.fromLTRB(16, 8, 16, bottom),
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 600),
-                child: AppSingleChildScrollView(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        widget.title,
-                        textAlign: TextAlign.center,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: type.titleLarge?.copyWith(
-                          fontSize: compact ? 18 : 26,
-                          fontWeight: FontWeight.w700,
-                          color: Colors.white,
-                          height: 1.25,
-                        ),
-                      ),
-                      SizedBox(height: compact ? 14 : 18),
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const ExcludeSemantics(
-                            child: AppLoadingIndicator(
-                              centered: false,
-                              size: AppLoadingSize.sm,
-                              color: AppColors.playerAccent,
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          Flexible(
-                            child: Semantics(
-                              liveRegion: true,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (widget.title case final title?)
+                      Flexible(
+                        child: LayoutBuilder(
+                          builder: (context, remaining) {
+                            // The timer and the local action take priority over
+                            // another line of an unusually long episode title.
+                            final size = compact ? 18.0 : 26.0;
+                            final line =
+                                MediaQuery.textScalerOf(context).scale(size) *
+                                1.25;
+                            final space = remaining.maxHeight - gap;
+                            if (space < line) return const SizedBox.shrink();
+                            return Padding(
+                              padding: EdgeInsets.only(bottom: gap),
                               child: Text(
-                                '${widget.label}$elapsed',
-                                semanticsLabel: widget.label,
+                                title,
                                 textAlign: TextAlign.center,
-                                style: type.bodyMedium?.copyWith(
-                                  color: Colors.white70,
-                                  fontSize: compact ? 13 : 15,
-                                  fontFeatures: const [
-                                    FontFeature.tabularFigures(),
-                                  ],
+                                maxLines: space >= line * 2 ? 2 : 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: type.titleLarge?.copyWith(
+                                  fontSize: size,
+                                  fontWeight: FontWeight.w700,
+                                  color: Colors.white,
+                                  height: 1.25,
                                 ),
                               ),
-                            ),
+                            );
+                          },
+                        ),
+                      ),
+                    status,
+                    if (action != null) ...[
+                      SizedBox(height: compact ? 6 : 18),
+                      MediaQuery.withClampedTextScaling(
+                        maxScaleFactor: compact ? 1.4 : 2,
+                        child: AppOverlayActionButton(
+                          key: const Key('playback_loading_quality'),
+                          label: action.label,
+                          fitLabel: true,
+                          onPressed: action.onPressed,
+                          foregroundColor: Colors.white,
+                          backgroundColor: const Color(0xff303035),
+                          minimumSize: const Size(120, 44),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 16,
+                            vertical: 8,
                           ),
-                        ],
+                          borderRadius: 5,
+                        ),
                       ),
                     ],
-                  ),
+                  ],
                 ),
               ),
             ),

@@ -364,6 +364,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
   VideoPlayerController? _videoPlayerController;
   VideoPlayerController? _initializingVideoPlayerController;
   Completer<void>? _cancelOpening;
+  Duration? _openingLocalResume;
   StreamSubscription<AdaptiveVideoTrackSnapshot>?
   _adaptiveVideoTracksSubscription;
   AdaptiveVideoTrackSnapshot _adaptiveVideoTracks =
@@ -495,6 +496,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
 
   // Sync state
   bool _isSyncing = false;
+  Timer? _syncReleaseTimer;
   bool _awaitingRoomClock = false;
   bool _pausedBySystem = false;
   int _playbackSyncGeneration = 0;
@@ -1069,8 +1071,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
           !_pictureInPicture.active.value &&
           !_playbackModeConfig.freeModeEnabled;
       if (_pausedBySystem && !_isDisposing) {
-        _playbackSyncGeneration++;
-        _isSyncing = false;
+        _invalidatePlaybackSync();
         final controller = _videoPlayerController;
         if (controller != null &&
             controller.value.isInitialized &&
@@ -1571,8 +1572,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
         // Retain local playback. A connected transport, heartbeat or a new
         // signed URL alone cannot tell us what happened to the room clock.
         _awaitingRoomClock = true;
-        _playbackSyncGeneration++;
-        _isSyncing = false;
+        _invalidatePlaybackSync();
         _invalidateRealtimeMembership();
         if (!_realtimeDisconnectBus.isClosed) {
           _realtimeDisconnectBus.add(null);
@@ -2320,6 +2320,13 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     );
   }
 
+  void _invalidatePlaybackSync() {
+    _playbackSyncGeneration++;
+    _syncReleaseTimer?.cancel();
+    _syncReleaseTimer = null;
+    _isSyncing = false;
+  }
+
   Future<void> _performSync(
     SyncTvPlaybackStatus status, {
     bool forceSeek = false,
@@ -2346,7 +2353,12 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
           newRoomCommand: newRoomCommand,
           awaitingRoomClock: _awaitingRoomClock,
         );
-    if (!canDrivePlayer()) return;
+    if (!mounted ||
+        _isDisposing ||
+        !identical(_currentStatus, status) ||
+        !canDrivePlayer()) {
+      return;
+    }
     final syncGeneration = ++_playbackSyncGeneration;
     bool isCurrentSync() =>
         mounted &&
@@ -2354,7 +2366,8 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
         identical(_currentStatus, status) &&
         identical(_videoPlayerController, controller) &&
         canDrivePlayer();
-    if (!isCurrentSync()) return;
+    _syncReleaseTimer?.cancel();
+    _syncReleaseTimer = null;
     _isSyncing = true;
 
     try {
@@ -2437,11 +2450,14 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       // (danmaku fetch, status reporting) resumes; releasing immediately
       // would let mid-seek positions echo back as drift. A newer sync
       // supersedes this release via the generation check.
-      Future.delayed(const Duration(milliseconds: 800), () {
-        if (mounted && syncGeneration == _playbackSyncGeneration) {
+      if (mounted &&
+          !_isDisposing &&
+          syncGeneration == _playbackSyncGeneration) {
+        _syncReleaseTimer = Timer(const Duration(milliseconds: 800), () {
+          _syncReleaseTimer = null;
           _isSyncing = false;
-        }
-      });
+        });
+      }
     }
   }
 
@@ -3525,6 +3541,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       _cancelSupersededVideoLoad();
       _disposeVideoControllerImmediately(invalidateInitialization: false);
       _initializingVideoSourceKey = sourceKey;
+      _openingLocalResume = localResume;
     }
     if (mounted) {
       setState(() {
@@ -3817,6 +3834,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     } finally {
       if (identical(_cancelOpening, cancelled)) {
         _cancelOpening = null;
+        _openingLocalResume = null;
         _initializingVideoPlayerController = null;
         _initializingVideoSourceKey = null;
       }
@@ -3825,6 +3843,11 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
 
   bool _fallbackToOriginal(Object error) {
     if (!_viewerQuality.fallback(error)) return false;
+    if (_isVideoLoading) {
+      // The waiting screen should reflect the route we are now opening.
+      _videoPresentationRevision.value++;
+      setState(() {});
+    }
     AppNotifications.showInfo(
       context,
       Localizations.localeOf(context).languageCode == 'zh'
@@ -4125,20 +4148,66 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     ];
   }
 
+  ({String label, VoidCallback onPressed})? get _openingQualityAction {
+    final selected = _viewerQuality.selected;
+    final opening = _currentStatus;
+    final source = _initializingVideoSourceKey;
+    if (selected == null || opening == null || source == null) return null;
+    final revision = _videoPresentationRevision.value;
+    final original = selected == ViewerQuality.original;
+    final zh = Localizations.localeOf(context).languageCode == 'zh';
+    return (
+      label: original
+          ? (zh ? '改用流畅 480p' : 'Switch to 480p')
+          : (zh ? '切回原画' : 'Return to original'),
+      onPressed: () {
+        final status = _currentStatus;
+        if (!mounted ||
+            _isDisposing ||
+            !_isVideoLoading ||
+            _roomSessionError != null ||
+            _videoError != null ||
+            _videoPlayerController != null ||
+            _videoPresentationRevision.value != revision ||
+            _initializingVideoSourceKey != source ||
+            _viewerQuality.selected != selected ||
+            status == null ||
+            !opening.hasSamePlaybackSource(status) ||
+            opening.entry?.playbackAttachmentIdentity !=
+                status.entry?.playbackAttachmentIdentity ||
+            !_viewerQuality.select(
+              original ? ViewerQuality.smooth : ViewerQuality.original,
+            )) {
+          return;
+        }
+        unawaited(
+          _applyPlaybackStatus(
+            status,
+            forceReloadVideo: true,
+            forceSeek: true,
+            localResume: _playbackModeConfig.freeModeEnabled
+                ? _openingLocalResume
+                : null,
+          ),
+        );
+      },
+    );
+  }
+
   Widget _buildVideoEmptyState({bool fullscreen = false}) {
     final entry = _currentStatus?.entry;
     final hasPlayback =
         entry?.url.isNotEmpty == true && entry?.isLiveStreamPlayable == true;
+    final opening =
+        _isVideoLoading &&
+        hasPlayback &&
+        entry?.isAvailable == true &&
+        (fullscreen || !_fullScreenRouteOpen);
     return PlaybackEmptyState(
       key: ValueKey(_videoPresentationRevision.value),
       roomName: widget.room.roomName,
-      loadingTitle:
-          _isVideoLoading &&
-              hasPlayback &&
-              entry?.isAvailable == true &&
-              (fullscreen || !_fullScreenRouteOpen)
-          ? entry?.name
-          : null,
+      loadingTitle: opening ? entry?.name : null,
+      loadingAction: opening ? _openingQualityAction : null,
       error: _roomSessionError ?? _videoError,
       loading: _isVideoLoading,
       hasPlayback: hasPlayback,
@@ -4153,6 +4222,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     _directSession.cancel();
     _cancelOpening?.complete();
     _cancelOpening = null;
+    _openingLocalResume = null;
     final controller = _initializingVideoPlayerController;
     _initializingVideoPlayerController = null;
     _initializingVideoSourceKey = null;
@@ -4165,6 +4235,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     bool invalidateInitialization = true,
   }) {
     _cancelEndedLiveStreamDrain();
+    _invalidatePlaybackSync();
     if (invalidateInitialization) _cancelSupersededVideoLoad();
     final controller = _videoPlayerController;
     unawaited(_adaptiveVideoTracksSubscription?.cancel());
@@ -4202,6 +4273,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     bool invalidateInitialization = true,
   }) async {
     _cancelEndedLiveStreamDrain();
+    _invalidatePlaybackSync();
     if (invalidateInitialization) {
       _cancelSupersededVideoLoad();
     }

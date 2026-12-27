@@ -15,6 +15,7 @@ import 'package:synctv_app/features/media_library/application/media_library_gate
 import 'package:synctv_app/features/media_p2p/application/p2p_media_preferences_controller.dart';
 import 'package:synctv_app/features/media_p2p/application/p2p_media_runtime.dart';
 import 'package:synctv_app/features/media_p2p/domain/p2p_media_preferences.dart';
+import 'package:synctv_app/features/media_playback/viewer_quality.dart';
 import 'package:synctv_app/features/room/application/danmaku_source.dart';
 import 'package:synctv_app/features/room/application/picture_in_picture_controller.dart';
 import 'package:synctv_app/features/room/application/playback_mode_preferences_controller.dart';
@@ -66,6 +67,12 @@ void main() {
     await step(t);
     f.status('one', play: play);
     await step(t);
+    if (f.signed) {
+      // The web runtime may still be waiting on its same-origin lookup.
+      await step(t, 3100);
+      await t.runAsync(() => Future<void>.delayed(Duration.zero));
+      await step(t);
+    }
     expect(f.video.current, 1);
   }
 
@@ -214,6 +221,72 @@ void main() {
     await step(t, 21000);
   });
 
+  if (kIsWeb) {
+    testWidgets('a pending local switch can return to the free mode position', (
+      t,
+    ) async {
+      final f = _Room()
+        ..signed = true
+        ..free = true;
+      await open(t, f);
+      f.video.ready();
+      await step(t);
+      final playing = t.widget<CustomVideoPlayer>(player);
+      await playing.controller.seekTo(const Duration(seconds: 79));
+      await step(t);
+      playing.viewerQuality!.onSelected(ViewerQuality.smooth);
+      await step(t, 7200);
+      expect(f.video.current, 2);
+      final stale = t.widget<PlaybackEmptyState>(empty).loadingAction!;
+      await t.tap(find.text('切回原画'));
+      await step(t, 3200);
+      await t.runAsync(() => Future<void>.delayed(Duration.zero));
+      await step(t);
+      expect(f.video.current, 3);
+      expect(f.video.sources.last, f.video.sources.first);
+      stale.onPressed();
+      f.video.ready();
+      await step(t);
+      expect(f.video.current, 3);
+      expect(f.video.positions[3], const Duration(seconds: 79));
+      expect(f.commands, isEmpty);
+      await t.pumpWidget(const SizedBox());
+      await step(t);
+    });
+
+    testWidgets('a slow signed opening can change quality locally once', (
+      t,
+    ) async {
+      final f = _Room()..signed = true;
+      await open(t, f);
+      final button = find.byKey(const Key('playback_loading_quality'));
+      expect(button, findsNothing);
+      await step(t, 7100);
+      expect(button.hitTestable(), findsOneWidget);
+      expect(find.text('改用流畅 480p'), findsOneWidget);
+      final first = t.widget<PlaybackEmptyState>(empty).loadingAction!;
+      await t.tap(button);
+      first.onPressed();
+      await step(t);
+      expect(f.video.current, 2);
+      expect(f.video.streams[1]!.hasListener, isFalse);
+      expect(f.video.sources.last, contains('/smooth.m3u8/'));
+      expect(button, findsNothing);
+      await step(t, 7100);
+      expect(find.text('切回原画'), findsOneWidget);
+      final second = t.widget<PlaybackEmptyState>(empty).loadingAction!;
+      f.video.ready();
+      await step(t);
+      second.onPressed();
+      await step(t);
+      expect(f.video.current, 2);
+      expect(f.video.positions[2], const Duration(milliseconds: 45300));
+      expect(f.commands, isEmpty);
+      await t.pumpWidget(const SizedBox());
+      await step(t);
+    });
+  }
+
   testWidgets('switching or leaving cancels the opening deadline immediately', (
     t,
   ) async {
@@ -282,9 +355,13 @@ void main() {
       await step(t);
       expect(t.widget<CustomVideoPlayer>(player).isFullScreen, staysFull);
       expect(f.commands, isEmpty);
+      if (scenario == 'retry') {
+        // This action shows a one-second confirmation toast.
+        await step(t, 1200);
+        await step(t, 300);
+      }
       await t.pumpWidget(const SizedBox());
-      // Allow the superseded initialization timeout to drain.
-      await step(t, 21000);
+      await step(t);
     });
   }
 
@@ -423,6 +500,7 @@ class _Room
   int version = 0;
   bool free = false;
   bool offerSwarm = false;
+  bool signed = false;
   @override
   int get uploadedBytes => 0;
   @override
@@ -438,7 +516,10 @@ class _Room
   @override
   bool get isConnected => true;
   void status(String episode, {bool play = false, double time = 45.3}) {
-    final url = 'https://video.test/$episode.mp4';
+    final url = signed
+        ? '${Uri.base.origin}/api/playback-providers/room_x/alist/$episode/files/direct/0'
+              '?sig=fixture&uid=viewer&exp=4102444800'
+        : 'https://video.test/$episode.mp4';
     final entry = RoomMediaEntry(
       id: episode,
       name: 'Episode $episode',
@@ -494,7 +575,8 @@ class _Room
   @override
   String resolve(String url) => url;
   @override
-  bool isServerResource(String url) => false;
+  bool isServerResource(String url) =>
+      signed && url.startsWith('${Uri.base.origin}/api/playback-providers/');
   @override
   Map<String, String> get authenticatedHeaders => {};
   @override
@@ -674,6 +756,7 @@ class _VoiceAndCaptions
 }
 
 class _VideoPlatform extends platform.VideoPlayerPlatform {
+  final sources = <String>[];
   final streams = <int, StreamController<platform.VideoEvent>>{};
   final positions = <int, Duration>{};
   final log = <String>[];
@@ -682,6 +765,7 @@ class _VideoPlatform extends platform.VideoPlayerPlatform {
   Future<void> init() async {}
   @override
   Future<int?> createWithOptions(platform.VideoCreationOptions options) async {
+    sources.add(options.dataSource.uri ?? '');
     final id = ++current;
     streams[id] = StreamController<platform.VideoEvent>();
     positions[id] = Duration.zero;

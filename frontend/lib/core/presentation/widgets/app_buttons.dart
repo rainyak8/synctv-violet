@@ -517,6 +517,9 @@ class AppOverlayActionButton extends StatelessWidget {
   final VoidCallback? onPressed;
   final IconData? icon;
   final String label;
+
+  /// Keep the full tap target when a single line must fit a short overlay.
+  final bool fitLabel;
   final EdgeInsetsGeometry padding;
   final double borderRadius;
   final Color foregroundColor;
@@ -529,6 +532,7 @@ class AppOverlayActionButton extends StatelessWidget {
     super.key,
     required this.onPressed,
     required this.label,
+    this.fitLabel = false,
     this.icon,
     this.padding = const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
     this.borderRadius = 20,
@@ -552,18 +556,18 @@ class AppOverlayActionButton extends StatelessWidget {
       ),
       textStyle: textStyle,
     );
+    final text = Text(label, style: textStyle);
+    final caption = fitLabel
+        ? FittedBox(fit: BoxFit.scaleDown, child: text)
+        : text;
     if (icon == null) {
-      return TextButton(
-        onPressed: onPressed,
-        style: style,
-        child: Text(label, style: textStyle),
-      );
+      return TextButton(onPressed: onPressed, style: style, child: caption);
     }
     return TextButton.icon(
       onPressed: onPressed,
       style: style,
       icon: Icon(icon, color: foregroundColor, size: 18),
-      label: Text(label, style: textStyle),
+      label: caption,
     );
   }
 }

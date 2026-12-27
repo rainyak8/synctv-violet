@@ -26,6 +26,95 @@ Widget _app(Widget child, double scale, {Size size = const Size(320, 180)}) =>
     );
 
 void main() {
+  testWidgets('the loading clock stays visible with a long title', (t) async {
+    for (final size in const [
+      Size(390, 219),
+      Size(568, 320),
+      Size(280, 158),
+      Size(240, 108),
+    ]) {
+      await t.pumpWidget(
+        _app(
+          PlaybackEmptyState(
+            key: ValueKey(size),
+            loadingTitle: 'An episode with a long title ' * 8,
+            loadingAction: (label: 'Return to original', onPressed: () {}),
+            error: null,
+            loading: true,
+            hasPlayback: true,
+          ),
+          2,
+          size: size,
+        ),
+      );
+      await t.pump(const Duration(seconds: 7));
+      final label = find.textContaining('0:07');
+      final clock = t.getRect(label);
+      final frame = t.getRect(find.byType(PlaybackEmptyState));
+      final action = t.getRect(
+        find.byKey(const Key('playback_loading_quality')),
+      );
+      expect(clock.top, greaterThanOrEqualTo(frame.top));
+      expect(clock.bottom, lessThanOrEqualTo(action.top));
+      expect(clock.right, lessThanOrEqualTo(frame.right));
+      expect(action.bottom, lessThanOrEqualTo(frame.bottom));
+      expect(t.takeException(), isNull);
+    }
+  });
+
+  for (final scale in [1.0, 2.0, 3.0]) {
+    testWidgets('slow start choice respects the source and queue at $scale', (
+      tester,
+    ) async {
+      var calls = 0;
+      Widget stage(int revision, {String? error, bool eligible = true}) => _app(
+        PlaybackEmptyState(
+          key: ValueKey(revision),
+          roomName: 'Cinema',
+          loadingTitle: 'https://media.invalid/episode?sig=hidden',
+          loadingAction: eligible
+              ? (
+                  label: 'Switch to 480p',
+                  onPressed: () {
+                    calls++;
+                  },
+                )
+              : null,
+          error: error,
+          loading: error == null,
+          hasPlayback: true,
+        ),
+        scale,
+        size: const Size(280, 158),
+      );
+      final action = find.byKey(const Key('playback_loading_quality'));
+      await tester.pumpWidget(stage(1));
+      await tester.pump(const Duration(milliseconds: 6999));
+      expect(action, findsNothing);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(action.hitTestable(), findsOneWidget);
+      expect(find.textContaining('sig='), findsNothing);
+      expect(calls, 0);
+      final frame = tester.getRect(find.byType(PlaybackEmptyState));
+      expect(
+        tester.getRect(action).bottom,
+        lessThanOrEqualTo(frame.bottom - 56),
+      );
+      expect(tester.getRect(action).height, greaterThanOrEqualTo(44));
+      await tester.tap(action);
+      expect(calls, 1);
+      await tester.pumpWidget(stage(2));
+      expect(action, findsNothing);
+      await tester.pumpWidget(stage(2, eligible: false));
+      await tester.pump(const Duration(seconds: 10));
+      expect(action, findsNothing);
+      await tester.pumpWidget(stage(2, error: 'Unavailable'));
+      await tester.pump(const Duration(seconds: 10));
+      expect(action, findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets(
     'a room cover is limited to the idle stage and uses the local width',
     (tester) async {
