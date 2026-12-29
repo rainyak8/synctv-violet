@@ -235,8 +235,12 @@ test('HEVC opt-in copies open GOPs, including leading frames, on an independent 
   const reports=[];
   const front=await listen(t,createHandler(origin,r=>reports.push(r)));
   const get=(name,grant=path)=>fetch(front+prefix+name+grant);
-  for(const name of ['hevc-master.m3u8','hevc-v-0.ts','hevc-hd.m3u8']) {
+  for(const name of ['hevc-master.m3u8','hevc-v-0.ts','hevc-hd.m3u8',
+    'text-adaptive.m3u8','text-hd.m3u8','text-smooth.m3u8','text-cc-3.m3u8','text-s-3-1.vtt']) {
     assert.equal((await get(name,path.replace('/violet_mkv/','/direct/'))).status,404);
+  }
+  for(const name of ['text-hd-1.ts','text-master.m3u8','text-video.m3u8','hevc-text-hd.m3u8']) {
+    assert.equal((await get(name)).status,404);
   }
   assert.equal(requests,0);
   for (const name of ['hevc-master.m3u8','hevc-external.m3u8']) {
@@ -302,10 +306,25 @@ test('HEVC opt-in copies open GOPs, including leading frames, on an independent 
     assert(text.includes('00:00:03.990 --> 00:00:08.450\nacross two boundaries'),text);
   }
   assert.equal(reports.length,before,'subtitle requests must not invoke video encoding');
+  for(const level of ['smooth','hd','adaptive']){
+    const captioned=await (await get('text-'+level+'.m3u8')).text();
+    assert(captioned.includes(prefix+'text-cc-3.m3u8'+path));
+    const levels=level==='adaptive'?['smooth','hd']:[level];
+    assert.equal(captioned.split('SUBTITLES="text"').length-1,levels.length);
+    for(const variant of levels)assert(captioned.includes(prefix+variant+'.m3u8'+path));
+    const ordinary=await (await get(level+'.m3u8')).text();
+    assert(!ordinary.includes('TYPE=SUBTITLES'));
+    assert(ordinary.includes(level==='adaptive'?'#EXT-X-STREAM-INF':'#EXTINF:'));
+  }
+  const track=await (await get('text-cc-3.m3u8')).text();
+  assert(track.includes(prefix+'text-s-3-1.vtt'+path));
+  assert.equal(await (await get('text-s-3-1.vtt')).text(),await (await get('s-3-1.vtt')).text());
+  assert.equal(reports.length,before);
   assert.equal((await get('s-1-0.vtt')).status,404);
   assert.equal(codec(Buffer.from(await (await get('v-1.ts')).arrayBuffer())),'h264');
   access=false;
-  for(const name of ['hevc-master.m3u8','hevc-v-1.ts','v-1.ts','cc-3.m3u8','s-3-1.vtt']) {
+  for(const name of ['hevc-master.m3u8','hevc-v-1.ts','v-1.ts','cc-3.m3u8','s-3-1.vtt',
+    'text-hd.m3u8','text-cc-3.m3u8','text-s-3-1.vtt']) {
     assert.equal((await get(name)).status,403);
   }
 });

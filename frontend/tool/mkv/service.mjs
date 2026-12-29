@@ -16,6 +16,7 @@ const playlist = 'application/vnd.apple.mpegurl';
 const signedFile = /^\/api\/playback-providers\/([\w~-]+)\/alist\/[\w~-]+\/files\/(violet_mkv|direct)\/(0)\?sig=[\w.%~-]+&uid=[\w.%~-]+&exp=\d{1,16}$/;
 const original = /^(?:master\.m3u8|external\.m3u8|video\.m3u8|cc-\d{1,8}\.m3u8|v-\d{1,5}\.ts|s-\d{1,8}-\d{1,5}\.vtt)$/;
 const quality = /^(?:adaptive\.m3u8|(?:smooth|hd)(?:\.m3u8|-\d{1,5}\.ts))$/;
+const captioned = /^(?:(?:adaptive|smooth|hd|cc-\d{1,8})\.m3u8|s-\d{1,8}-\d{1,5}\.vtt)$/;
 class Failure extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
@@ -26,14 +27,16 @@ function parse(url) {
   const slash=url.indexOf('/',prefix.length);
   const resource=url.slice(prefix.length,slash);
   const allowHevc=resource.startsWith('hevc-');
-  const name=allowHevc?resource.slice(5):resource;
+  const text=resource.startsWith('text-');
+  const name=allowHevc||text?resource.slice(5):resource;
   const source=url.slice(slash);
   const [,room,mode,fileIndex]=signedFile.exec(source)??[];
   // Only the additional quality routes can accept a signed direct file.
   // The original alias, subtitle and mux routes remain MKV-only.
-  const variant=!allowHevc && quality.test(name);
-  requireThat(mode && (variant || (mode==='violet_mkv' && original.test(name))),404,'invalid resource');
-  return {name,source,room,mode,fileIndex,variant,allowHevc};
+  const variant=!allowHevc && !text && quality.test(name);
+  requireThat(mode && (variant || (mode==='violet_mkv' &&
+    (text?captioned:original).test(name))),404,'invalid resource');
+  return {name,source,room,mode,fileIndex,variant,allowHevc,text};
 }
 
 // Keep pending work, source bytes, indexes and subtitles private to each
@@ -315,31 +318,37 @@ export async function compactSpan(span,index,read) {
   return [before,current,after].filter(part=>part?.length);
 }
 
+function subtitleGroup(lines,subs,link) {
+  const preferred=subs.find(s=>/^(zh|chi|zho)/i.test(s.lang)) || subs[0];
+  for (const sub of subs) {
+    const lang = new Map([['eng','en'],['zho','zh'],['chi','zh']]).get(sub.lang) || sub.lang;
+    lines.push(`#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="text",NAME="${lang} ${sub.track}",LANGUAGE="${lang}",DEFAULT=${sub===preferred?'YES':'NO'},AUTOSELECT=YES,URI="${link('cc-'+sub.track+'.m3u8')}"`);
+  }
+  return subs.length?',SUBTITLES="text"':'';
+}
+
 function master(index, link, external) {
   const lines=['#EXTM3U','#EXT-X-VERSION:3'];
   // A viewer's original-quality preference can still require AVC encoding.
   // Report the selected video path without changing any signed child URI.
   const video=index.hevc?'hevc-copy':index.compat?'avc-encode':'avc-copy';
   lines.push('#EXT-X-SESSION-DATA:DATA-ID="wiki.violet.video",VALUE="'+video+'"');
-  const subs=external?[]:index.subtitles;
-  const preferred=subs.find(s=>/^(zh|chi|zho)/i.test(s.lang)) || subs[0];
-  for (const sub of subs) {
-    const lang = new Map([['eng','en'],['zho','zh'],['chi','zh']]).get(sub.lang) || sub.lang;
-    lines.push(`#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="text",NAME="${lang} ${sub.track}",LANGUAGE="${lang}",DEFAULT=${sub===preferred?'YES':'NO'},AUTOSELECT=YES,URI="${link('cc-'+sub.track+'.m3u8')}"`);
-  }
+  const text=external?'':subtitleGroup(lines,index.subtitles,link);
   const level=compatibilityLevel(index);
   const bandwidth=level?.bandwidth ?? index.bandwidth ?? Math.ceil(Math.max(...index.segments.map(s=>8*(s.hi-s.lo)/(s.end-s.start))));
   const resolution=index.hevc?',RESOLUTION='+index.width+'x'+index.height:
     level?',RESOLUTION='+renditionSize(index,level).join('x'):'';
-  lines.push('#EXT-X-STREAM-INF:BANDWIDTH='+bandwidth+resolution+(subs.length?',SUBTITLES="text"':''), link('video.m3u8'));
+  lines.push('#EXT-X-STREAM-INF:BANDWIDTH='+bandwidth+resolution+text,link('video.m3u8'));
   return lines.join('\n')+'\n';
 }
 
-function adaptive(index,link) {
+function adaptive(index,link,fixed) {
   const lines=['#EXTM3U','#EXT-X-VERSION:3','#EXT-X-INDEPENDENT-SEGMENTS'];
+  const text=subtitleGroup(lines,index.subtitles,link);
   for (const level of renditions) {
+    if (fixed && fixed!==level.name) continue;
     const dimensions=renditionSize(index,level).join('x');
-    lines.push('#EXT-X-STREAM-INF:BANDWIDTH='+level.bandwidth+',RESOLUTION='+dimensions,
+    lines.push('#EXT-X-STREAM-INF:BANDWIDTH='+level.bandwidth+',RESOLUTION='+dimensions+text,
       link(level.name+'.m3u8'));
   }
   return lines.join('\n')+'\n';
@@ -403,7 +412,7 @@ export function createHandler(origin, report=()=>{}, {
 
   async function serve(req,res) {
     requireThat(req.method==='GET',405,'GET only');
-    const {name,source,room,mode,fileIndex,variant,allowHevc}=parse(req.url);
+    const {name,source,room,mode,fileIndex,variant,allowHevc,text}=parse(req.url);
     const url=base.origin+source;
     // A one-byte GET exercises the same access and Range path as all
     // subsequent reads. A stale or revoked URL cannot hit a warm cache.
@@ -482,7 +491,7 @@ export function createHandler(origin, report=()=>{}, {
       }
       return encode(shared,job=>probeMovie(scaledFile,job,demuxer));
     },weight);
-    const indexKey=allowHevc?key+':hevc':key;
+    const indexKey=text?key+':text':allowHevc?key+':hevc':key;
     const index=variant?await probeScaled(client.signal):await indexes.get(indexKey,client.signal,shared=>metadata(shared,async signal=>{
       // Reuse the Matroska index prefix or the first compatibility block.
       // The signed alias alone never selects an FFmpeg input demuxer.
@@ -490,7 +499,7 @@ export function createHandler(origin, report=()=>{}, {
       const head=await read(0,Math.min(auth.size,prefixBytes),signal);
       const demuxer=movieDemuxer(head,legacyVideo);
       requireThat(demuxer,422,'unsupported movie container');
-      if (demuxer!=='matroska') return encode(signal,job=>probeMovie(file,job,demuxer));
+      if (demuxer!=='matroska') return text?probeScaled(signal,demuxer):encode(signal,job=>probeMovie(file,job,demuxer));
       let readError,ix;
       try {
         ix=await readIndex(async (a,b)=>{
@@ -498,14 +507,15 @@ export function createHandler(origin, report=()=>{}, {
           try { return await read(a,b,signal); }
           catch (err) { readError=err; throw err; }
         },auth.size,{allowHevc:true});
-        if (allowHevc || !ix.hevc) return plan(ix);
+        if (!text && (allowHevc || !ix.hevc)) return plan(ix);
       } catch (err) {
         // Never retry an authorization, transport or version check as a codec
         // problem. Only media parsing and unsupported timeline errors qualify.
         if (readError || signal.aborted) throw err;
       }
       const scaled=await probeScaled(signal,demuxer);
-      if (!ix?.hevc || ix.cues[0].time>0.25 || Math.abs(ix.duration-scaled.duration)>0.05) return scaled;
+      if (!ix || (!text && !ix.hevc) || ix.cues[0].time>0.25 ||
+          Math.abs(ix.duration-scaled.duration)>0.05) return scaled;
       // The zero-B-frame encoder starts video DTS at 1s on a 90 kHz clock.
       // Only expose tracks that can be read without a second video decode.
       const selected=new Map();
@@ -518,8 +528,10 @@ export function createHandler(origin, report=()=>{}, {
     }),weight);
     // Keep the optional keyframe timeline separate from the 4.096 s
     // compatibility timeline, including all subtitle and segment URLs.
-    const timeline=index.hevc?indexKey:key;
-    const link=child=>prefix+(index.hevc?'hevc-':'')+child+source;
+    const timeline=index.hevc||text?indexKey:key;
+    // Captioned masters use the existing media playlists. Never change a
+    // legacy hd/smooth media playlist into another master or touch its URI.
+    const link=child=>prefix+(index.hevc?'hevc-':text&&/^(cc-|s-)/.test(child)?'text-':'')+child+source;
     const send=(type,body)=>{
       // Each VOD playlist repeats the same signed path hundreds of times.
       // Compress just the text, never re-encode the video for transport.
@@ -536,6 +548,9 @@ export function createHandler(origin, report=()=>{}, {
     if (name==='master.m3u8'||name==='external.m3u8') return send(playlist,master(index,link,name==='external.m3u8'));
     requireThat(!allowHevc || index.hevc,404,'unavailable HEVC timeline');
     if (name==='adaptive.m3u8') return send(playlist,adaptive(index,link));
+    if (text && (name==='smooth.m3u8'||name==='hd.m3u8')) {
+      return send(playlist,adaptive(index,link,name.split('.')[0]));
+    }
     const rendition=variant?renditions.find(item=>name.startsWith(item.name)):compatibilityLevel(index);
     requireThat(!variant || rendition,404,'unknown rendition');
     const track=Number(/^(?:cc|s)-(\d+)/.exec(name)?.[1]||0);
