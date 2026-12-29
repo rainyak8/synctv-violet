@@ -561,21 +561,23 @@ export function createHandler(origin, report=()=>{}, {
     const n=Number(/-(\d+)\./.exec(name)?.[1]);
     const span=index.segments[n];
     requireThat(span,404,'unknown segment');
+    const indexedText=async signal=>{
+      let readError;
+      try {
+        const cues=await indexedSubtitleCues(index,span,track,async(a,b)=>{
+          try { return await read(a,b,signal); }
+          catch (error) { readError=error; throw error; }
+        });
+        return vtt(cues,index,span);
+      } catch (err) {
+        if (readError || signal.aborted) throw err;
+        if (index.compat) throw new Failure(422,'unsupported subtitle index');
+        // The original video path can still scan nearby clusters.
+      }
+    };
     if (index.compat) {
       if (track) {
-        const body=await results.get(timeline+':'+name,client.signal,shared=>schedule(shared,async signal=>{
-          let readError;
-          try {
-            const cues=await indexedSubtitleCues(index,span,track,async(a,b)=>{
-              try { return await read(a,b,signal); }
-              catch (error) { readError=error; throw error; }
-            });
-            return vtt(cues,index,span);
-          } catch (err) {
-            if (readError || signal.aborted) throw err;
-            throw new Failure(422,'unsupported subtitle index');
-          }
-        }));
+        const body=await results.get(timeline+':'+name,client.signal,shared=>schedule(shared,indexedText));
         return send('text/vtt; charset=utf-8',body);
       }
       const grantKey=key+':'+(rendition?.name??'compat')+':'+n;
@@ -650,6 +652,10 @@ export function createHandler(origin, report=()=>{}, {
       if (index.anchor==null) index.anchor=subtitleAnchor(await video(0));
     }
     const body=track ? await results.get(timeline+':'+name,client.signal,shared=>schedule(shared,async signal=>{
+      if (index.indexedTextTracks.includes(track)) {
+        const text=await indexedText(signal);
+        if (text) return text;
+      }
       const early=await earlierText(index,span,track,(a,b)=>read(a,b,signal));
       const current=await readSpan(span,signal);
       return vtt(subtitleCues(early.length?[...early,current]:current,index,track),index,span);

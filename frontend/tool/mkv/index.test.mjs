@@ -65,6 +65,53 @@ function mkv({codec='A_EAC3',offset=0,profile=100,other=[],flags=[],prefix=Buffe
 }
 const parse = b => readIndex((a,z) => b.subarray(a,z),b.length);
 
+// A per-track 64-bit UID is independent of the small Matroska track number.
+function counted({tail=false, count='1', relative=22, duration=1000, repeat=false,
+  target='ffffffffffffffff',duplicate=false,include=true}={}) {
+  const header=el('1a45dfa3',el('4282','matroska'));
+  const clock=Buffer.alloc(8);
+  clock.writeDoubleBE(4500);
+  const info=el('1549a966',el('4489',clock));
+  const id=Buffer.from('ffffffffffffffff','hex');
+  const track=(number,type,codec,uid,...more)=>el('ae',el('d7',n(number)),
+    el('83',n(type)),el('86',codec),el('73c5',uid),...more);
+  const tracks=el('1654ae6b',
+    track(1,1,'V_MPEG4/ISO/AVC',n(17),el('63a2',Buffer.from([1,100,0,31]))),
+    track(2,2,'A_AAC',n(18),el('e1',el('9f',n(2)))),
+    track(3,17,'S_TEXT/UTF8',id));
+  const statistic=el('7373',el('63c0',el('63c5',Buffer.from(target,'hex'))),
+    el('67c8',el('45a3','NUMBER_OF_FRAMES'),el('4487',count)));
+  const tags=el('1254c367',statistic,...(duplicate?[statistic]:[]));
+  const cues=pos=>{
+    const cue=(track,...fields)=>el('bb',el('b3',n(2000)),
+      el('b7',el('f7',n(track)),el('f1',n(pos)),...fields));
+    const text=cue(3,el('f0',n(relative)),el('b2',n(duration)));
+    return el('1c53bb6b',cue(1),text,...(repeat?[text]:[]));
+  };
+  const seek=(a,b)=>el('114d9b74',...[[0x1c53bb6b,a],...(include?[[0x1254c367,b]]:[])]
+    .map(([id,pos])=>el('4dbb',el('53ab',n(id)),el('53ac',n(pos)))));
+  const media=seek(0,0).length+tracks.length+info.length;
+  const pad=el('ec',Buffer.alloc(tail ? 70000 : 0));
+  const at=media+cluster.length+pad.length;
+  const table=cues(media);
+  return Buffer.concat([header,el('18538067',seek(at,at+table.length),
+    info,tracks,cluster,pad,table,tags)]);
+}
+
+test('only complete subtitle indexes use the short reads, without probing for tags',async()=>{
+  for (const tail of [false,true]) {
+    const bytes=counted({tail}), reads=[];
+    const index=await readIndex((a,b)=>{reads.push([a,b]);return bytes.subarray(a,b);},bytes.length);
+    assert.deepEqual(index.indexedTextTracks,[3]);
+    assert.equal(reads.length,tail?2:1);
+    assert.equal(reads.at(-1)[1],bytes.length);
+    for(const options of [{include:false},{count:'2'},{relative:0},{duration:0},
+      {count:'2',repeat:true},{count:'0'},{count:'1x'},{duplicate:true},{target:'0011'}]) {
+      assert.deepEqual((await parse(counted({tail,...options}))).indexedTextTracks,[]);
+    }
+  }
+});
+
 const MiB=1<<20;
 const hevcIndex={
   hevc:true,scale:0.001,duration:30,video:1,audio:2,audioDelay:0,audioPreRoll:0.2,

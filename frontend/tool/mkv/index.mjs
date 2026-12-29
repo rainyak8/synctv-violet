@@ -2,6 +2,7 @@
 // Never infer timestamps from file length or scan media bytes for magic IDs.
 const SEGMENT = 0x18538067, SEEK = 0x114d9b74, INFO = 0x1549a966;
 const TRACKS = 0x1654ae6b, CUES = 0x1c53bb6b, CLUSTER = 0x1f43b675;
+const TAGS = 0x1254c367;
 const limits = new Map([[SEEK, 65536], [INFO, 65536], [TRACKS, 2<<20], [CUES, 8<<20]]);
 
 function need(ok, message = 'malformed Matroska') {
@@ -227,6 +228,60 @@ export function matroskaSegmentOffset(head) {
   return segment;
 }
 
+// Only a matching per-track frame count can distinguish a full subtitle
+// index from a sparse one. TrackUID is an unsigned 64-bit value.
+function verifyTextIndex(trackList, buffer, offsets) {
+  if (!buffer || !offsets.length) return [];
+  const uid = b => {
+    need(b && b.length <= 8);
+    const value=b.toString('hex').replace(/^0+/,'');
+    need(value.length);
+    return value;
+  };
+  try {
+    const {id,start,size}=tag(buffer);
+    need(id===TAGS && size!==null && size<=65536 && start+size<=buffer.length);
+    const stats=new Map();
+    for (const [id,b] of children(buffer.subarray(start,start+size),256)) {
+      if (id!==0x7373) continue;
+      const targets=fields(b).get(0x63c0);
+      if (!targets) continue;
+      const ids=Array.from(children(targets,32)).filter(([id])=>id===0x63c5);
+      if (ids.length!==1) continue;
+      for (const [id,v] of children(b,128)) {
+        if (id!==0x67c8) continue;
+        const sub=fields(v);
+        if (string(sub.get(0x45a3))!=='NUMBER_OF_FRAMES') continue;
+        const key=uid(ids[0][1]), value=string(sub.get(0x4487));
+        need(!stats.has(key) && /^[1-9]\d{0,6}$/.test(value));
+        stats.set(key,+value);
+      }
+    }
+    const seen=new Set(), counts=new Map();
+    for (const [id,b] of children(trackList,128)) {
+      if (id!==0xae) continue;
+      const f=fields(b), key=uid(f.get(0x73c5));
+      need(!seen.has(key));
+      seen.add(key);
+      if (uint(f.get(0x83))===17 && stats.has(key)) {
+        counts.set(uint(f.get(0xd7)),stats.get(key));
+      }
+    }
+    const blocks=new Set();
+    for (const c of offsets) {
+      if (!counts.has(c.track)) continue;
+      const key=c.offset+'-'+c.relative;
+      need(c.relative>0 && c.duration>0 && !blocks.has(key));
+      blocks.add(key);
+      counts.set(c.track,counts.get(c.track)-1);
+    }
+    return [...counts.keys()].filter(track=>counts.get(track)===0);
+  } catch {
+    // Damaged or ambiguous statistics never disable the cluster reader.
+    return [];
+  }
+}
+
 export async function readIndex(read, size, {allowHevc=false}={}) {
   need(Number.isSafeInteger(size) && size > 0);
   async function range(start, end) {
@@ -248,9 +303,10 @@ export async function readIndex(read, size, {allowHevc=false}={}) {
     const {id, start, size: n} = tag(head,p);
     if (id === CLUSTER) { firstCluster = p; break; }
     need(n !== null && n <= size-start);
-    if (limits.has(id)) locations.set(id,p);
+    if (id===TAGS || limits.has(id)) locations.set(id,p);
     p = start+n;
   }
+  let tags;
   async function element(type, offset = locations.get(type)) {
     need(offset >= base && offset+5 <= size, 'missing seek index entry');
     // A SeekHead can point straight to a short tail. Avoid a separate
@@ -259,6 +315,12 @@ export async function readIndex(read, size, {allowHevc=false}={}) {
       offset >= head.length && size-offset <= (512<<10);
     const prefix = offset+12 <= head.length ? head.subarray(offset) :
       await range(offset, shortTail ? size : Math.min(size,offset+12));
+    // Never issue an extra read for optional statistics.
+    if (type===CUES) {
+      const at=locations.get(TAGS);
+      if (at<head.length) tags=head.subarray(at);
+      else if (shortTail && at>=offset) tags=prefix.subarray(at-offset);
+    }
     const {id, size: n, start} = tag(prefix);
     need(id === type && n !== null && n <= limits.get(type) && start+n <= size-offset,
       'invalid or oversized index element');
@@ -279,7 +341,7 @@ export async function readIndex(read, size, {allowHevc=false}={}) {
       if (type === CLUSTER) continue;
       boundaries.add(offset);
       if (type === SEEK) seek = offset;
-      else if (limits.has(type)) locations.set(type,offset);
+      else if (type===TAGS || limits.has(type)) locations.set(type,offset);
     }
     if (locations.has(INFO) && locations.has(TRACKS) && locations.has(CUES)) break;
   }
@@ -318,7 +380,8 @@ export async function readIndex(read, size, {allowHevc=false}={}) {
   // or absolute file-length information on the reconstructed FFmpeg pipe.
   const header = Buffer.concat([head.subarray(0,segment),
     Buffer.from('1853806701ffffffffffffff','hex'), info.raw, entries]);
-  return {...index, cues, subtitleOffsets, header, end};
+  const indexedTextTracks=verifyTextIndex(trackList.data,tags,subtitleOffsets);
+  return {...index, cues, subtitleOffsets, indexedTextTracks, header, end};
 }
 
 // A BlockGroup is independently decodable when it has no ReferenceBlock.

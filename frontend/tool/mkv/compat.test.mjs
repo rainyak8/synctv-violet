@@ -221,7 +221,7 @@ test('HEVC opt-in copies open GOPs, including leading frames, on an independent 
     '-f','srt','-i','pipe:0','-map','0:v','-map','1:a','-map','2:s','-c:s','srt',
     '-c:v','libx265','-pix_fmt','yuv420p10le','-preset','ultrafast',
     '-threads:v','1','-x265-params','log-level=error:pools=1:frame-threads=1:open-gop=1:keyint=96:min-keyint=96:scenecut=0:bframes=3:b-adapt=0',
-    '-c:a','aac','-ac','2',file],Buffer.from(
+    '-c:a','aac','-ac','2','-metadata:s:s:0','NUMBER_OF_FRAMES=1',file],Buffer.from(
       '1\n00:00:03,990 --> 00:00:08,450\nacross two boundaries\n\n'));
   const data=await readFile(file);
   let access=true,requests=0;
@@ -270,6 +270,42 @@ test('HEVC opt-in copies open GOPs, including leading frames, on an independent 
   // four seconds and the tail of an open GOP includes leading pictures.
   const ix=plan(await readIndex((a,b)=>data.subarray(a,b),data.length,{allowHevc:true}));
   assert.equal(ix.segments.length,3);
+  assert.deepEqual(ix.indexedTextTracks,[3]);
+  // An unrelated leading video segment establishes the common time base.
+  // A long cue in the next cluster must also be found on the last segment.
+  for (const scenario of ['complete','damaged','denied']) {
+    let inspect=false;
+    const reads=[];
+    const subOrigin=await listen(t,(req,res)=>{
+      assert.equal(req.url,path);
+      const [,a,b]=/^bytes=(\d+)-(\d+)$/.exec(req.headers.range).map(Number);
+      const length=b-a+1;
+      const inspectCue=inspect && length>1;
+      if (inspectCue) {
+        reads.push(length);
+        if (scenario==='denied') return res.writeHead(403).end();
+      }
+      const invalid=inspectCue && scenario==='damaged' && length<=512;
+      res.writeHead(206,{'Content-Range':`bytes ${a}-${b}/${data.length}`,ETag:'"hevc"'})
+        .end(invalid?Buffer.alloc(length):data.subarray(a,b+1));
+    });
+    const subFront=await listen(t,createHandler(subOrigin));
+    const requested=await fetch(subFront+prefix+'hevc-v-0.ts'+path);
+    assert.equal(requested.status,200);
+    await requested.arrayBuffer();
+    inspect=true;
+    const response=await fetch(subFront+prefix+'hevc-s-3-2.vtt'+path);
+    if (scenario==='denied') {
+      assert.equal(response.status,403);
+      assert.equal(reads.length,1);
+      continue;
+    }
+    assert.equal(response.status,200);
+    assert.match(await response.text(),/across two boundaries/);
+    assert(reads.length>0);
+    if (scenario==='complete') assert(reads.reduce((a,b)=>a+b,0)<=768);
+    else assert(reads.some(n=>n>512));
+  }
   const compact=[];
   for (const [n,span] of ix.segments.entries()) {
     const from=ix.cues[n].offset, to=ix.cues[n+1]?.offset??ix.end;
