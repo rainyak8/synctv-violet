@@ -877,6 +877,72 @@ test('HTTP/2 stops both windows on authorization, validator or throttling failur
   }
 });
 
+test('a proven HTTP/2 seek can retry one silent window with a fresh, exact grant',async t=>{
+  for (const mode of ['missing','empty','partial','denied','changed','busy','abort','again','shortGrant','slow']) {
+    const state={...video,paused:true,seeking:false,readyState:4};
+    const content=Buffer.concat([movie,movie]), offset=120*block;
+    const target='bytes='+offset+'-'+(152*block-1);
+    const abort=new AbortController(), failures=[], attempts=[];
+    const entered=Promise.withResolvers(), resume=Promise.withResolvers();
+    const {open,read,requests}=setup(t,(row,n,signal)=>{
+      if (n===1) {
+        indexResponse(row);
+        row.headers['X-Violet-Index-Range']='bytes 0-'+(36*block-1)+'/'+content.length;
+        return;
+      }
+      if (!row.headers['Content-Range'].startsWith('bytes '+offset+'-')) return;
+      attempts.push(n);
+      if (attempts.length===1) {
+        entered.resolve();
+        if (mode==='empty'||mode==='partial') {
+          const bad=Buffer.alloc(1701,255);
+          row.body=new ReadableStream({start(c) {
+            if(mode==='partial') c.enqueue(bad);
+            signal.addEventListener('abort',()=>c.error(Error('abort')),{once:true});
+          }});
+          return;
+        }
+        if(mode==='slow') return resume.promise;
+        return untilAborted(signal);
+      }
+      if (mode==='denied')row.status=403;
+      if (mode==='busy')row.status=429;
+      if (mode==='changed')row.headers.ETag='"different"';
+      if (mode==='again')return untilAborted(signal);
+    },{
+      index:true,clock:timings(),video:state,bytes:content,fastTimeout:true,
+      cancel:(range,n)=>range==='bytes=0-'&&n===68,
+      date:{now:()=>mode==='shortGrant'?4102444794000:Date.now()},
+    });
+    const session=await open(signed,'mp4',abort.signal,{onFailure:x=>failures.push(x)});
+    assert.equal((await read(session,'bytes=0-')).end,'cancel');
+    Object.assign(state,{seeking:true,currentTime:190,readyState:1});
+    const pending=read(session,'bytes='+(offset+37)+'-');
+    await entered.promise;
+    if(mode==='abort')abort.abort();
+    if(mode==='slow')resume.resolve();
+    const result=await pending;
+    const retry=!['slow','shortGrant','abort'].includes(mode);
+    assert.equal(attempts.length,retry?2:1,mode);
+    for (const [i,n] of attempts.entries()) {
+      assert.equal(requests[n-1].init.headers.Range,target,mode);
+      assert.equal(requests[n-1].init.headers['X-Violet-Window'],i?undefined:'stream',mode);
+    }
+    assert.equal(requests.filter(r=>r.init.headers['X-Violet-Index']).length,1);
+    assert(session.stats().peak<=2);
+    if (['missing','empty','partial','slow'].includes(mode)) {
+      assert.equal(result.end,'end',mode);
+      assert.deepEqual(result.body,content.subarray(offset+37));
+      assert.deepEqual(failures,[]);
+    } else {
+      assert.equal(result.end,'error',mode);
+      assert.equal(result.body.length,0);
+      assert.deepEqual(failures,mode==='abort'?[]:
+        [{denied:'denied',changed:'invalid-range',busy:'busy'}[mode]||'range-timeout'],mode);
+    }
+  }
+});
+
 test('HTTP/2 checks membership again even when all rewind bytes are cached', async t => {
   let revoked = false;
   const failures = [];
@@ -893,6 +959,43 @@ test('HTTP/2 checks membership again even when all rewind bytes are cached', asy
   assert.equal(result.body.length, 0);
   assert.equal(result.end, 'error');
   assert.deepEqual(failures, ['denied']);
+});
+
+test('a slow H2 membership probe gates every byte of a cached reopen', async t => {
+  for (const status of [206,403,410]) {
+    const failures=[], timers=[];
+    const blocked=Promise.withResolvers(), begun=Promise.withResolvers();
+    const {open,read,requests}=setup(t,async (row,n,signal)=>{
+      if(n===1) return indexResponse(row);
+      if(row.body.length!==1)return;
+      begun.resolve();
+      await blocked.promise;
+      signal.throwIfAborted();
+      row.status=status;
+    },{clock:timings(),index:true,setTimer(fn,ms){
+      const handle=setTimeout(fn,ms);
+      timers.push({handle,ms,fn});
+      return handle;
+    }});
+    const session=await open(signed,'mp4',undefined,{onFailure:code=>failures.push(code)});
+    const start=42*block;
+    assert.deepEqual((await read(session,'bytes='+start+'-')).body,movie.subarray(start));
+    const delivered=session.stats().delivered;
+    timers.length=0;
+    const next=read(session,'bytes='+start+'-'+(start+100));
+    await begun.promise;
+    const timer=timers.at(-1);
+    assert.equal(requests.at(-1).init.headers.Range,'bytes='+start+'-'+start);
+    const expectedBudget=timer.ms;
+    if(timer.ms<=4000)timer.fn();
+    assert.equal(session.stats().delivered,delivered);
+    blocked.resolve();
+    const result=await next;
+    assert.equal(expectedBudget,16000);
+    assert.deepEqual(failures,status===206?[]:['denied']);
+    assert.equal(result.end,status===206?'end':'error');
+    assert.deepEqual(result.body,status===206?movie.subarray(start,start+101):Buffer.alloc(0));
+  }
 });
 
 test('a worker-controlled page can learn HTTP/2 after the index probe', async t => {

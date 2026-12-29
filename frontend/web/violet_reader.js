@@ -366,12 +366,36 @@
       const job = {first, start: first, limit, continuous, index, abort: new AbortController(), began: performance.now()};
       this.jobs.add(job);
       this.metrics.peak = Math.max(this.metrics.peak, this.jobs.size);
-      let timeout, input;
+      let timeout, early, input;
+      // A previously productive, versioned H2 stream can afford one
+      // ordinary Range retry. Leave probes, speculative work, first opens
+      // and transfers without a pinned ETag on their existing budgets.
+      const needsWindow = () => {
+        const v = this.video;
+        return !this.closed && !job.abort.signal.aborted && this.revision?.etag &&
+          this.windowWait != null && this.metrics.delivered > this.metrics.indexBytes &&
+          (v.seeking || !v.paused) && !v.ended && !v.error && v.readyState > 0 && v.readyState < 3 &&
+          this.streams.size === 1 && this.streams.values().next().value.index === job.first &&
+          this.expiry > Date.now() + 8000;
+      };
       const deadline = (ms, waitingFor) => {
         clearTimeout(timeout);
+        clearTimeout(early);
         // Play can precede this timeout while the last few buffered frames
         // still make readyState look healthy.
         const pausedAtRead = waitingFor === 'body' && this.video.paused;
+        // If a later window has already arrived but the demuxer is stuck
+        // on this one, check halfway through the usual body timeout. Every
+        // packet, even a partial block on a slow 206, resets both timers.
+        if (waitingFor === 'body' && job.first > first && job.first < limit &&
+            this.video.seeking && this.windowWait != null) {
+          early = setTimeout(() => {
+            if (!this.video.seeking || !this.cache.has(limit) || !needsWindow()) return;
+            clearTimeout(timeout);
+            this.metrics.cancelled++;
+            input.cancel().catch(() => {});
+          }, ms / 2);
+        }
         timeout = setTimeout(() => {
           // A cold seek or the next H2 window can queue behind a slow fill.
           // Keep the same request for one more interval only if the demuxer
@@ -382,6 +406,14 @@
           if (((waitingFor === 'successor' && stalled) || (waitingFor === 'seek' && v.seeking)) &&
               !job.headers && !job.abort.signal.aborted && this.expiry > Date.now() + ms &&
               [...this.streams].some(s => s.index === first)) {
+            // Spend the second interval on the same exact bytes through
+            // an independently authorized bounded read. Never overlap it
+            // with the silent request or retry a returned HTTP status.
+            if (this.jobs.size === 1 && needsWindow()) {
+              job.replace = this.streams.values().next().value;
+              job.abort.abort();
+              return;
+            }
             deadline(ms);
             return;
           }
@@ -391,7 +423,7 @@
           const pause = (v.paused || pausedAtRead) && !v.seeking && !v.error && !v.ended &&
             v.readyState >= 3 && this.streams.size === 1;
           if (waitingFor === 'body' && (pause || stalled || (v.seeking && !v.error && !v.ended)) &&
-              job.first > first && job.first < limit && !job.abort.signal.aborted &&
+              (job.first > first || needsWindow()) && job.first < limit && !job.abort.signal.aborted &&
               this.expiry > Date.now() + ms && [...this.streams].some(s => s.index === job.first)) {
             this.metrics.cancelled++;
             job.parked = pause && this.streams.values().next().value;
@@ -567,6 +599,15 @@
         }
         this.rate = this.rate ? this.rate * 0.65 + rate * 0.35 : rate;
       } catch (error) {
+        if (job.replace && !this.closed) {
+          if (error instanceof ReaderError) {
+            this.fail(reason(error));
+          } else if (this.streams.has(job.replace) && job.replace.index === first && this.jobs.size === 1) {
+            this.metrics.cancelled++;
+            void this.start(first, limit);
+          }
+          return;
+        }
         if (!this.closed && (!job.abort.signal.aborted || job.timeout)) {
           job.abort.abort();
           // The helper is speculative. If the proxy is busy before it sends
@@ -594,6 +635,7 @@
         }
       } finally {
         clearTimeout(timeout);
+        clearTimeout(early);
         this.jobs.delete(job);
         if (job.trial && this.parallel === 'testing') this.split = false;
         this.pair = this.single = null;
@@ -871,10 +913,18 @@
         // a rewind entirely in memory must first pass that check.
         if (this.local && this.used && (covered || before.has(stream.index) || data.method === 'HEAD')) {
           const auth = stream.auth = new AbortController();
-          const timeout = setTimeout(() => auth.abort(), 4000);
+          // A decoder can reopen an already downloaded range while its H2
+          // connection is still draining a cancelled window. Give this one
+          // membership check the same budget as a cold seek. Nothing, even
+          // cached metadata, may be served until it passes.
+          const warm = this.h2 && this.revision?.etag &&
+            this.metrics.delivered > (this.metrics.indexBytes || 0);
+          const budget = warm ? 16000 : 4000;
+          const timeout = setTimeout(() => auth.abort(), Math.min(budget, this.expiry - Date.now()));
           try {
             const input = await this.request(cursor, cursor + 1, auth.signal);
             await input.cancel();
+            auth.signal.throwIfAborted();
             this.check();
           } finally { clearTimeout(timeout); }
           if (!this.streams.has(stream)) return;
