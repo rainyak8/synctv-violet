@@ -6,7 +6,7 @@ import {createHash} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {gzipSync} from 'node:zlib';
-import {readIndex, packetWindow, subtitleCues, earlierText, adjacentPackets} from './index.mjs';
+import {readIndex, packetWindow, subtitleCues, indexedSubtitleCues, earlierText, adjacentPackets} from './index.mjs';
 import {mux, subtitleAnchor} from './mux.mjs';
 import {movieDemuxer, isMp4, renditions, compatibilityLevel, renditionSize, probeMovie, convertSegment} from './fallback.mjs';
 
@@ -351,9 +351,9 @@ function timestamp(seconds) {
     two(Math.floor(ms/1000)%60)+'.'+String(ms%1000).padStart(3,'0');
 }
 
-function vtt(data,index,span,track) {
+function vtt(cues,index,span) {
   const lines=['WEBVTT','X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:'+index.anchor,''];
-  for (const c of subtitleCues(data,index,track)) {
+  for (const c of cues) {
     if (c.end<=span.start || c.start>=span.end) continue;
     lines.push(timestamp(c.start-index.origin)+' --> '+timestamp(c.end-index.origin),c.text,'');
   }
@@ -469,20 +469,30 @@ export function createHandler(origin, report=()=>{}, {
       const demuxer=movieDemuxer(head,legacyVideo);
       requireThat(demuxer,422,'unsupported movie container');
       if (demuxer!=='matroska') return encode(signal,job=>probeMovie(file,job,demuxer));
-      let readError;
+      let readError,ix;
       try {
-        const ix=await readIndex(async (a,b)=>{
+        ix=await readIndex(async (a,b)=>{
           if (a===0 && b<=head.length) return head.subarray(0,b);
           try { return await read(a,b,signal); }
           catch (err) { readError=err; throw err; }
-        },auth.size,{allowHevc});
-        return plan(ix);
+        },auth.size,{allowHevc:true});
+        if (allowHevc || !ix.hevc) return plan(ix);
       } catch (err) {
         // Never retry an authorization, transport or version check as a codec
         // problem. Only media parsing and unsupported timeline errors qualify.
         if (readError || signal.aborted) throw err;
-        return probeScaled(signal,demuxer);
       }
+      const scaled=await probeScaled(signal,demuxer);
+      if (!ix?.hevc || ix.cues[0].time>0.25 || Math.abs(ix.duration-scaled.duration)>0.05) return scaled;
+      // The zero-B-frame encoder starts video DTS at 1s on a 90 kHz clock.
+      // Only expose tracks that can be read without a second video decode.
+      const selected=new Map();
+      for (const c of ix.subtitleOffsets) {
+        selected.set(c.track,selected.get(c.track)!==false && c.relative>0 && c.duration>0);
+      }
+      const subtitles=ix.subtitles.filter(s=>selected.get(s.track)).slice(0,32);
+      return subtitles.length ? {...scaled,subtitles,scale:ix.scale,end:ix.end,anchor:90000,
+        subtitleOffsets:ix.subtitleOffsets} : scaled;
     }),weight);
     // Keep the optional keyframe timeline separate from the 4.096 s
     // compatibility timeline, including all subtitle and segment URLs.
@@ -515,6 +525,22 @@ export function createHandler(origin, report=()=>{}, {
     const span=index.segments[n];
     requireThat(span,404,'unknown segment');
     if (index.compat) {
+      if (track) {
+        const body=await results.get(timeline+':'+name,client.signal,shared=>schedule(shared,async signal=>{
+          let readError;
+          try {
+            const cues=await indexedSubtitleCues(index,span,track,async(a,b)=>{
+              try { return await read(a,b,signal); }
+              catch (error) { readError=error; throw error; }
+            });
+            return vtt(cues,index,span);
+          } catch (err) {
+            if (readError || signal.aborted) throw err;
+            throw new Failure(422,'unsupported subtitle index');
+          }
+        }));
+        return send('text/vtt; charset=utf-8',body);
+      }
       const body=await results.get(key+':'+(rendition?.name??'compat')+':'+n,client.signal,shared=>encode(shared,async signal=>{
         const startedAt=Date.now();
         const ts=await convertSegment(rendition?scaledFile:file,index,span,signal,rendition);
@@ -575,7 +601,7 @@ export function createHandler(origin, report=()=>{}, {
     const body=track ? await results.get(timeline+':'+name,client.signal,shared=>schedule(shared,async signal=>{
       const early=await earlierText(index,span,track,(a,b)=>read(a,b,signal));
       const current=await readSpan(span,signal);
-      return vtt(early.length?[...early,current]:current,index,span,track);
+      return vtt(subtitleCues(early.length?[...early,current]:current,index,track),index,span);
     })) : await video(n);
     send(track?'text/vtt; charset=utf-8':'video/mp2t',body);
     // Cache hits and readers sharing another request's mux skipped the hook.

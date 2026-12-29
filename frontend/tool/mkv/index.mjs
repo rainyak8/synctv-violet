@@ -202,7 +202,9 @@ function parseCues(bytes, base, limit, index) {
       } else {
         need(subtitleOffsets.length < 100000, 'too many subtitle cues');
         const length = pos.has(0xb2) ? uint(pos.get(0xb2)) * scale : null;
-        subtitleOffsets.push({track, time, offset, duration: length});
+        const position = pos.get(0xf0);
+        const relative = position?.length && position.length <= 6 ? uint(position) : null;
+        subtitleOffsets.push({track, time, offset, duration: length, relative});
       }
     }
   }
@@ -512,6 +514,54 @@ function cueText(bytes, codec) {
   return s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g,'')
     .split(/[\r\n]/).map(line => line.trim()).filter(Boolean).join('\n')
     .replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+}
+
+// A compatibility segment follows an AVC clock, not the source GOPs.
+// Seek directly to each indexed BlockGroup. Reading whole GOPs here can
+// double the video traffic and evict the decoder's range cache.
+export async function indexedSubtitleCues(index, span, track, read) {
+  const sub = index.subtitles.find(s => s.track === track);
+  need(sub, 'unknown subtitle track');
+  const offsets = index.subtitleOffsets.filter(c => c.track === track &&
+    c.time < span.end && c.time+c.duration > span.start);
+  need(offsets.length <= 64, 'too many subtitle blocks');
+  const headers = new Map(), cues = [];
+  let budget = 4 << 20;
+  async function part(a,b) {
+    need(b > a && b <= index.end && (budget -= b-a) >= 0, 'invalid subtitle window');
+    const bytes = await read(a,b);
+    need(bytes.length === b-a, 'truncated subtitle window');
+    return bytes;
+  }
+  for (const cue of offsets) {
+    const {offset, relative} = cue;
+    if (!headers.has(offset)) {
+      need(headers.size < 8, 'too many subtitle clusters');
+      const bytes = await part(offset,Math.min(index.end,offset+256));
+      const {id,start,size} = tag(bytes);
+      need(id === CLUSTER && size !== null && offset+start+size <= index.end, 'invalid subtitle cluster');
+      let stamp;
+      for (const [id,,raw] of children(bytes.subarray(start,start+size),32,true)) {
+        if (id === 0xe7) {stamp = raw; break;}
+      }
+      need(stamp, 'missing subtitle clock');
+      headers.set(offset,{base:offset+start, size, stamp});
+    }
+    const {base,size,stamp} = headers.get(offset);
+    need(relative > 0 && relative+3 <= size, 'invalid subtitle position');
+    const at = base+relative;
+    let bytes = await part(at,Math.min(at+512,base+size));
+    const group = tag(bytes), length = group.start+group.size;
+    need(group.id === 0xa0 && group.size !== null && length <= 65536+1024 &&
+      relative+length <= size, 'invalid subtitle block');
+    if (bytes.length < length) bytes = Buffer.concat([bytes,await part(at+bytes.length,at+length)]);
+    const [b] = blocks(Buffer.concat([stamp,bytes.subarray(0,length)]),index.scale);
+    need(b?.track === track && !b.laced && b.time === cue.time && b.duration === cue.duration,
+      'subtitle position mismatch');
+    const text = cueText(b.data,sub.codec);
+    if (text) cues.push({start:b.time,end:Math.min(index.duration,b.time+b.duration),text});
+  }
+  return cues.sort((a,b) => a.start-b.start);
 }
 
 export function subtitleCues(buffer, index, track) {

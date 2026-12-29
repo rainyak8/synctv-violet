@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {open} from 'node:fs/promises';
 import test from 'node:test';
-import {mediaWindow, readIndex, subtitleCues, adjacentPackets, packetWindow} from './index.mjs';
+import {mediaWindow, readIndex, subtitleCues, indexedSubtitleCues, adjacentPackets, packetWindow} from './index.mjs';
 import {plan, compactSpan} from './service.mjs';
 
 // Tiny in-memory elements also cover cases a regular FFmpeg mux does not
@@ -71,6 +71,30 @@ const hevcIndex={
   subtitles:[{track:3,codec:'S_TEXT/UTF8'}],subtitleOffsets:[],
   cues:[{time:0,offset:0},{time:10,offset:18*MiB},{time:20,offset:44*MiB}],end:69*MiB,
 };
+
+test('a compatibility seek reads only the indexed group and verifies its clock',async()=>{
+  const stamp=el('e7',n(2000));
+  const large=el('a3',block(1,0,Buffer.alloc(2*MiB),true));
+  const text='x'.repeat(1250);
+  const group=el('a0',el('a1',block(3,-10,text)),el('9b',n(3000)));
+  const bytes=el('1f43b675',stamp,large,group);
+  const cue={track:3,time:1.99,duration:3,offset:0,relative:stamp.length+large.length};
+  const span={start:4.096,end:8.192};
+  const index={...hevcIndex,subtitleOffsets:[cue],end:bytes.length};
+  let total=0;
+  const read=(a,b)=>{total+=b-a;return bytes.subarray(a,b);};
+  assert.deepEqual(await indexedSubtitleCues(index,span,3,read),[{start:1.99,end:4.99,text}]);
+  assert(total<2048);
+  const absent=await indexedSubtitleCues(index,{start:8.192,end:12.288},3,()=>assert.fail());
+  assert.deepEqual(absent,[]);
+  for (const change of [{time:1.80},{duration:3.2},{relative:cue.relative+1},{relative:bytes.length}]) {
+    await assert.rejects(indexedSubtitleCues({...index,subtitleOffsets:[{...cue,...change}]},span,3,read));
+  }
+  await assert.rejects(indexedSubtitleCues(index,span,3,(a,b)=>read(a,b-1)),/truncated/);
+  const denied=new Error('denied');
+  await assert.rejects(indexedSubtitleCues(index,span,3,()=>{throw denied}),e=>e===denied);
+  await assert.rejects(indexedSubtitleCues({...index,subtitleOffsets:Array(65).fill(cue)},span,3,read),/too many/);
+});
 
 test('large HEVC neighbors can be separated without raising a single GOP limit',()=>{
   const {segments}=plan(hevcIndex);

@@ -218,9 +218,11 @@ test('HEVC opt-in copies open GOPs, including leading frames, on an independent 
   const file=join(dir,'open.mkv');
   ff(['-f','lavfi','-i','testsrc2=size=320x180:rate=24:duration=9',
     '-f','lavfi','-i','sine=sample_rate=48000:duration=9',
+    '-f','srt','-i','pipe:0','-map','0:v','-map','1:a','-map','2:s','-c:s','srt',
     '-c:v','libx265','-pix_fmt','yuv420p10le','-preset','ultrafast',
     '-threads:v','1','-x265-params','log-level=error:pools=1:frame-threads=1:open-gop=1:keyint=96:min-keyint=96:scenecut=0:bframes=3:b-adapt=0',
-    '-c:a','aac','-ac','2',file]);
+    '-c:a','aac','-ac','2',file],Buffer.from(
+      '1\n00:00:03,990 --> 00:00:08,450\nacross two boundaries\n\n'));
   const data=await readFile(file);
   let access=true,requests=0;
   const origin=await listen(t,(req,res)=>{
@@ -230,7 +232,8 @@ test('HEVC opt-in copies open GOPs, including leading frames, on an independent 
     const [,a,b]=/^bytes=(\d+)-(\d+)$/.exec(req.headers.range).map(Number);
     res.writeHead(206,{'Content-Range':`bytes ${a}-${b}/${data.length}`,ETag:'"hevc"'}).end(data.subarray(a,b+1));
   });
-  const front=await listen(t,createHandler(origin));
+  const reports=[];
+  const front=await listen(t,createHandler(origin,r=>reports.push(r)));
   const get=(name,grant=path)=>fetch(front+prefix+name+grant);
   for(const name of ['hevc-master.m3u8','hevc-v-0.ts','hevc-hd.m3u8']) {
     assert.equal((await get(name,path.replace('/violet_mkv/','/direct/'))).status,404);
@@ -280,9 +283,31 @@ test('HEVC opt-in copies open GOPs, including leading frames, on an independent 
     '-select_streams','v:0','-show_entries','stream=codec_name','-of','csv=p=0'],
     {input:bytes,windowsHide:true}).toString().trim().split(/\s+/)[0];
   assert.equal(codec(parts[1]),'hevc');
+  const master=await (await get('master.m3u8')).text();
+  assert(master.includes('TYPE=SUBTITLES'));
+  assert(master.includes(prefix+'cc-3.m3u8'+path));
+  assert(!master.includes('hevc-'));
+  assert(!(await (await get('external.m3u8')).text()).includes('TYPE=SUBTITLES'));
+  const subtitles=await (await get('cc-3.m3u8')).text();
+  assert(subtitles.includes('#EXTINF:4.096000,'));
+  const before=reports.length;
+  for(const i of [2,0,1]) {
+    const name='s-3-'+i+'.vtt';
+    assert(subtitles.includes(prefix+name+path));
+    const response=await get(name);
+    assert.equal(response.status,200);
+    assert.match(response.headers.get('content-type'),/^text\/vtt/);
+    const text=await response.text();
+    assert(text.includes('MPEGTS:90000'));
+    assert(text.includes('00:00:03.990 --> 00:00:08.450\nacross two boundaries'),text);
+  }
+  assert.equal(reports.length,before,'subtitle requests must not invoke video encoding');
+  assert.equal((await get('s-1-0.vtt')).status,404);
   assert.equal(codec(Buffer.from(await (await get('v-1.ts')).arrayBuffer())),'h264');
   access=false;
-  for(const name of ['hevc-master.m3u8','hevc-v-1.ts','v-1.ts']) assert.equal((await get(name)).status,403);
+  for(const name of ['hevc-master.m3u8','hevc-v-1.ts','v-1.ts','cc-3.m3u8','s-3-1.vtt']) {
+    assert.equal((await get(name)).status,403);
+  }
 });
 
 test('large HEVC fallback scales seek and opening segments and reauthorizes HD reuse',{skip:!enabled},async t=>{
