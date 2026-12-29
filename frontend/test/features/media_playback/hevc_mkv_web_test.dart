@@ -53,6 +53,17 @@ void main() {
     );
   }
 
+  void subtitles(String prefix, List<int> tracks) {
+    engine.setProperty(
+      'subtitleTracks'.toJS,
+      [
+        for (final number in tracks)
+          {'name': 'test $number', 'url': '$_root${prefix}cc-$number$_tail'},
+      ].jsify(),
+    );
+    engine.setProperty('subtitleTrack'.toJS, 0.toJS);
+  }
+
   void property(JSObject target, String name, JSAny value) {
     globalContext
         .getProperty<JSObject>('Object'.toJS)
@@ -279,6 +290,9 @@ void main() {
       await open(original);
       expect(video.src, original);
       expect(sources, isEmpty);
+      await open('${_root}text-hd$_tail');
+      expect(video.src, '${_root}hd$_tail');
+      expect(sources, isEmpty);
       frame(1280, 720);
       expect(runtime.videoOutput.value?.delivery, VideoDelivery.nativeHls);
       native = false;
@@ -290,6 +304,76 @@ void main() {
       expect(runtime.videoOutput.value?.delivery, VideoDelivery.avcEncode);
     },
   );
+
+  test(
+    'captioned quality aliases fall back once to the same rendition',
+    () async {
+      for (final level in ['hd', 'smooth', 'adaptive']) {
+        await open('${_root}text-$level$_tail');
+        expect(sources.last, '${_root}text-$level$_tail');
+        final stale = error;
+        video.currentTime = 81.75;
+        fail(status: 404, fatal: false);
+        expect(sources.last, '$_root$level$_tail');
+        expect(positions.last, 81.75);
+        stale.callAsFunction(null, 'error'.toJS, {'fatal': true}.jsify());
+        expect(progressive.last, isFalse);
+      }
+      expect(sources, hasLength(6));
+      expect(errors, isEmpty);
+    },
+  );
+
+  test('captioned quality aliases never retry a denied grant', () async {
+    await open('${_root}text-hd$_tail');
+    fail(status: 403, fatal: false);
+    fail(status: 404);
+    await Future<void>.delayed(Duration.zero);
+    expect(stops, 1);
+    expect(sources, hasLength(1));
+    expect(errors, hasLength(1));
+  });
+
+  test(
+    'subtitle identity survives a filtered list and decoder fallback',
+    () async {
+      await open('${_root}master$_tail');
+      subtitles('hevc-', [3, 4]);
+      manifest('hevc-video');
+      final chosen = runtime.embeddedSubtitleTracks.last.id;
+      expect(chosen, 'mkv:4');
+      runtime.selectEmbeddedSubtitleTrack(chosen);
+      expect(runtime.selectedEmbeddedSubtitleTrackId, chosen);
+      fail();
+      manifest('video', videoMode: 'avc-encode');
+      expect(runtime.embeddedSubtitleTracks, isEmpty);
+      subtitles('', [3, 4]);
+      video.dispatchEvent(web.Event('loadedmetadata'));
+      expect(runtime.selectedEmbeddedSubtitleTrackId, chosen);
+      await open('${_root}text-hd$_tail');
+      subtitles('text-', [4]);
+      manifest('hd');
+      expect(runtime.embeddedSubtitleTracks.single.id, chosen);
+      runtime.selectEmbeddedSubtitleTrack(chosen);
+      expect(runtime.selectedEmbeddedSubtitleTrackId, chosen);
+    },
+  );
+
+  test('turning subtitles off survives an in-place decoder fallback', () async {
+    await open('${_root}master$_tail');
+    subtitles('hevc-', [3, 4]);
+    manifest('hevc-video');
+    runtime.selectEmbeddedSubtitleTrack(null);
+    fail();
+    manifest('video', videoMode: 'avc-encode');
+    subtitles('', [3, 4]);
+    video.dispatchEvent(web.Event('loadedmetadata'));
+    expect(runtime.selectedEmbeddedSubtitleTrackId, isNull);
+    expect(
+      engine.getProperty<JSBoolean>('subtitleDisplay'.toJS).toDart,
+      isFalse,
+    );
+  });
 
   test(
     'a network failure retries the same source and never changes codec',

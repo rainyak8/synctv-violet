@@ -98,6 +98,13 @@ class WebVideoPlayerRuntime
   static final _renditionPath = RegExp(
     r'^/api/violet-mkv/v1/(adaptive|smooth|hd)\.m3u8/api/playback-providers/',
   );
+  static final _textMaster = RegExp(
+    r'^/api/violet-mkv/v1/text-(?:adaptive|smooth|hd)\.m3u8/'
+    r'api/playback-providers/[\w~-]+/alist/[\w~-]+/files/violet_mkv/0$',
+  );
+  static final _textTrack = RegExp(
+    r'^/api/violet-mkv/v1/(?:hevc-|text-)?cc-(\d{1,8})\.m3u8/api/playback-providers/',
+  );
   static const _dashBundle = WebEngineBundle(
     path: 'playback/dash-5.3.0.min.js',
     integrity: 'sha256-39n1yw49U3LT5e7HCb3aZE8hw4GvSgG+L3piQ50B49s=',
@@ -137,6 +144,7 @@ class WebVideoPlayerRuntime
   VideoDelivery? _delivery;
   bool _mkvHls = false;
   void Function()? _retryWithoutHevc;
+  ({String? id})? _subtitleChoice;
   void Function()? _onAdaptiveSeek;
   bool _sharpeningEnabled = true;
   web.SVGSVGElement? _sharpeningSvg;
@@ -331,7 +339,7 @@ class WebVideoPlayerRuntime
         _delivery = VideoDelivery.nativeHls;
         _openNative(
           uri.path.contains('/api/violet-mkv/v1/')
-              ? '$resolvedUri$fragment'
+              ? '${_plainRendition(resolvedUri) ?? resolvedUri}$fragment'
               : resolvedUri,
         );
       case WebPlaybackEngine.hlsJs:
@@ -596,6 +604,20 @@ class WebVideoPlayerRuntime
     return source.replaceRange(prefix.length, prefix.length, 'hevc-');
   }
 
+  // Native players cannot intercept a legacy gateway's 404. Keep their
+  // original rendition URL and try the optional caption master on MSE.
+  String? _plainRendition(String source) {
+    final uri = Uri.base.resolve(source);
+    if (!_textMaster.hasMatch(uri.path) ||
+        uri.origin != web.window.location.origin) {
+      return null;
+    }
+    return source.replaceFirst(
+      '/api/violet-mkv/v1/text-',
+      '/api/violet-mkv/v1/',
+    );
+  }
+
   Future<bool> _openHls(
     String uri,
     int generation,
@@ -610,12 +632,14 @@ class WebVideoPlayerRuntime
         message: 'HLS.js cannot initialize in this browser.',
       );
     }
+    final plain = _plainRendition(uri);
     _attachHls(
       constructor,
-      uri,
+      plain ?? uri,
       generation,
       startSeconds,
       hevc: _hevcMaster(uri),
+      text: plain == null ? null : uri,
     );
     return true;
   }
@@ -626,6 +650,7 @@ class WebVideoPlayerRuntime
     int generation,
     double? startSeconds, {
     String? hevc,
+    String? text,
   }) {
     final source = Uri.base.resolve(uri);
     final gateway = _mkvHls && source.origin == web.window.location.origin;
@@ -741,23 +766,23 @@ class WebVideoPlayerRuntime
       _video.load();
     }
 
-    if (hevc != null) {
-      _retryWithoutHevc = () {
-        _retryWithoutHevc = null;
-        final position = _video.currentTime;
-        final playing = !_video.paused;
-        detach();
-        _attachHls(
-          constructor,
-          uri,
-          generation,
-          position.isFinite && (_initialized || position > 0)
-              ? position
-              : startSeconds,
-        );
-        if (playing) unawaited(play().catchError(reportOpenError));
-      };
+    void reopen() {
+      _retryWithoutHevc = null;
+      final position = _video.currentTime;
+      final playing = !_video.paused;
+      detach();
+      _attachHls(
+        constructor,
+        uri,
+        generation,
+        position.isFinite && (_initialized || position > 0)
+            ? position
+            : startSeconds,
+      );
+      if (playing) unawaited(play().catchError(reportOpenError));
     }
+
+    if (hevc != null) _retryWithoutHevc = reopen;
 
     final events = constructor.getProperty<JSObject>('Events'.toJS);
     final fatalErrorPolicy = WebHlsFatalErrorPolicy();
@@ -782,6 +807,10 @@ class WebVideoPlayerRuntime
       final details = _readString(data, 'details');
       final type = _readString(data, 'type');
       final fatal = _readBool(data, 'fatal') == true;
+      if (text != null && statusCode == 404 && details == 'manifestLoadError') {
+        reopen();
+        return;
+      }
       // A network outage says nothing about decoder support. Keep retries
       // on the same source except for an old gateway or unsupported GOP.
       if (retry != null &&
@@ -813,7 +842,10 @@ class WebVideoPlayerRuntime
         case WebHlsFatalErrorAction.startLoad:
           if (details == 'manifestLoadError' ||
               details == 'manifestLoadTimeOut') {
-            hls.callMethod<JSAny?>('loadSource'.toJS, (hevc ?? uri).toJS);
+            hls.callMethod<JSAny?>(
+              'loadSource'.toJS,
+              (hevc ?? text ?? uri).toJS,
+            );
           } else {
             hls.callMethod<JSAny?>('startLoad'.toJS);
           }
@@ -904,7 +936,7 @@ class WebVideoPlayerRuntime
         _emitAdaptiveTracks();
       }
     });
-    hls.callMethod<JSAny?>('loadSource'.toJS, (hevc ?? uri).toJS);
+    hls.callMethod<JSAny?>('loadSource'.toJS, (hevc ?? text ?? uri).toJS);
     if (identical(hls, _engine)) {
       hls.callMethod<JSAny?>('attachMedia'.toJS, _video);
     }
@@ -1101,6 +1133,15 @@ class WebVideoPlayerRuntime
     engine.callMethod<JSAny?>('on'.toJS, eventName, jsCallback);
   }
 
+  // HLS.js numbers tracks by array position. A compatible rendition can
+  // have fewer tracks, so use the original track number when available.
+  String _subtitleId(JSObject track, int index) {
+    final source = _readString(track, 'url');
+    final uri = source == null ? null : Uri.tryParse(source);
+    final match = uri == null ? null : _textTrack.firstMatch(uri.path);
+    return match == null ? 'hls:$index' : 'mkv:${match[1]}';
+  }
+
   @override
   List<EmbeddedSubtitleTrack> get embeddedSubtitleTracks {
     if (!_mkvHls || _engineKind != WebPlaybackEngine.hlsJs) return const [];
@@ -1108,7 +1149,7 @@ class WebVideoPlayerRuntime
     return [
       for (final (index, track) in tracks.indexed)
         EmbeddedSubtitleTrack(
-          id: 'hls:$index',
+          id: _subtitleId(track, index),
           label:
               _readString(track, 'name') ??
               _readString(track, 'lang') ??
@@ -1121,7 +1162,10 @@ class WebVideoPlayerRuntime
   String? get selectedEmbeddedSubtitleTrackId {
     if (!_mkvHls || _engineKind != WebPlaybackEngine.hlsJs) return null;
     final selected = _readInt(_engine, 'subtitleTrack') ?? -1;
-    return selected < 0 ? null : 'hls:$selected';
+    final tracks = embeddedSubtitleTracks;
+    return selected < 0 || selected >= tracks.length
+        ? null
+        : tracks[selected].id;
   }
 
   @override
@@ -1132,6 +1176,7 @@ class WebVideoPlayerRuntime
     }
     final index = embeddedSubtitleTracks.indexWhere((t) => t.id == trackId);
     if (trackId != null && index < 0) return;
+    _subtitleChoice = (id: trackId);
     hls.setProperty('subtitleDisplay'.toJS, (index >= 0).toJS);
     hls.setProperty('subtitleTrack'.toJS, index.toJS);
     if (index >= 0 && _video.paused) _refreshPausedSubtitles();
@@ -1557,7 +1602,14 @@ class WebVideoPlayerRuntime
       _video.onSuspend.listen((event) {
         if (_thaw == _Thaw.waitingForIdle) _checkThaw(event);
       }),
-      _video.onLoadedMetadata.listen(_notifyInitialized),
+      _video.onLoadedMetadata.listen((event) {
+        // Hls.js may publish the manifest before it has selected a subtitle
+        // group. Reapply the choice after a replacement decoder is ready.
+        if (_subtitleChoice case final choice?) {
+          selectEmbeddedSubtitleTrack(choice.id);
+        }
+        _notifyInitialized(event);
+      }),
       _video.onLoadedData.listen(_refreshVideoOutput),
       const web.EventStreamProvider<web.Event>('resize')
           .forTarget(_video)
@@ -1973,6 +2025,7 @@ class WebVideoPlayerRuntime
   }
 
   Future<void> _resetMedia() async {
+    _subtitleChoice = null;
     _delivery = null;
     videoOutput.value = null;
     _retryWithoutHevc = null;

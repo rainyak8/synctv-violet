@@ -8,6 +8,7 @@ enum ViewerQuality { original, adaptive, smooth, hd }
 final class ViewerQualitySession {
   SignedOpenListFile? _file;
   ViewerQuality _selected = ViewerQuality.original;
+  bool _embedded = false;
 
   ViewerQuality? get selected => _file == null ? null : _selected;
   bool get usingRendition => _selected != ViewerQuality.original;
@@ -15,7 +16,8 @@ final class ViewerQualitySession {
   String? get renditionUrl {
     final file = _file;
     if (file == null || !usingRendition) return null;
-    return '${file.origin}/api/violet-mkv/v1/${_selected.name}.m3u8'
+    final prefix = _embedded ? 'text-' : '';
+    return '${file.origin}/api/violet-mkv/v1/$prefix${_selected.name}.m3u8'
         '${file.pathAndQuery}';
   }
 
@@ -46,6 +48,14 @@ final class ViewerQualitySession {
     final dropRendition = changed && usingRendition;
     if (changed) _selected = ViewerQuality.original;
     _file = supported ? file : null;
+    // Only the original Matroska master offers embedded subtitles. Keep
+    // the external-document alias and ordinary MP4 playlists untouched.
+    _embedded =
+        supported &&
+        file.mkv &&
+        Uri.tryParse(entry.url)?.path
+                .startsWith('/api/violet-mkv/v1/master.m3u8/') ==
+            true;
     return dropRendition;
   }
 
@@ -74,6 +84,7 @@ final class ViewerQualitySession {
 
   void clear() {
     _file = null;
+    _embedded = false;
     _selected = ViewerQuality.original;
   }
 }

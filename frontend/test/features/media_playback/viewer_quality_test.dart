@@ -67,7 +67,8 @@ void main() {
         ]) {
           expect(first.select(quality), isTrue);
           expect(first.select(quality), isFalse);
-          expect(first.renditionUrl, '$_gateway/$name.m3u8$inner');
+          final prefix = url.contains('/master.m3u8/') ? 'text-' : '';
+          expect(first.renditionUrl, '$_gateway/$prefix$name.m3u8$inner');
           expect(status.entry!.url, url);
           expect(second.selected, ViewerQuality.original);
           expect(second.renditionUrl, isNull);
