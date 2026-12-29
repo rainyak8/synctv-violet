@@ -20,6 +20,21 @@ class PlaybackOperationTracker<T> {
   final Map<String, _PlaybackOperation<T>> _operations = {};
   String? _activeOperationId;
 
+  /// The state a pending command replaced. Stop suppressing echoes promptly
+  /// if a server never confirms or rejects that command.
+  T? recentBaseline(String operationId, {DateTime? now}) {
+    if (operationId.isEmpty || operationId != _activeOperationId) return null;
+    final operation = _operations[operationId];
+    if (operation == null || operation.acknowledged) return null;
+    final age = (now ?? DateTime.now()).difference(operation.createdAt);
+    if (age.isNegative ||
+        age > retention ||
+        age >= const Duration(seconds: 2)) {
+      return null;
+    }
+    return operation.previousState;
+  }
+
   void remember(String operationId, T previousState, {DateTime? now}) {
     final createdAt = now ?? DateTime.now();
     _removeExpired(createdAt);

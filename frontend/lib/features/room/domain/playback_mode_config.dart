@@ -65,7 +65,9 @@ class PlaybackModeConfig {
             defaults.manualSeekDriftThresholdSeconds) {
       return this;
     }
-    return copyWith(manualSeekDriftThresholdSeconds: minManualSeekDriftSeconds);
+    // A 24 fps presentation timestamp can trail the paused clock by a
+    // frame. Reserve half of the 100 ms budget for frame quantization.
+    return copyWith(manualSeekDriftThresholdSeconds: .05);
   }
 
   PlaybackModeConfig copyWith({

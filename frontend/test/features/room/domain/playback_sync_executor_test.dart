@@ -96,6 +96,7 @@ void main() {
     SyncTvPlaybackStatus status, {
     bool forceSeek = false,
     bool deferAutoSeek = false,
+    Future<Duration?> Function()? readPausedPosition,
     PlaybackModeConfig config = const PlaybackModeConfig(),
     bool Function()? isCurrentSyncOverride,
     List<Object>? syncErrors,
@@ -108,6 +109,7 @@ void main() {
       config: config,
       forceSeek: forceSeek,
       deferAutoSeek: deferAutoSeek,
+      readPausedPosition: readPausedPosition,
       isCurrentSync: isCurrentSyncOverride ?? () => !player._stale,
       onPlayerMutated: () => mutations++,
       onSyncError: syncErrors == null ? (error) {} : syncErrors.add,
@@ -1215,6 +1217,99 @@ void main() {
       isFalse,
     );
     expect(jumped(rewind, rewind), isFalse);
+  });
+
+  test('a pending pause ignores the previous clock but permits another viewer to act', () {
+    final baseline = status().copyWith(version: 8, clientOperationId: 'before');
+    bool isReplay(SyncTvPlaybackStatus next) =>
+        replaysPendingPlaybackBaseline(baseline: baseline, next: next);
+    expect(isReplay(baseline.copyWith(currentTime: 10.4)), isTrue);
+    expect(isReplay(baseline.copyWith(version: 9)), isFalse);
+    expect(isReplay(baseline.copyWith(clientOperationId: 'other')), isFalse);
+    expect(isReplay(baseline.copyWith(isPlaying: false)), isFalse);
+    expect(isReplay(baseline.copyWith(playbackRate: 1.5)), isFalse);
+    expect(
+      isReplay(
+        baseline.copyWith(
+          entry: RoomMediaEntry(
+            id: 'next',
+            name: 'other',
+            url: 'https://x/next.mp4',
+          ),
+        ),
+      ),
+      isFalse,
+    );
+    expect(
+      replaysPendingPlaybackBaseline(baseline: status(), next: status()),
+      isFalse,
+    );
+    expect(
+      replaysPendingPlaybackBaseline(baseline: null, next: baseline),
+      isFalse,
+    );
+  });
+
+  test('only explicit paused commands get the 50 ms frame budget', () async {
+    final defaults = PlaybackModeConfig.defaults;
+    final paused = defaults.forPausedRoomCommand;
+    expect(paused.manualSeekDriftThresholdSeconds, .05);
+    expect(defaults.manualSeekDriftThresholdSeconds, .2);
+    expect(
+      paused.normalized().manualSeekDriftThresholdSeconds,
+      PlaybackModeConfig.minManualSeekDriftSeconds,
+    );
+    for (final gap in [49, 50]) {
+      final player = _FakeSyncPlayer(position: const Duration(seconds: 10));
+      await run(
+        player,
+        status(isPlaying: false),
+        forceSeek: true,
+        config: paused,
+        readPausedPosition: () async => Duration(milliseconds: 10000 + gap),
+      );
+      expect(player.ops, gap == 49 ? isEmpty : equals(['seek:10000']));
+    }
+  });
+
+  test('explicit pause checks the stopped browser clock once', () async {
+    final player = _FakeSyncPlayer(
+      isPlaying: true,
+      position: const Duration(seconds: 10),
+    );
+    var reads = 0;
+    await run(
+      player,
+      status(isPlaying: false),
+      forceSeek: true,
+      config: PlaybackModeConfig.defaults.forPausedRoomCommand,
+      readPausedPosition: () async {
+        expect(player.isPlaying, isFalse);
+        reads++;
+        return const Duration(milliseconds: 10098);
+      },
+    );
+    expect(reads, 1);
+    expect(player.ops, ['pause', 'seek:10000']);
+  });
+
+  test('a superseded pause cannot seek after a late browser clock', () async {
+    var current = true;
+    final player = _FakeSyncPlayer(
+      isPlaying: true,
+      position: const Duration(seconds: 11),
+    );
+    await run(
+      player,
+      status(isPlaying: false),
+      forceSeek: true,
+      isCurrentSyncOverride: () => current,
+      readPausedPosition: () async {
+        current = false;
+        return const Duration(seconds: 12);
+      },
+    );
+    expect(player.ops, ['pause']);
   });
 
   test('a new paused scrub is followed once at web precision', () async {

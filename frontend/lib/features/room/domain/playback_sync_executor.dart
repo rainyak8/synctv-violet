@@ -34,6 +34,7 @@ Future<void> runPlaybackSync({
   required PlaybackModeConfig config,
   bool forceSeek = false,
   bool deferAutoSeek = false,
+  Future<Duration?> Function()? readPausedPosition,
   required bool Function() isCurrentSync,
   required VoidCallback onPlayerMutated,
   required void Function(Object error) onSyncError,
@@ -45,6 +46,7 @@ Future<void> runPlaybackSync({
     config: config,
     forceSeek: forceSeek,
     deferAutoSeek: deferAutoSeek,
+    readPausedPosition: readPausedPosition,
     isCurrentSync: isCurrentSync,
     onPlayerMutated: onPlayerMutated,
     onSyncError: onSyncError,
@@ -58,6 +60,7 @@ Future<void> _runPlaybackSync({
   required PlaybackModeConfig config,
   required bool forceSeek,
   required bool deferAutoSeek,
+  required Future<Duration?> Function()? readPausedPosition,
   required bool Function() isCurrentSync,
   required VoidCallback onPlayerMutated,
   required void Function(Object error) onSyncError,
@@ -86,7 +89,19 @@ Future<void> _runPlaybackSync({
       onPlayerMutated();
     }
     if (target != null) {
-      final currentPositionSeconds = player.position.inMilliseconds / 1000.0;
+      Duration? stoppedAt;
+      if (!targetIsPlaying && readPausedPosition != null && !target.isAtEnd) {
+        // pause() ends periodic sampling. Compare the final browser clock
+        // with the new room position.
+        try {
+          stoppedAt = await readPausedPosition();
+        } catch (_) {
+          // Fall back to the latest player value if a clock is unavailable.
+        }
+        if (!isCurrentSync()) return;
+      }
+      final currentPositionSeconds =
+          (stoppedAt ?? player.position).inMilliseconds / 1000.0;
       final positionDrift = (currentPositionSeconds - target.positionSeconds)
           .abs();
       final shouldAutoSeek =

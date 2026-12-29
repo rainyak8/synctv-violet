@@ -12,6 +12,56 @@ class PlaybackSyncTarget {
   });
 }
 
+/// A small in-buffer seek in a long GOP can take longer than the gap itself.
+/// A zero-duration plan means the player is close enough to leave alone.
+/// Outside the buffered window the normal seek policy still applies.
+final class BufferedRateAdjustment {
+  final double rate;
+  final Duration duration;
+
+  const BufferedRateAdjustment._(this.rate, this.duration);
+
+  static BufferedRateAdjustment? plan({
+    required Duration position,
+    required PlaybackSyncTarget target,
+    required double playbackRate,
+    required Iterable<(Duration, Duration)> buffered,
+  }) {
+    if (!playbackRate.isFinite ||
+        playbackRate < .75 ||
+        playbackRate > 2 ||
+        position.isNegative ||
+        target.isAtEnd ||
+        !target.positionSeconds.isFinite ||
+        target.positionSeconds < 0) {
+      return null;
+    }
+    final desired = target.positionSeconds * Duration.millisecondsPerSecond;
+    final gap = desired - position.inMilliseconds;
+    if (gap.abs() > 500 * playbackRate ||
+        !buffered.any(
+          (range) =>
+              range.$1 <= position &&
+              range.$1.inMilliseconds <= desired &&
+              range.$2.inMilliseconds >= desired + 1000 * playbackRate,
+        )) {
+      return null;
+    }
+    // Leave sub-frame rounding and small clock-estimate errors alone. Limit
+    // one correction to 8% for at most five seconds, without reversing it.
+    if (gap.abs() < 65) {
+      return BufferedRateAdjustment._(playbackRate, Duration.zero);
+    }
+    final cap = playbackRate * .08;
+    final delta = (gap / 1500).clamp(-cap, cap);
+    final ms = ((gap.abs() - 20) / delta.abs()).round().clamp(1, 5000);
+    return BufferedRateAdjustment._(
+      playbackRate + delta,
+      Duration(milliseconds: ms),
+    );
+  }
+}
+
 PlaybackSyncTarget resolvePlaybackSyncTarget({
   required SyncTvPlaybackStatus status,
   required Duration duration,
@@ -172,6 +222,22 @@ bool canDriveRoomPlayer({
 }) =>
     explicit ||
     (!awaitingRoomClock && (!nativeInteractionPending || newRoomCommand));
+
+/// A clock snapshot sent before a local request can arrive while waiting for
+/// its echo. In particular it must not restart a player the user just paused.
+bool replaysPendingPlaybackBaseline({
+  required SyncTvPlaybackStatus? baseline,
+  required SyncTvPlaybackStatus next,
+}) =>
+    baseline != null &&
+    baseline.version != null &&
+    baseline.version == next.version &&
+    baseline.clientOperationId == next.clientOperationId &&
+    baseline.hasSamePlaybackSource(next) &&
+    baseline.entry?.id == next.entry?.id &&
+    baseline.entry?.live == false &&
+    baseline.isPlaying == next.isPlaying &&
+    baseline.playbackRate == next.playbackRate;
 
 bool roomPlaybackCommandChanged({
   required SyncTvPlaybackStatus? previous,
