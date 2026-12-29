@@ -1,3 +1,4 @@
+mod matroska;
 mod parsing;
 mod transport;
 
