@@ -247,6 +247,22 @@ export async function probeMovie(file,signal,demuxer) {
     duration,origin:0,segments,subtitles:[],bandwidth:Math.ceil(8*file.size/duration)};
 }
 
+// Separate FFmpeg processes restart the TS continuity counter. Signal
+// that on the first retained video and audio PES without changing PTS
+// or the HLS timeline. AAC priming has already been trimmed here.
+function markCounterReset(data,audio) {
+  let pending=audio?3:1;
+  for (let i=0;pending && i+188<=data.length;i+=188) {
+    const pid=data.readUInt16BE(i+1)&8191;
+    const mask=pid===256?1:pid===257?2:0;
+    if (!(pending&mask)) continue;
+    pending&=~mask;
+    // Never overwrite payload if a muxer omitted the adaptation field.
+    if ((data[i+1]&64) && (data[i+3]&32) && data[i+4]>0) data[i+5]|=128;
+  }
+  return data;
+}
+
 export async function convertSegment(file,info,span,signal,rendition) {
   const largeVideo=!!rendition && !!compatibilityLevel(info);
   const start=span.start, duration=span.end-start;
@@ -274,5 +290,6 @@ export async function convertSegment(file,info,span,signal,rendition) {
     '-output_ts_offset',(1+start).toFixed(6),'-avoid_negative_ts','disabled',
     '-f','mpegts','pipe:1'
   ],start>0,largeVideo);
-  return audio?trimPreroll(data,90000+first*1920,90000+limit*1920):data;
+  const ts=audio?trimPreroll(data,90000+first*1920,90000+limit*1920):data;
+  return start>0?markCounterReset(ts,audio):ts;
 }

@@ -392,6 +392,7 @@ test('large HEVC fallback scales seek and opening segments and reauthorizes HD r
     assert(text.includes(prefix+'video.m3u8'+path));
   }
   const list=await (await get('video.m3u8')).text();
+  const parts=[];
   for(const [name,width,height] of [['v-1.ts',1280,720],['v-0.ts',1280,720],['hd-0.ts',1280,720],['smooth-0.ts',854,480]]) {
     if (name.startsWith('v-')) assert(list.includes(prefix+name+path));
     const response=await get(name);
@@ -401,7 +402,19 @@ test('large HEVC fallback scales seek and opening segments and reauthorizes HD r
       '-show_entries','stream=codec_name,width,height','-of','json'],{input,windowsHide:true}));
     assert.deepEqual(streams.map(s=>s.codec_name),['h264','aac']);
     assert.deepEqual([streams[0].width,streams[0].height],[width,height]);
+    if(name.startsWith('v-')) parts.unshift(input);
   }
+  // Independently encoded segments reset their PES counters. Strict
+  // demuxers must still accept the transition, including trimmed AAC.
+  const wanted=new Set([256,257]), next=parts[1];
+  for(let i=0;i<next.length&&wanted.size;i+=188){
+    const pid=next.readUInt16BE(i+1)&8191;
+    if(!wanted.delete(pid)) continue;
+    assert((next[i+3]&32)&&next[i+4]>0&&(next[i+5]&128),'counter reset on PID '+pid);
+  }
+  assert.equal(wanted.size,0);
+  ff(['-xerror','-f','mpegts','-i','pipe:0','-map','0:v','-map','0:a',
+    '-threads','1','-f','null','-'],Buffer.concat(parts));
   assert.deepEqual(jobs,['hd','hd','smooth']);
   access=false;
   for(const name of ['v-0.ts','hd-0.ts','smooth-0.ts']) assert.equal((await get(name)).status,403);
