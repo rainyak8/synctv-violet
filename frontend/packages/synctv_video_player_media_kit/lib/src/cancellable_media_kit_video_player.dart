@@ -69,6 +69,15 @@ extension AdaptiveAudioTrackController on VideoPlayerController {
   }
 }
 
+extension VideoOutputController on VideoPlayerController {
+  VideoOutputRuntime? get outputRuntime {
+    // ignore: invalid_use_of_visible_for_testing_member
+    final runtime = CancellableMediaKitVideoPlayer._runtimeFor(playerId);
+    if (runtime is! VideoOutputRuntime) return null;
+    return runtime as VideoOutputRuntime;
+  }
+}
+
 extension EmbeddedSubtitleController on VideoPlayerController {
   EmbeddedSubtitleRuntime? get embeddedSubtitles {
     // ignore: invalid_use_of_visible_for_testing_member

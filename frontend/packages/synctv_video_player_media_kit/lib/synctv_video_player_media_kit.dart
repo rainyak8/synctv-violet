@@ -13,6 +13,7 @@ export 'src/cancellable_media_kit_video_player.dart'
         EmbeddedSubtitleController,
         MediaKitVideoPlayerRuntime,
         OpeningIndexController,
+        VideoOutputController,
         VideoSharpeningController,
         syncTvVideoFormatHeader,
         syncTvVideoLiveHeader,
@@ -31,6 +32,9 @@ export 'src/video_player_runtime.dart'
         EmbeddedSubtitleTrack,
         NativeVideoFullscreenRuntime,
         PictureInPictureRuntime,
+        VideoDelivery,
+        VideoOutput,
+        VideoOutputRuntime,
         VideoPlayerRuntime,
         VideoPlayerRuntimeFactory,
         VideoSharpeningRuntime;

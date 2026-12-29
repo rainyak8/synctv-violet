@@ -280,6 +280,15 @@ void main() {
       Future<void> choose(String label) async {
         await tester.tap(find.byKey(const Key('playback_subtitles_button')));
         await tester.pumpAndSettle();
+        final selected = label == 'French' ? 'English' : 'French';
+        for (final choice in [selected, label]) {
+          final semantics = tester.getSemantics(find.bySemanticsLabel(choice));
+          expect(
+            semantics.getSemanticsData().flagsCollection.isSelected,
+            choice == selected ? Tristate.isTrue : Tristate.isFalse,
+            reason: choice,
+          );
+        }
         await tester.tap(find.text(label));
         await tester.pumpAndSettle();
       }

@@ -10,10 +10,14 @@ import 'package:synctv_app/core/presentation/notifications/app_notifications.dar
 import 'package:synctv_app/core/time/synced_clock.dart';
 import 'package:video_player/video_player.dart';
 import 'package:synctv_video_player_media_kit/synctv_video_player_media_kit.dart'
-    show EmbeddedSubtitleController, VideoSharpeningController;
+    show
+        EmbeddedSubtitleController,
+        VideoOutputController,
+        VideoSharpeningController;
 import 'package:screen_brightness/screen_brightness.dart';
 import 'package:volume_controller/volume_controller.dart';
 import 'package:synctv_app/features/media_playback/viewer_quality.dart';
+import 'package:synctv_app/features/media_playback/video_output_label.dart';
 import 'package:synctv_app/features/room/application/danmaku_stream_controller.dart';
 import 'package:synctv_app/features/room/application/subtitle_source.dart';
 import 'package:synctv_app/features/room/application/subtitle_selection_controller.dart';
@@ -497,6 +501,7 @@ class _PlayerSubtitleSelectionRow extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       child: Semantics(
         button: true,
+        selected: selected,
         label: label,
         onTap: onPressed,
         child: ExcludeSemantics(
@@ -2925,6 +2930,13 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     final showSurface = !waiting && _surfaceInMenu;
     final showFree = !waiting && widget.onFreeModeChanged != null;
     final controller = widget.controller;
+    final output = quality != null || showRoute
+        ? controller.outputRuntime?.videoOutput
+        : null;
+    String qualityChoice(ViewerQuality choice) =>
+        output != null && choice == ViewerQuality.original
+        ? (zh ? '原画优先' : 'Prefer original')
+        : _qualityLabel(context, choice);
     final source = widget.playbackResourceIdentity;
     void dismissAndRun(BuildContext menu, VoidCallback? action) {
       Navigator.of(menu).pop();
@@ -2937,6 +2949,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     }
 
     final contentHeight =
+        (output == null ? 0.0 : 32.0) +
         (quality == null ? 0.0 : 40.0) +
         (choosingQuality ? 40.0 * ViewerQuality.values.length : 0.0) +
         (showRoute ? 40.0 : 0.0) +
@@ -2979,6 +2992,15 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  if (output != null)
+                    SizedBox(
+                      height: 32,
+                      child: VideoOutputLabel(
+                        output: output,
+                        baiduDirect: direct,
+                        openListProxy: widget.usingOpenListProxy,
+                      ),
+                    ),
                   if (choosingQuality && quality != null) ...[
                     if (waiting)
                       SizedBox(
@@ -3017,7 +3039,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                             icon: choice == quality.selected
                                 ? Icons.radio_button_checked_rounded
                                 : Icons.radio_button_unchecked_rounded,
-                            label: _qualityLabel(context, choice),
+                            label: qualityChoice(choice),
                             onPressed: () => dismissAndRun(context, () {
                               if (mounted && choice != quality.selected) {
                                 quality.onSelected(choice);
@@ -3040,7 +3062,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                           children: [
                             Flexible(
                               child: Text(
-                                _qualityLabel(context, quality.selected),
+                                qualityChoice(quality.selected),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(

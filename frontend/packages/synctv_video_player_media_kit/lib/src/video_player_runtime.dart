@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/widgets.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
@@ -10,6 +11,15 @@ abstract interface class OpeningIndexRuntime {
 
 abstract interface class NativeOpeningRuntime {
   int get nativeOpeningProgress;
+}
+
+enum VideoDelivery { file, nativeHls, hls, hevcCopy, avcCopy, avcEncode }
+
+/// The currently displayed video, independent of the viewer's preference.
+typedef VideoOutput = ({int width, int height, VideoDelivery delivery});
+
+abstract interface class VideoOutputRuntime {
+  ValueListenable<VideoOutput?> get videoOutput;
 }
 
 class AdaptiveVideoTrackInfo {

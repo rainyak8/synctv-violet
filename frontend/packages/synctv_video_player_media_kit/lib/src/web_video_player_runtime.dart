@@ -50,6 +50,7 @@ void restoreMountedWebVideoStyle(web.HTMLVideoElement video) {
 class WebVideoPlayerRuntime
     implements
         VideoPlayerRuntime,
+        VideoOutputRuntime,
         OpeningIndexRuntime,
         NativeOpeningRuntime,
         AdaptiveAudioTrackRuntime,
@@ -131,6 +132,9 @@ class WebVideoPlayerRuntime
   String? _nativeRetry;
   String? _readerFailure;
   WebPlaybackEngine? _engineKind;
+  @override
+  final ValueNotifier<VideoOutput?> videoOutput = ValueNotifier(null);
+  VideoDelivery? _delivery;
   bool _mkvHls = false;
   void Function()? _retryWithoutHevc;
   void Function()? _onAdaptiveSeek;
@@ -292,6 +296,7 @@ class WebVideoPlayerRuntime
 
     if (hint != null && hint.startsWith('violet-direct-')) {
       _engineKind = WebPlaybackEngine.progressive;
+      _delivery = VideoDelivery.file;
       _monitorDirectFile(generation, mkv: hint == 'violet-direct-mkv');
       await openFile(hint.substring('violet-direct-'.length));
       return;
@@ -320,8 +325,10 @@ class WebVideoPlayerRuntime
 
     switch (engine) {
       case WebPlaybackEngine.progressive:
+        _delivery = VideoDelivery.file;
         await openFile(hint?.trim().toLowerCase() ?? '');
       case WebPlaybackEngine.nativeHls:
+        _delivery = VideoDelivery.nativeHls;
         _openNative(
           uri.path.contains('/api/violet-mkv/v1/')
               ? '$resolvedUri$fragment'
@@ -620,7 +627,12 @@ class WebVideoPlayerRuntime
     double? startSeconds, {
     String? hevc,
   }) {
-    final rendition = _renditionPath.firstMatch(Uri.parse(uri).path)?[1];
+    final source = Uri.base.resolve(uri);
+    final gateway = _mkvHls && source.origin == web.window.location.origin;
+    final rendition = gateway
+        ? _renditionPath.firstMatch(source.path)?.group(1)
+        : null;
+    _delivery = rendition == null ? VideoDelivery.hls : VideoDelivery.avcEncode;
     final rewindSeconds = rendition == null
         ? 24
         : renditionRewindSeconds(
@@ -669,6 +681,10 @@ class WebVideoPlayerRuntime
 
     final config = <String, Object?>{
       'enableWorker': true,
+      // A single 4K GOP can take several seconds to transfer. Feed MSE
+      // while it arrives, only on the same-origin Main10 opt-in route.
+      if (hevc != null && globalContext.has('ReadableStream'))
+        'progressive': true,
       'lowLatencyMode': !_mkvHls,
       'backBufferLength': _mkvHls ? rewindSeconds : 60,
       if (_mkvHls) ...{
@@ -712,23 +728,32 @@ class WebVideoPlayerRuntime
     }.jsify();
     final hls = constructor.callAsConstructor<JSObject>(config);
     _engine = hls;
+    void detach() {
+      // Invalidate callbacks before destroy can dispatch more errors.
+      _engine = null;
+      _engineCallbacks.clear();
+      _onAdaptiveSeek = null;
+      _delivery = null;
+      videoOutput.value = null;
+      _playback.pause();
+      hls.callMethod<JSAny?>('destroy'.toJS);
+      _video.removeAttribute('src');
+      _video.load();
+    }
+
     if (hevc != null) {
       _retryWithoutHevc = () {
         _retryWithoutHevc = null;
         final position = _video.currentTime;
         final playing = !_video.paused;
-        // Invalidate the old callbacks before destroy can fire more errors.
-        _engine = null;
-        _engineCallbacks.clear();
-        _playback.pause();
-        hls.callMethod<JSAny?>('destroy'.toJS);
-        _video.removeAttribute('src');
-        _video.load();
+        detach();
         _attachHls(
           constructor,
           uri,
           generation,
-          position.isFinite && position > 0 ? position : startSeconds,
+          position.isFinite && (_initialized || position > 0)
+              ? position
+              : startSeconds,
         );
         if (playing) unawaited(play().catchError(reportOpenError));
       };
@@ -742,19 +767,29 @@ class WebVideoPlayerRuntime
         _asObject(data)?.getProperty<JSAny?>('response'.toJS),
         'code',
       );
-      // All levels of a rendition use the same signed grant. Stop before
-      // hls.js can try another level after that grant has been rejected.
-      if ((rendition != null || hevc != null) &&
+      // The compatibility master and every rendition share the same grant.
+      // A rejection also invalidates any already buffered frames.
+      if (gateway &&
           (statusCode == 401 || statusCode == 403 || statusCode == 410)) {
         denied = true;
         _retryWithoutHevc = null;
         hls.callMethod<JSAny?>('stopLoad'.toJS);
+        detach();
         _reportHlsFatal(data, statusCode: statusCode);
         return;
       }
       final retry = _retryWithoutHevc;
+      final details = _readString(data, 'details');
+      final type = _readString(data, 'type');
+      final fatal = _readBool(data, 'fatal') == true;
+      // A network outage says nothing about decoder support. Keep retries
+      // on the same source except for an old gateway or unsupported GOP.
       if (retry != null &&
-          (statusCode == 404 || _readBool(data, 'fatal') == true)) {
+          ((statusCode == 404 && details == 'manifestLoadError') ||
+              statusCode == 422 ||
+              (fatal &&
+                  (type == 'mediaError' ||
+                      details == 'manifestIncompatibleCodecsError')))) {
         retry();
         return;
       }
@@ -767,18 +802,14 @@ class WebVideoPlayerRuntime
       // never re-triggers the manifest load (PlaylistLoader.startLoad is
       // empty and the level/stream controllers no-op without a parsed
       // manifest), so manifest failures recover via loadSource().
-      if (_readBool(data, 'fatal') != true) return;
-      final details = _readString(data, 'details');
+      if (!fatal) return;
       // A rendition already had hls.js's internal retries. Let the room
       // player restore the original once, without a second retry loop here.
       if (rendition != null) {
         _reportHlsFatal(data, statusCode: statusCode);
         return;
       }
-      switch (fatalErrorPolicy.handle(
-        type: _readString(data, 'type'),
-        statusCode: statusCode,
-      )) {
+      switch (fatalErrorPolicy.handle(type: type, statusCode: statusCode)) {
         case WebHlsFatalErrorAction.startLoad:
           if (details == 'manifestLoadError' ||
               details == 'manifestLoadTimeOut') {
@@ -802,20 +833,33 @@ class WebVideoPlayerRuntime
     var bufferedSegments = 0;
     _bindEngineEvent(hls, events.getProperty<JSAny>('MANIFEST_PARSED'.toJS), (
       _,
-      _,
+      data,
     ) {
       // The gateway returns ordinary AVC playlists for non-HEVC files.
       // Only a real HEVC child warrants another attempt on decode failure.
-      if (hevc != null &&
-          !_readObjectArray(hls, 'levels').any((level) {
+      final hevcVideo =
+          hevc != null &&
+          _readObjectArray(hls, 'levels').any((level) {
             final child = _readString(level, 'uri');
             final path = child == null ? null : Uri.tryParse(child)?.path;
             return path != null &&
                 path.startsWith(
                   '/api/violet-mkv/v1/hevc-video.m3u8/api/playback-providers/',
                 );
-          })) {
-        _retryWithoutHevc = null;
+          });
+      if (!hevcVideo) _retryWithoutHevc = null;
+      if (gateway && rendition == null) {
+        final tags = _asObject(data)?.getProperty<JSAny?>('sessionData'.toJS);
+        final tag = _asObject(tags)
+            ?.getProperty<JSAny?>('wiki.violet.video'.toJS);
+        // Older AVC masters do not say whether the video was re-encoded.
+        _delivery = hevcVideo
+            ? VideoDelivery.hevcCopy
+            : switch (_readString(tag, 'VALUE')) {
+                'avc-copy' => VideoDelivery.avcCopy,
+                'avc-encode' => VideoDelivery.avcEncode,
+                _ => VideoDelivery.hls,
+              };
       }
       if (adaptive && bufferedSegments < 2) {
         hls.setProperty('autoLevelCapping'.toJS, 0.toJS);
@@ -1514,7 +1558,12 @@ class WebVideoPlayerRuntime
         if (_thaw == _Thaw.waitingForIdle) _checkThaw(event);
       }),
       _video.onLoadedMetadata.listen(_notifyInitialized),
+      _video.onLoadedData.listen(_refreshVideoOutput),
+      const web.EventStreamProvider<web.Event>('resize')
+          .forTarget(_video)
+          .listen(_refreshVideoOutput),
       _video.onCanPlay.listen((event) {
+        _refreshVideoOutput(event);
         _notifyInitialized(event);
         _setBuffering(false);
         // A paused startup can finish between throttled progress events.
@@ -1609,7 +1658,7 @@ class WebVideoPlayerRuntime
         // the source is swapped. Neither should tear the player down.
         if (error == null || error.code == 1) return;
         final retry = _retryWithoutHevc;
-        if (retry != null) {
+        if (retry != null && (error.code == 3 || error.code == 4)) {
           retry();
           return;
         }
@@ -1642,6 +1691,16 @@ class WebVideoPlayerRuntime
   void _emitPictureInPictureState(bool active) {
     if (!_disposed && !_pictureInPictureEvents.isClosed) {
       _pictureInPictureEvents.add(active);
+    }
+  }
+
+  void _refreshVideoOutput(Object? _) {
+    final delivery = _delivery;
+    if (_disposed || delivery == null || _video.readyState < 2) return;
+    final width = _video.videoWidth;
+    final height = _video.videoHeight;
+    if (width > 0 && height > 0) {
+      videoOutput.value = (width: width, height: height, delivery: delivery);
     }
   }
 
@@ -1914,6 +1973,8 @@ class WebVideoPlayerRuntime
   }
 
   Future<void> _resetMedia() async {
+    _delivery = null;
+    videoOutput.value = null;
     _retryWithoutHevc = null;
     _releaseReader();
     _readerFailure = null;
@@ -2028,6 +2089,7 @@ class WebVideoPlayerRuntime
     );
     _subscriptions.clear();
     _video.remove();
+    videoOutput.dispose();
     await _pictureInPictureEvents.close();
     await _adaptiveTracks.close();
     await _adaptiveAudioTracks.close();

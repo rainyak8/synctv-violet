@@ -6,6 +6,7 @@ import 'dart:js_interop_unsafe';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_kit/media_kit.dart';
+import 'package:synctv_video_player_media_kit/src/video_player_runtime.dart';
 import 'package:synctv_video_player_media_kit/src/web_video_player_runtime.dart';
 import 'package:web/web.dart' as web;
 
@@ -23,6 +24,7 @@ void main() {
   late web.HTMLVideoElement video;
   final sources = <String>[];
   final positions = <double>[];
+  final progressive = <bool>[];
   final errors = <Object>[];
   var main10 = true;
   var stops = 0;
@@ -32,24 +34,53 @@ void main() {
     Media(url, extras: const {'formatHint': 'hls', 'startSeconds': 43.25}),
   );
 
-  void manifest(String name) {
+  void manifest(String name, {String? videoMode}) {
     engine.setProperty(
       'levels'.toJS,
       [
         {'uri': '$_root$name$_tail'},
       ].jsify(),
     );
-    parsed.callAsFunction(null, 'parsed'.toJS, JSObject());
+    parsed.callAsFunction(
+      null,
+      'parsed'.toJS,
+      {
+        if (videoMode != null)
+          'sessionData': {
+            'wiki.violet.video': {'VALUE': videoMode},
+          },
+      }.jsify(),
+    );
   }
 
-  void fail({int? status, bool fatal = true}) {
+  void property(JSObject target, String name, JSAny value) {
+    globalContext
+        .getProperty<JSObject>('Object'.toJS)
+        .callMethod<JSAny?>(
+          'defineProperty'.toJS,
+          target,
+          name.toJS,
+          {'configurable': true, 'writable': true, 'value': value}.jsify(),
+        );
+  }
+
+  void frame(int width, int height, {int ready = 2}) {
+    property(video, 'videoWidth', width.toJS);
+    property(video, 'videoHeight', height.toJS);
+    property(video, 'readyState', ready.toJS);
+    video.dispatchEvent(web.Event('resize'));
+  }
+
+  void fail({int? status, bool fatal = true, String? details}) {
     error.callAsFunction(
       null,
       'error'.toJS,
       {
         'fatal': fatal,
         'type': status == null ? 'mediaError' : 'networkError',
-        'details': status == null ? 'bufferAppendError' : 'manifestLoadError',
+        'details':
+            details ??
+            (status == null ? 'bufferAppendError' : 'manifestLoadError'),
         if (status != null) 'response': {'code': status},
       }.jsify(),
     );
@@ -58,6 +89,7 @@ void main() {
   setUp(() {
     sources.clear();
     positions.clear();
+    progressive.clear();
     errors.clear();
     main10 = true;
     stops = 0;
@@ -76,10 +108,14 @@ void main() {
     );
     // Record the runtime's actual engine calls without making HTTP requests.
     final constructor = ((JSObject config) {
+      progressive.add(
+        config.getProperty<JSBoolean?>('progressive'.toJS)?.toDart ?? false,
+      );
       positions.add(
         config.getProperty<JSNumber>('startPosition'.toJS).toDartDouble,
       );
       engine = JSObject()
+        ..setProperty('startLoad'.toJS, (() {}).toJS)
         ..setProperty(
           'on'.toJS,
           ((JSString event, JSFunction callback) {
@@ -137,6 +173,7 @@ void main() {
     for (final name in ['master', 'external']) {
       await open('$_root$name$_tail');
       expect(sources.last, '${_root}hevc-$name$_tail');
+      expect(progressive.last, isTrue);
     }
     for (final url in [
       for (final name in ['adaptive', 'hd', 'smooth', 'video', 'hevc-master'])
@@ -147,10 +184,12 @@ void main() {
     ]) {
       await open(url);
       expect(sources.last, url);
+      expect(progressive.last, isFalse);
     }
     main10 = false;
     await open('${_root}master$_tail');
     expect(sources.last, '${_root}master$_tail');
+    expect(progressive.last, isFalse);
   });
 
   test(
@@ -165,6 +204,7 @@ void main() {
         '${_root}external$_tail',
       ]);
       expect(positions, [43.25, 43.25]);
+      expect(progressive, [true, false]);
       expect(errors, isEmpty);
     },
   );
@@ -178,6 +218,7 @@ void main() {
       fail();
       expect(sources, ['${_root}hevc-master$_tail', '${_root}master$_tail']);
       expect(positions, [43.25, 91.5]);
+      expect(progressive, [true, false]);
       fail();
       expect(recoveries, 1);
       expect(sources, hasLength(2));
@@ -210,6 +251,147 @@ void main() {
     expect(recoveries, 1);
     expect(sources, hasLength(1));
   });
+
+  // An API branch test, independent of actual device decoder support.
+  test(
+    'mobile WebKit keeps native HLS when available and uses MSE otherwise',
+    () async {
+      final navigator = web.window.navigator;
+      property(navigator, 'userAgent', 'iPad AppleWebKit'.toJS);
+      addTearDown(() => navigator.delete('userAgent'.toJS));
+      video =
+          web.document.getElementById('synctv-video-element-$id')!
+              as web.HTMLVideoElement;
+      // Intercept writes to the element so the native branch sends no request.
+      property(video, 'src', ''.toJS);
+      var native = true;
+      property(
+        video,
+        'canPlayType',
+        ((JSString mime) =>
+                (native && mime.toDart == 'application/x-mpegURL'
+                        ? 'maybe'
+                        : '')
+                    .toJS)
+            .toJS,
+      );
+      final original = '${_root}master$_tail';
+      await open(original);
+      expect(video.src, original);
+      expect(sources, isEmpty);
+      frame(1280, 720);
+      expect(runtime.videoOutput.value?.delivery, VideoDelivery.nativeHls);
+      native = false;
+      main10 = false;
+      await open(original);
+      expect(sources, [original]);
+      manifest('video', videoMode: 'avc-encode');
+      frame(1280, 720);
+      expect(runtime.videoOutput.value?.delivery, VideoDelivery.avcEncode);
+    },
+  );
+
+  test(
+    'a network failure retries the same source and never changes codec',
+    () async {
+      await open('${_root}master$_tail');
+      fail(status: 503);
+      expect(sources, List.filled(2, '${_root}hevc-master$_tail'));
+      manifest('hevc-video');
+      fail(status: 0, details: 'fragLoadTimeOut');
+      fail(status: 502, details: 'fragLoadError');
+      fail(status: 404, fatal: false, details: 'fragLoadError');
+      expect(positions, [43.25]);
+      expect(errors, isEmpty);
+      fail();
+      expect(sources.last, '${_root}master$_tail');
+      expect(positions, hasLength(2));
+    },
+  );
+
+  test('an HTML network failure is not a decode failure', () async {
+    await open('${_root}master$_tail');
+    manifest('hevc-video');
+    property(video, 'error', {'code': 2, 'message': 'network'}.jsify()!);
+    video.dispatchEvent(web.Event('error'));
+    await Future<void>.delayed(Duration.zero);
+    expect(sources, hasLength(1));
+    expect(errors, hasLength(1));
+  });
+
+  test(
+    'the first painted size follows ABR rather than the requested level',
+    () async {
+      await open('${_root}adaptive$_tail');
+      manifest('smooth');
+      frame(854, 480, ready: 1);
+      expect(runtime.videoOutput.value, isNull);
+      frame(854, 480);
+      expect(runtime.videoOutput.value, (
+        width: 854,
+        height: 480,
+        delivery: VideoDelivery.avcEncode,
+      ));
+      frame(1280, 544);
+      expect(runtime.videoOutput.value, (
+        width: 1280,
+        height: 544,
+        delivery: VideoDelivery.avcEncode,
+      ));
+      await open('${_root}master$_tail');
+      expect(runtime.videoOutput.value, isNull);
+    },
+  );
+
+  test('an old master does not mislabel AVC as original or HEVC', () async {
+    for (final (tag, delivery) in [
+      (null, VideoDelivery.hls),
+      ('hevc-copy', VideoDelivery.hls),
+      ('avc-copy', VideoDelivery.avcCopy),
+      ('avc-encode', VideoDelivery.avcEncode),
+    ]) {
+      await open('${_root}master$_tail');
+      manifest('video', videoMode: tag);
+      frame(1280, 720);
+      expect(runtime.videoOutput.value?.delivery, delivery);
+    }
+    await open('https://other.invalid/api/violet-mkv/v1/master$_tail');
+    manifest('hevc-video', videoMode: 'avc-copy');
+    frame(1280, 720);
+    expect(runtime.videoOutput.value?.delivery, VideoDelivery.hls);
+  });
+
+  test(
+    'fallback keeps a seek to zero and clears the old size on denial',
+    () async {
+      await open('${_root}master$_tail');
+      manifest('hevc-video');
+      video.dispatchEvent(web.Event('loadedmetadata'));
+      frame(3840, 2160);
+      expect(runtime.videoOutput.value, (
+        width: 3840,
+        height: 2160,
+        delivery: VideoDelivery.hevcCopy,
+      ));
+      video.currentTime = 0;
+      fail();
+      expect(positions, [43.25, 0]);
+      expect(runtime.videoOutput.value, isNull);
+      manifest('video', videoMode: 'avc-encode');
+      frame(1280, 720);
+      expect(runtime.videoOutput.value?.delivery, VideoDelivery.avcEncode);
+      fail(status: 403, fatal: false, details: 'fragLoadError');
+      fail();
+      frame(3840, 2160);
+      await Future<void>.delayed(Duration.zero);
+      expect(runtime.videoOutput.value, isNull);
+      expect(stops, 1);
+      expect(errors, hasLength(1));
+      expect(sources, hasLength(2));
+      expect(video.paused, isTrue);
+      expect(video.hasAttribute('src'), isFalse);
+    },
+  );
 
   test(
     'denied or expired requests cannot fall back even after a later error',
