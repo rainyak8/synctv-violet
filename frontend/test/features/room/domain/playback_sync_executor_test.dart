@@ -137,13 +137,42 @@ void main() {
     test('the first wait starts the clock and recovery expires even on repeated updates', () {
       expect(sample(100, buffering: true), isFalse);
       expect(sample(430, buffering: true), isFalse);
+      expect(recovery.isRecovering(const Duration(milliseconds: 430)), isFalse);
       expect(sample(450), isFalse);
       expect(sample(599), isFalse);
       expect(sample(600), isTrue);
       expect(sample(2449), isTrue);
-      expect(sample(2450), isFalse);
+      expect(recovery.isRecovering(const Duration(milliseconds: 2449)), isTrue);
+      expect(sample(4449), isTrue);
+      expect(
+        recovery.isRecovering(const Duration(milliseconds: 4450)),
+        isFalse,
+      );
+      expect(sample(4450), isFalse);
       expect(recovery.pending, isFalse);
     });
+    test(
+      'a short wait and a cancelled recovery cannot delay the next poll',
+      () {
+        sample(0, buffering: true);
+        sample(349);
+        expect(
+          recovery.isRecovering(const Duration(milliseconds: 400)),
+          isFalse,
+        );
+        sample(500, buffering: true);
+        sample(1000);
+        expect(
+          recovery.isRecovering(const Duration(milliseconds: 1250)),
+          isTrue,
+        );
+        recovery.cancel();
+        expect(
+          recovery.isRecovering(const Duration(milliseconds: 1250)),
+          isFalse,
+        );
+      },
+    );
     test('a new wait or a superseding command drops the old opportunity', () {
       sample(0, buffering: true);
       expect(sample(750), isFalse);
@@ -229,6 +258,39 @@ void main() {
         );
       },
     );
+    test('a confirmed buffered stall can leave a subsecond gap', () async {
+      const ordinary = PlaybackModeConfig.defaults;
+      final recoveryMode = ordinary.forBufferedStall;
+      expect(catchUp(current: 9100, config: ordinary), isFalse);
+      expect(catchUp(current: 9100, config: recoveryMode), isTrue);
+      expect(catchUp(current: 9810, config: recoveryMode), isFalse);
+      expect(catchUp(current: 9100, end: 11499, config: recoveryMode), isFalse);
+      expect(catchUp(current: 10300, config: recoveryMode), isFalse);
+
+      final player = _FakeSyncPlayer(
+        position: const Duration(milliseconds: 9100),
+        isPlaying: true,
+      );
+      await run(player, status());
+      expect(player.ops, isEmpty);
+      await run(player, status(), config: recoveryMode);
+      await run(player, status());
+      expect(player.ops, ['seek:10000']);
+      expect(ordinary.autoSeekDriftThresholdSeconds, 1.2);
+    });
+    test('a stall preserves user tolerances and free mode', () {
+      for (final config in const [
+        PlaybackModeConfig(autoSeekDriftThresholdSeconds: 1.5),
+        PlaybackModeConfig(autoSeekDriftThresholdSeconds: 0.1),
+        PlaybackModeConfig(manualSeekDriftThresholdSeconds: 1.8),
+        PlaybackModeConfig(freeModeEnabled: true),
+      ]) {
+        expect(config.forBufferedStall, same(config));
+      }
+      const custom = PlaybackModeConfig(manualSeekDriftThresholdSeconds: 0.6);
+      expect(catchUp(current: 9490, config: custom.forBufferedStall), isFalse);
+      expect(catchUp(current: 9300, config: custom.forBufferedStall), isTrue);
+    });
     test(
       'require one uninterrupted second after the room target at its rate',
       () {
@@ -278,6 +340,87 @@ void main() {
       playbackRate: speed,
       buffered: ranges ?? [span],
     );
+
+    test('a local seek can align once after its matching acknowledgement', () {
+      final optimistic = after.copyWith(version: 5);
+      alignment.awaitSeekConfirmation('seek');
+      expect(take(), isFalse);
+      alignment.observe(previous: optimistic, next: after, config: config);
+      expect(alignment.pending, isTrue);
+      expect(alignment.protectAutomatic(const Duration(seconds: 2)), isFalse);
+      expect(take(elapsed: 799), isFalse);
+      expect(take(ranges: []), isFalse);
+      expect(take(), isTrue);
+      alignment.observe(previous: after, next: after, config: config);
+      expect(take(), isFalse);
+    });
+
+    test(
+      'a rejected or superseded local seek cannot arm a late correction',
+      () {
+        final optimistic = after.copyWith(version: 5);
+        alignment.awaitSeekConfirmation('seek');
+        alignment.rejectSeek('seek');
+        alignment.observe(previous: optimistic, next: after, config: config);
+        expect(take(), isFalse);
+        alignment.awaitSeekConfirmation('seek');
+        alignment.observe(
+          previous: optimistic,
+          next: after.copyWith(isPlaying: false),
+          config: config,
+        );
+        alignment.observe(previous: after, next: after, config: config);
+        expect(take(), isFalse);
+      },
+    );
+
+    test(
+      'cold automatic retries are bounded and do not block a buffered finish',
+      () {
+        alignment.observeAutomaticSeek(
+          position: const Duration(seconds: 5),
+          target: const Duration(seconds: 8),
+          status: after,
+          config: config,
+        );
+        expect(alignment.protectAutomatic(const Duration(seconds: 6)), isTrue);
+        expect(take(elapsed: 6000, ranges: []), isFalse);
+        expect(alignment.protectAutomatic(const Duration(seconds: 8)), isFalse);
+        expect(take(elapsed: 8000), isTrue);
+        expect(alignment.protectAutomatic(const Duration(seconds: 2)), isFalse);
+        expect(take(elapsed: 9000), isFalse);
+      },
+    );
+
+    test('one buffered finish after joining a moving room', () async {
+      alignment.cancel();
+      alignment.observeOpening(status: after, config: config);
+      expect(take(elapsed: 799), isFalse);
+      expect(take(ranges: []), isFalse);
+      final player = _FakeSyncPlayer(
+        position: const Duration(milliseconds: 9750),
+        isPlaying: true,
+      );
+      await run(player, after, forceSeek: take());
+      expect(player.ops, ['seek:10000']);
+      alignment.observe(previous: after, next: after, config: config);
+      expect(take(), isFalse);
+    });
+
+    test('opening paused, live or in free mode cannot arm a correction', () {
+      alignment.observeOpening(
+        status: status(isPlaying: false),
+        config: config,
+      );
+      expect(take(), isFalse);
+      alignment.observeOpening(status: status(live: true), config: config);
+      expect(take(), isFalse);
+      alignment.observeOpening(
+        status: after,
+        config: const PlaybackModeConfig(freeModeEnabled: true),
+      );
+      expect(take(), isFalse);
+    });
 
     test('one correction after a 720 ms stall, none on replay', () async {
       final player = _FakeSyncPlayer(position: behind, isPlaying: true);
@@ -1072,6 +1215,31 @@ void main() {
       isFalse,
     );
     expect(jumped(rewind, rewind), isFalse);
+  });
+
+  test('a new paused scrub is followed once at web precision', () async {
+    final previous = status(isPlaying: false).copyWith(version: 7);
+    final next = previous.copyWith(currentTime: 10.15, version: 8);
+    final config = PlaybackModeConfig.defaults.forPausedRoomCommand;
+    final player = _FakeSyncPlayer(position: const Duration(seconds: 10));
+    bool follow(SyncTvPlaybackStatus prior) => shouldFollowRoomSeek(
+      previous: prior,
+      next: next,
+      config: config,
+      deferDriftSeek: false,
+      nativeInteractionPending: false,
+    );
+    expect(follow(previous), isTrue);
+    await run(player, next, config: config, forceSeek: follow(previous));
+    expect(follow(next), isFalse);
+    await run(player, next, config: config, forceSeek: follow(next));
+    expect(player.ops, ['seek:10150']);
+    expect(PlaybackModeConfig.defaults.manualSeekDriftThresholdSeconds, 0.2);
+
+    const custom = PlaybackModeConfig(manualSeekDriftThresholdSeconds: 0.5);
+    const free = PlaybackModeConfig(freeModeEnabled: true);
+    expect(custom.forPausedRoomCommand, same(custom));
+    expect(free.forPausedRoomCommand, same(free));
   });
 
   test(

@@ -80,6 +80,7 @@ import 'package:synctv_app/core/presentation/image/local_image_picker.dart';
 import 'package:synctv_app/core/presentation/dialogs/app_dialogs.dart';
 import 'package:synctv_app/core/presentation/media_provider_brand.dart';
 import 'package:synctv_app/core/presentation/media_variant_label.dart';
+import 'package:synctv_app/core/presentation/media_title.dart';
 import 'package:synctv_app/features/room/domain/chat_reactions.dart';
 import 'package:synctv_app/features/room/presentation/playback_danmaku.dart';
 import 'package:synctv_app/features/room/presentation/playback_error_messages.dart';
@@ -2497,6 +2498,12 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
         }
       }
 
+      var syncConfig = _playbackModeConfig;
+      if (stalledLead != null) {
+        syncConfig = syncConfig.forBufferedStall;
+      } else if (kIsWeb && newRoomCommand && !status.isPlaying && forceSeek) {
+        syncConfig = syncConfig.forPausedRoomCommand;
+      }
       await runPlaybackSync(
         player: _VideoPlayerSyncPlayer(
           controller,
@@ -2505,7 +2512,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
           recordSeek,
         ),
         status: targetStatus,
-        config: _playbackModeConfig,
+        config: syncConfig,
         deferAutoSeek: deferAutoSeek || alreadyAligned,
         forceSeek: !alreadyAligned && (forceSeek || align || finishPlayingSeek),
         isCurrentSync: isCurrentSync,
@@ -2516,6 +2523,16 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
           }
         },
       );
+      if (kIsWeb &&
+          alignOnOpen &&
+          isCurrentSync() &&
+          controller.value.isPlaying &&
+          (alreadyAligned || userSeeksAtPositioning != null)) {
+        // A confirmed startup hint has no Dart seek callback. Start the
+        // same short alignment window as an explicit opening seek.
+        if (alreadyAligned) _recordPlaybackSeek();
+        _seekAlignment.observeOpening(status: status, config: syncConfig);
+      }
     } finally {
       // Hold the sync flag a beat past completion so player events caused
       // by this sync's own seek/play settle before listener-driven logic
@@ -2563,7 +2580,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     position: position,
     stalledLead: stalledLead,
     playbackRate: status.playbackRate,
-    config: _playbackModeConfig,
+    config: _playbackModeConfig.forBufferedStall,
     buffered: controller.value.buffered.map((r) => (r.start, r.end)),
   );
 
@@ -2583,7 +2600,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
         status.entry?.live != false ||
         !_videoPlaybackHasProgress ||
         (_sincePlaybackSeek.isRunning &&
-            _sincePlaybackSeek.elapsed < const Duration(milliseconds: 2600))) {
+            _sincePlaybackSeek.elapsed < const Duration(milliseconds: 1200))) {
       _stallRecovery.cancel();
       return;
     }
@@ -2605,7 +2622,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     }
   }
 
-  void _retryAutomaticPlaybackSync() {
+  void _retryAutomaticPlaybackSync({bool bufferedOnly = false}) {
     if (_pendingUserSeek != null ||
         _isSyncing ||
         _awaitingRoomClock ||
@@ -2631,6 +2648,9 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       final currentPositionSeconds =
           controller.value.position.inMilliseconds / 1000.0;
       positionRequiresCorrection =
+          !bufferedOnly &&
+          !_stallRecovery.isRecovering(_stallClock.elapsed) &&
+          !_seekAlignment.protectAutomatic(_sincePlaybackSeek.elapsed) &&
           !_deferDriftSeek(status, controller) &&
           shouldAutoSeekToPlaybackSyncTarget(
             currentPositionSeconds: currentPositionSeconds,
@@ -2659,6 +2679,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       }
     }
 
+    if (bufferedOnly) return;
     if (playbackSyncCorrectionRequired(
       isLive: isLive,
       targetIsPlaying: targetIsPlaying,
@@ -3081,7 +3102,19 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     if (_usingBaiduDirect && value.isPlaying && !value.isBuffering) {
       _directSession.observePosition(value.position);
     }
-    if (kIsWeb) _observePlaybackStall(controller);
+    if (kIsWeb) {
+      _observePlaybackStall(controller);
+      // A decode can finish just after the two-second clock poll. A buffer
+      // update may finish a pending alignment, never start a new cold seek.
+      if (_seekAlignment.pending &&
+          !_isSyncing &&
+          !_pausedBySystem &&
+          !value.isBuffering &&
+          value.isPlaying &&
+          _sincePlaybackSeek.isRunning) {
+        _retryAutomaticPlaybackSync(bufferedOnly: true);
+      }
+    }
     if (_isSyncing) return;
 
     final position = _boundedPlaybackTime(
@@ -3145,11 +3178,38 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     }
   }
 
-  void _handleUserPlaybackStateChanged(bool isPlaying) {
+  Future<void> _handleUserPlaybackStateChanged(bool isPlaying) async {
+    Duration? pausedAt;
+    final controller = _videoPlayerController;
+    if (kIsWeb &&
+        !isPlaying &&
+        !_isCurrentPlaybackLive &&
+        controller != null &&
+        controller.value.isInitialized &&
+        !controller.value.isPlaying &&
+        !controller.nativeFullscreenInteractionPending) {
+      // pause() stops the 100 ms position poll before it can report the
+      // final frame. At 1.5x the last cached sample can be 150 ms behind.
+      final status = _currentStatus;
+      try {
+        pausedAt = await controller.position;
+      } catch (_) {
+        // Keep the cached position when the browser clock is unavailable.
+      }
+      if (!mounted ||
+          _isDisposing ||
+          !identical(controller, _videoPlayerController) ||
+          !identical(status, _currentStatus) ||
+          controller.value.isPlaying ||
+          _pendingUserSeek != null) {
+        return;
+      }
+    }
     _dispatchPlaybackControlIntent(
       _newPlaybackControlIntent(
         PlaybackControlIntentKind.playbackState,
         isPlaying: isPlaying,
+        position: pausedAt,
       ),
     );
   }
@@ -3252,6 +3312,12 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     final optimisticStatus = _optimisticPlaybackStatus(intent);
     if (previousStatus == null || optimisticStatus == null) return;
 
+    if (kIsWeb &&
+        intent.kind == PlaybackControlIntentKind.seek &&
+        optimisticStatus.isPlaying &&
+        !_playbackModeConfig.freeModeEnabled) {
+      _seekAlignment.awaitSeekConfirmation(intent.clientOperationId);
+    }
     _playbackOperationTracker.remember(
       intent.clientOperationId,
       previousStatus,
@@ -3273,7 +3339,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     final reporter = _playbackControlReporter();
     return switch (intent.kind) {
       PlaybackControlIntentKind.playbackState => reporter.playbackStateChanged(
-        value: value,
+        value: value.copyWith(position: intent.position),
         isPlaying: intent.isPlaying!,
         clientOperationId: intent.clientOperationId,
         clientTimeMillis: intent.clientTimeMillis,
@@ -3313,6 +3379,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
   }
 
   void _rejectLocalPlaybackOperation(String operationId) {
+    _seekAlignment.rejectSeek(operationId);
     final resolution = _playbackOperationTracker.reject(operationId);
     final state = resolution.stateToApply;
     if (state != null) {
@@ -3631,7 +3698,9 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
           shouldFollowRoomSeek(
             previous: previousStatus,
             next: status,
-            config: _playbackModeConfig,
+            config: kIsWeb && !status.isPlaying
+                ? _playbackModeConfig.forPausedRoomCommand
+                : _playbackModeConfig,
             deferDriftSeek: _deferDriftSeek(status, controller),
             recoveredRoomClock: recoveredRoomClock,
             playingPosition:
@@ -4489,7 +4558,9 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
       builder: (_, refreshing, _) => PlaybackEmptyState(
         key: ValueKey(_videoPresentationRevision.value),
         roomName: widget.room.roomName,
-        loadingTitle: opening ? entry?.name : null,
+        loadingTitle: opening && entry != null
+            ? mediaDisplayTitle(entry.name)
+            : null,
         loadingAction: opening ? _qualityRecoveryAction : null,
         recoveryAction: recovery ? _qualityRecoveryAction : null,
         refreshing: refreshing,
@@ -4861,9 +4932,10 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
                         ),
                         resourceUrlResolver: _resourceUrlResolver,
                         controller: _videoPlayerController!,
-                        title:
-                            _currentStatus?.entry?.name ??
-                            context.l10n.unknownVideo,
+                        title: mediaDisplayTitle(
+                          _currentStatus?.entry?.name ??
+                              context.l10n.unknownVideo,
+                        ),
                         danmakuController: _danmakuController,
                         subtitles: _currentStatus?.entry?.subtitles,
                         playbackResourceIdentity:
@@ -5407,7 +5479,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
           unawaited(update.catchError((Object _) => realign()));
           if (_currentStatus?.isPlaying == playing) return;
           if (_canControlPlaybackState) {
-            _handleUserPlaybackStateChanged(playing);
+            unawaited(_handleUserPlaybackStateChanged(playing));
           } else {
             realign();
           }
@@ -5525,7 +5597,9 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
               subtitleSource: DependencyScope.read<SubtitleSource>(context),
               resourceUrlResolver: _resourceUrlResolver,
               controller: controller,
-              title: _currentStatus?.entry?.name ?? context.l10n.unknownVideo,
+              title: mediaDisplayTitle(
+                _currentStatus?.entry?.name ?? context.l10n.unknownVideo,
+              ),
               danmakuController: _danmakuController,
               subtitles: _currentStatus?.entry?.subtitles,
               playbackResourceIdentity:

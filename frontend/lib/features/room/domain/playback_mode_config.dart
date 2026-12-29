@@ -42,6 +42,32 @@ class PlaybackModeConfig {
     'freeModeEnabled': freeModeEnabled,
   };
 
+  /// A confirmed stall leaves a persistent gap, even when the normal drift
+  /// tolerance masks it. Use the tighter alignment tolerance once playback
+  /// has resumed into a continuous buffer. Keep custom correction settings.
+  PlaybackModeConfig get forBufferedStall {
+    if (freeModeEnabled ||
+        autoSeekDriftThresholdSeconds !=
+            defaults.autoSeekDriftThresholdSeconds ||
+        manualSeekDriftThresholdSeconds >= autoSeekDriftThresholdSeconds) {
+      return this;
+    }
+    return copyWith(
+      autoSeekDriftThresholdSeconds: manualSeekDriftThresholdSeconds,
+    );
+  }
+
+  /// A paused playhead cannot converge on its own. Apply the tighter bound
+  /// only to a new room command, preserving manual sync and custom settings.
+  PlaybackModeConfig get forPausedRoomCommand {
+    if (freeModeEnabled ||
+        manualSeekDriftThresholdSeconds !=
+            defaults.manualSeekDriftThresholdSeconds) {
+      return this;
+    }
+    return copyWith(manualSeekDriftThresholdSeconds: minManualSeekDriftSeconds);
+  }
+
   PlaybackModeConfig copyWith({
     double? autoSeekDriftThresholdSeconds,
     double? manualSeekDriftThresholdSeconds,

@@ -93,9 +93,11 @@ Uint8List _serverFrame(client.ServerMessage message) =>
 ReconnectingRoomRealtimeEngine _buildEngine(
   _FakeFactory factory, {
   RealtimeReconnectPolicy? policy,
+  Stream<void>? networkRestored,
 }) {
   return ReconnectingRoomRealtimeEngine(
     roomId: 'room-1',
+    networkRestored: networkRestored,
     planner: FixedTransportPlanner(
       RealtimeTransportOption(
         transport: RealtimeTransport.webSocket,
@@ -297,6 +299,67 @@ void main() {
     expect(heartbeats, isNotEmpty);
     expect(heartbeats.first.heartbeat.timestamp.toInt(), 1234);
     await engine.close();
+  });
+
+  test('network restoration wakes only a pending retry', () async {
+    final factory = _FakeFactory();
+    final online = StreamController<void>.broadcast(sync: true);
+    final engine = _buildEngine(
+      factory,
+      policy: RealtimeReconnectPolicy(baseDelay: const Duration(seconds: 30)),
+      networkRestored: online.stream,
+    );
+    addTearDown(online.close);
+    addTearDown(engine.close);
+    engine.start();
+    await pumpEventQueue();
+    expect(engine.isConnected, isTrue);
+    expect(online.hasListener, isFalse);
+    factory.dropLast();
+    await pumpEventQueue();
+    expect(online.hasListener, isTrue);
+    online
+      ..add(null)
+      ..add(null);
+    await pumpEventQueue();
+    expect(engine.isConnected, isTrue);
+    expect(factory.channels, hasLength(2));
+    expect(online.hasListener, isFalse);
+
+    factory.dropLast();
+    await pumpEventQueue();
+    expect(online.hasListener, isTrue);
+    await engine.close();
+    expect(online.hasListener, isFalse);
+    online.add(null);
+    await pumpEventQueue();
+    expect(factory.channels, hasLength(2));
+  });
+
+  test('an online event cannot reset an exhausted retry budget', () async {
+    final factory = _FakeFactory()..failNextReady = true;
+    final online = StreamController<void>.broadcast();
+    final engine = _buildEngine(
+      factory,
+      policy: RealtimeReconnectPolicy(
+        baseDelay: const Duration(seconds: 30),
+        maxAttempts: 1,
+      ),
+      networkRestored: online.stream,
+    );
+    addTearDown(online.close);
+    addTearDown(engine.close);
+    engine.start();
+    await pumpEventQueue();
+    expect(online.hasListener, isTrue);
+    factory.failNextReady = true;
+    online.add(null);
+    await pumpEventQueue();
+    expect(online.hasListener, isFalse);
+    expect(engine.isConnected, isFalse);
+    online.add(null);
+    await pumpEventQueue();
+    expect(factory.channels, hasLength(2));
   });
 
   test('close is idempotent and stops reconnection', () async {

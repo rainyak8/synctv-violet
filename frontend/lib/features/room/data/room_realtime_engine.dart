@@ -6,6 +6,9 @@ import 'package:synctv_app/features/room/application/realtime_reconnect_policy.d
 import 'package:synctv_app/features/room/application/realtime_transport_selector.dart';
 import 'package:synctv_app/features/room/application/room_realtime_channel.dart';
 import 'package:synctv_app/features/room/application/room_realtime_engine.dart';
+import 'package:synctv_app/features/room/data/network_restored.dart'
+    if (dart.library.js_interop) 'network_restored_web.dart'
+    as connectivity;
 import 'package:synctv_app/features/room/data/room_realtime_codec.dart';
 import 'package:synctv_app/features/room/domain/room_realtime.dart';
 import 'package:synctv_app/src/generated/proto/client.pb.dart' as client;
@@ -24,11 +27,13 @@ class ReconnectingRoomRealtimeEngine implements RoomRealtimeEngine {
     required this._roomId,
     required this.planner,
     RealtimeReconnectPolicy? reconnectPolicy,
+    Stream<void>? networkRestored,
     required this._nowMillis,
     this.heartbeatInterval = const Duration(seconds: 25),
     this._onOutgoing,
     this._onIncoming,
-  }) : _reconnectPolicy =
+  }) : _networkRestored = networkRestored ?? connectivity.networkRestored,
+       _reconnectPolicy =
            reconnectPolicy ??
            RealtimeReconnectPolicy(
              baseDelay: const Duration(milliseconds: 500),
@@ -40,6 +45,7 @@ class ReconnectingRoomRealtimeEngine implements RoomRealtimeEngine {
   final String _roomId;
   final RealtimeTransportPlanner planner;
   final RealtimeReconnectPolicy _reconnectPolicy;
+  final Stream<void> _networkRestored;
   final int Function() _nowMillis;
   final Duration heartbeatInterval;
   final void Function(List<int> bytes)? _onOutgoing;
@@ -57,7 +63,7 @@ class ReconnectingRoomRealtimeEngine implements RoomRealtimeEngine {
   StreamSubscription<Uint8List>? _channelSubscription;
   Timer? _heartbeatTimer;
   Future<void>? _runLoopFuture;
-  Completer<void>? _closeRequested;
+  Completer<void>? _retryWait;
   RoomRealtimeTermination? _termination;
   bool _started = false;
   bool _closed = false;
@@ -101,7 +107,7 @@ class ReconnectingRoomRealtimeEngine implements RoomRealtimeEngine {
 
   Future<void> _close() async {
     _closed = true;
-    _closeRequested?.complete();
+    _wakeRetry();
     _stopHeartbeat();
     // Wake the run loop first: cancelling the subscription would swallow
     // the channel's done event it is waiting on.
@@ -250,11 +256,26 @@ class ReconnectingRoomRealtimeEngine implements RoomRealtimeEngine {
     return true;
   }
 
+  void _wakeRetry() {
+    final wait = _retryWait;
+    _retryWait = null;
+    wait?.complete();
+  }
+
   Future<void> _waitRetry() async {
-    _closeRequested ??= Completer<void>();
     final delay = _reconnectPolicy.nextDelay();
-    if (delay > Duration.zero) {
-      await Future.any([Future<void>.delayed(delay), _closeRequested!.future]);
+    if (delay <= Duration.zero || _closed) return;
+    // A browser can regain connectivity partway through a long backoff.
+    // Interrupt only this wait. The run loop still serializes connections,
+    // and a failed attempt retains the normal retry budget and jitter.
+    final wait = _retryWait = Completer<void>();
+    final timer = Timer(delay, _wakeRetry);
+    final restored = _networkRestored.listen((_) => _wakeRetry());
+    try {
+      await wait.future;
+    } finally {
+      timer.cancel();
+      await restored.cancel();
     }
   }
 

@@ -74,6 +74,10 @@ bool shouldDeferPlaybackDrift({
 /// After a sustained stall, check the next few buffer updates without
 /// waiting for a periodic sample. A new stall starts a separate interval.
 class BufferedStallRecovery {
+  // A fragmented stream may need more than one append before the target
+  // is usable. Limit the grace period to two normal two-second polls.
+  static const _recoveryWindow = Duration(seconds: 4);
+
   Duration? _start;
   Duration? _resumed;
   Duration? _resumePosition;
@@ -81,6 +85,13 @@ class BufferedStallRecovery {
 
   bool get pending => _start != null;
   Duration get stalledLead => _stalledLead;
+
+  /// Let a recovering player use the first buffered correction. A timer
+  /// seek during this interval could discard the fragment being fetched.
+  bool isRecovering(Duration now) {
+    final resumed = _resumed;
+    return resumed != null && now - resumed < _recoveryWindow;
+  }
 
   void cancel() {
     _start = null;
@@ -113,7 +124,7 @@ class BufferedStallRecovery {
     final elapsed = now - resumed;
     final advanced = position - (_resumePosition ??= position);
     if (resumed - start < const Duration(milliseconds: 350) ||
-        elapsed >= const Duration(seconds: 2) ||
+        elapsed >= _recoveryWindow ||
         advanced.isNegative ||
         advanced > elapsed * 4 + const Duration(milliseconds: 500)) {
       cancel();
@@ -275,8 +286,45 @@ bool shouldFollowRoomSeek({
 /// A clock snapshot alone must not renew that opportunity.
 class BufferedSeekAlignment {
   bool _pending = false;
+  bool _automatic = false;
+  String? _localSeek;
 
-  void cancel() => _pending = false;
+  bool get pending => _pending;
+
+  /// A second correction can run as soon as the buffer covers the target.
+  /// When it does not, throttle only repeated automatic cold seeks.
+  bool protectAutomatic(Duration elapsed) =>
+      _pending && _automatic && elapsed < const Duration(seconds: 8);
+
+  void cancel() {
+    _pending = false;
+    _automatic = false;
+    _localSeek = null;
+  }
+
+  /// A local scrub updates the room clock optimistically. Its server echo
+  /// can therefore look like an unchanged position despite a long decode.
+  void awaitSeekConfirmation(String operationId) {
+    cancel();
+    if (operationId.isNotEmpty) _localSeek = operationId;
+  }
+
+  void rejectSeek(String operationId) {
+    if (_localSeek == operationId) cancel();
+  }
+
+  /// A viewer joining a moving room can load the right keyframe and still
+  /// fall behind while decoding it. Recheck once in a continuous buffer.
+  void observeOpening({
+    required SyncTvPlaybackStatus status,
+    required PlaybackModeConfig config,
+  }) {
+    cancel();
+    _pending =
+        !config.freeModeEnabled &&
+        status.isPlaying &&
+        status.entry?.live == false;
+  }
 
   /// A stalled player can fall behind without a room command. Track only
   /// forward seeks actually issued by drift correction. A buffered finish
@@ -287,11 +335,12 @@ class BufferedSeekAlignment {
     required SyncTvPlaybackStatus status,
     required PlaybackModeConfig config,
   }) {
-    _pending =
-        !config.freeModeEnabled &&
-        status.isPlaying &&
-        status.entry?.live == false &&
-        target > position;
+    if (target <= position) {
+      cancel();
+      return;
+    }
+    observeOpening(status: status, config: config);
+    _automatic = _pending;
   }
 
   void observe({
@@ -305,7 +354,10 @@ class BufferedSeekAlignment {
         previous == null ||
         !previous.hasSamePlaybackSource(next)) {
       cancel();
+    } else if (_localSeek == next.clientOperationId) {
+      observeOpening(status: next, config: config);
     } else if (roomPlaybackCommandChanged(previous: previous, next: next)) {
+      cancel();
       _pending =
           previous.isPlaying &&
           roomPositionJumped(
