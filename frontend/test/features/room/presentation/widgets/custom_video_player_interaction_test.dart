@@ -2971,6 +2971,27 @@ void main() {
     }
 
     testWidgets(
+      'one tap on the picture restores idle touch controls without pausing',
+      (tester) async {
+        final controller = await mount(tester);
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(_bottomBarVisible(tester), isFalse);
+
+        await tester.tapAt(const Offset(180, 80));
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(_bottomBarVisible(tester), isTrue);
+        expect(controller.pauseCalls, 0);
+        expect(controller.seekPositions, isEmpty);
+
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(_bottomBarVisible(tester), isFalse);
+      },
+    );
+
+    testWidgets(
       'fullscreen edge double taps seek, the centre pauses and cancellation sends nothing',
       (tester) async {
         final reports = <Duration>[];

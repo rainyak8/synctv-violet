@@ -4593,7 +4593,13 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
               return Stack(
                 fit: StackFit.expand,
                 children: [
-                  VideoPlayer(widget.controller),
+                  // The web platform view can claim a single tap before the
+                  // picture gestures above it. Keep native desktop controls
+                  // intact and route mobile gestures through this player.
+                  IgnorePointer(
+                    ignoring: kIsWeb && !_isDesktopMode,
+                    child: VideoPlayer(widget.controller),
+                  ),
                   Positioned.fill(
                     child: IgnorePointer(
                       child: ExcludeSemantics(
