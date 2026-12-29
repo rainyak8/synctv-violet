@@ -16,6 +16,9 @@ use super::common::{
 };
 use crate::impls::ApiError;
 
+mod render_scope;
+pub(crate) mod still_history;
+
 const PROVIDER: &str = synctv_core::provider::AlistProvider::NAME;
 
 pub struct AlistPlaybackProviderDeps<'a> {
@@ -153,6 +156,31 @@ pub enum AlistStillScope {
     PublicCard,
 }
 
+pub struct AlistStillGrant {
+    pub key: [u8; 32],
+    pub played_seconds: f64,
+    pub matroska: bool,
+}
+
+/// Internal only. Do not serialize or log the temporary file grant.
+pub struct StoppedAlistStill {
+    pub signed_file: String,
+    pub target: Option<String>,
+    pub cursor: i64,
+    pub name: String,
+}
+
+// The room writes a history cursor on selection, even before playback begins.
+// Require saved progress as well for a paused item. This never selects a
+// previous entry: the caller still verifies the current resource and viewer.
+fn still_matches_playback(state: &synctv_core::models::RoomPlaybackState, generation: i64) -> bool {
+    state.playback_generation == generation
+        && (state.is_playing
+            || (state.history_cursor_id.is_some_and(|id| id > 0)
+                && state.position.is_finite()
+                && state.position > 0.0))
+}
+
 /// A still is a representation of the current file. Re-authorize the signed
 /// file and its library item even when no video bytes need to be fetched.
 pub async fn authorize_alist_still(
@@ -161,10 +189,11 @@ pub async fn authorize_alist_still(
     viewer: synctv_core::models::UserId,
     expected_target: Option<&str>,
     scope: AlistStillScope,
-) -> Result<[u8; 32], ApiError> {
+    stopped_cursor: Option<i64>,
+) -> Result<AlistStillGrant, ApiError> {
     use sha2::{Digest, Sha256};
     use synctv_core::models::{
-        MediaSourceConfig, PlaylistSourceConfig, ProviderTarget, RoomPermission, SourceProvider,
+        MediaSourceConfig, PlaylistSourceConfig, ProviderTarget, SourceProvider,
         media::{AlistPlaybackMediaLocator, PlaybackAlistMedia, PlaybackMediaProvider},
     };
     use synctv_core::provider::{ProviderStoreExt, VersionedPlayback};
@@ -189,29 +218,27 @@ pub async fn authorize_alist_still(
     let room_id = codec.decode_room_id(&req.rid).map_err(|_| denied())?;
     let services = deps.runtime.playback_transport_services;
     let rooms = &services.room_service;
-    let room = rooms.get_room(&room_id).await?;
-    if room_id != context.room_id
-        || !room.is_active()
-        || room.is_banned()
-        || (scope == AlistStillScope::PublicCard
-            && (!room.is_public
-                || rooms.get_room_settings(&room_id).await?.require_approval.0
-                || rooms.is_room_password_enabled(&room_id).await?))
-        || deps
-            .runtime
-            .user_service
-            .is_blocking(&viewer, &room.created_by)
-            .await?
-    {
+    if room_id != context.room_id {
         return Err(denied());
     }
-    rooms
-        .check_permission(&room_id, &viewer, RoomPermission::BROWSE_LIBRARY)
-        .await?;
-    let state = rooms.get_playback_state(&room_id).await?;
-    if !state.is_playing || state.playback_generation != context.playback_generation {
+    let state = if let Some(cursor) = stopped_cursor {
+        still_history::selected_history(&deps, viewer, room_id, scope, cursor).await?
+    } else {
+        still_history::authorize_room(&deps, viewer, room_id, scope).await?;
+        rooms.get_playback_state(&room_id).await?
+    };
+    if !still_matches_playback(&state, context.playback_generation) {
         return Err(denied());
     }
+    let selected_at = if stopped_cursor.is_none() && state.history_cursor_id.is_some() {
+        Some(
+            still_history::current_selection(&deps, &state)
+                .await?
+                .created_at,
+        )
+    } else {
+        None // A stopped cursor already checks its source in selected_history.
+    };
     let file = mapping
         .result
         .playback_infos
@@ -240,10 +267,22 @@ pub async fn authorize_alist_still(
                 .await?
                 .ok_or_else(denied)?;
             rooms.ensure_client_usable_media(&item).await?;
+            if let Some(parent) = item.playlist_id {
+                let playlist = rooms
+                    .playlist_service()
+                    .get_room_playlist(&room_id, &parent)
+                    .await?
+                    .ok_or_else(denied)?;
+                rooms.ensure_client_usable_playlist(&playlist).await?;
+                if playlist.is_dynamic() || !playlist.is_accessible_to(Some(viewer)) {
+                    return Err(denied());
+                }
+            }
             let MediaSourceConfig::Alist(source) = &item.source_config else {
                 return Err(denied());
             };
-            if source.server_id != locator.server_id
+            if selected_at.is_some_and(|date| item.updated_at > date)
+                || source.server_id != locator.server_id
                 || source.path != locator.path
                 || source.password != locator.password
             {
@@ -265,7 +304,8 @@ pub async fn authorize_alist_still(
             };
             // The playlist detail API exposes metadata even to members who
             // cannot browse the contents. Check the actual browse policy.
-            if !playlist.is_accessible_to(Some(viewer))
+            if selected_at.is_some_and(|date| playlist.updated_at > date)
+                || !playlist.is_accessible_to(Some(viewer))
                 || playlist.source_provider != Some(SourceProvider::Alist)
                 || !matches_dynamic_file(source, &target.relative_path, locator)
             {
@@ -319,20 +359,34 @@ pub async fn authorize_alist_still(
             .map_err(|_| denied())?;
     }
     // Playback versions and signatures rotate on every snapshot. Store only
-    // an opaque key scoped to this room, generation, item and credential.
+    // an opaque key. A stop advances the generation, but leaves the same
+    // playback cursor. Reuse its pixels only after revalidating all access.
     let identity = serde_json::to_vec(&(
         room_id,
-        context.playback_generation,
+        viewer,
+        state.history_cursor_id,
+        state
+            .history_cursor_id
+            .is_none()
+            .then_some(context.playback_generation),
         state.playing_media_id,
         state.playing_playlist_id,
         target_hash,
         version,
+        &locator.server_id,
+        &locator.path,
         locator.credential_owner_id,
         &locator.credential_revision,
         &file.p2p_swarm_id,
     ))
     .map_err(|_| denied())?;
-    Ok(Sha256::digest(identity).into())
+    Ok(AlistStillGrant {
+        key: Sha256::digest(identity).into(),
+        played_seconds: state.computed_position(),
+        matroska: locator.path.rsplit_once('.').is_some_and(|(_, ext)| {
+            ext.eq_ignore_ascii_case("mkv") || ext.eq_ignore_ascii_case("webm")
+        }),
+    })
 }
 
 fn matches_dynamic_file(
@@ -387,7 +441,25 @@ pub async fn get_alist_file_stream_with_window(
     req: GetAlistFileStreamRequest,
     stream_window: bool,
 ) -> Result<AlistFileStreamResponseStream, ApiError> {
+    open_alist_file_stream(deps, req, stream_window, false)
+        .await
+        .map(|(stream, _)| stream)
+}
+
+/// A render scope partitions derived video output. It never grants access to
+/// media and is useful only in conjunction with fresh source validators.
+pub async fn open_alist_file_stream(
+    deps: AlistPlaybackProviderDeps<'_>,
+    req: GetAlistFileStreamRequest,
+    stream_window: bool,
+    render_probe: bool,
+) -> Result<(AlistFileStreamResponseStream, Option<String>), ApiError> {
     let store = verify_alist_file_access(&deps, &req).await?;
+    let scope = if render_probe {
+        render_scope::lookup(&deps, &req, &store).await
+    } else {
+        None
+    };
     let read = if stream_window && !req.head && req.mode_name == "direct" && req.url_index == 0 {
         ProxyRead::StreamingWindow
     } else {
@@ -414,9 +486,12 @@ pub async fn get_alist_file_stream_with_window(
         },
     ))
     .await?;
-    Ok(Box::pin(stream.map(|chunk| {
-        chunk.map(|chunk| AlistFileStreamResponse { chunk: Some(chunk) })
-    })))
+    Ok((
+        Box::pin(
+            stream.map(|chunk| chunk.map(|chunk| AlistFileStreamResponse { chunk: Some(chunk) })),
+        ),
+        scope,
+    ))
 }
 
 pub async fn get_alist_transcoded_hls_manifest(
@@ -699,6 +774,31 @@ mod tests {
     use synctv_proto::playback_provider::common::StreamChunk;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    #[test]
+    fn still_accepts_current_playback_or_paused_progress_in_the_same_generation() {
+        use synctv_core::models::{RoomId, RoomPlaybackState};
+
+        let mut state = RoomPlaybackState::new(RoomId::expect_positive(1));
+        state.playback_generation = 42;
+        state.is_playing = true;
+        assert!(still_matches_playback(&state, 42));
+        assert!(!still_matches_playback(&state, 41));
+
+        state.is_playing = false;
+        state.history_cursor_id = Some(17);
+        for position in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+            state.position = position;
+            assert!(!still_matches_playback(&state, 42));
+        }
+        state.position = 37.25;
+        assert!(still_matches_playback(&state, 42));
+        assert!(!still_matches_playback(&state, 41));
+        for cursor in [None, Some(0), Some(-1)] {
+            state.history_cursor_id = cursor;
+            assert!(!still_matches_playback(&state, 42));
+        }
+    }
 
     #[test]
     fn still_requires_the_exact_dynamic_file_in_its_own_binding() {

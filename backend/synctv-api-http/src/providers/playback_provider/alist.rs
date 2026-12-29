@@ -17,7 +17,7 @@ use synctv_proto::playback_provider::alist::{
 use crate::http::{AppResult, AppState, middleware::RequestMetadata};
 use crate::providers::playback_provider::transport::{
     PlaybackProviderHttpResponse, query, range_header, signed_query_fields, stream_http_response,
-    target_url,
+    stream_http_response_with_metadata, target_url,
 };
 
 mod mp4_index;
@@ -26,6 +26,23 @@ mod still_decoder;
 mod still_keyframe;
 mod still_mkv;
 mod still_mp4;
+mod still_scene;
+
+/// Only a thumbnail of the authenticated viewer's last played item. The
+/// caller supplies the observed history cursor, never a file or provider URL.
+pub async fn get_stopped_alist_still(
+    Path((room_id, cursor)): Path<(String, String)>,
+    State(state): State<AppState>,
+    request_meta: RequestMetadata,
+    headers: HeaderMap,
+    method: Method,
+    RawQuery(query): RawQuery,
+) -> Response {
+    if method != Method::GET || query.is_some() {
+        return still::bad_request();
+    }
+    still::respond_stopped(state, request_meta, headers, room_id, cursor).await
+}
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -174,14 +191,44 @@ pub fn head_alist_file_stream(
 }
 
 fn browser_direct_probe(headers: &HeaderMap, req: &GetAlistFileStreamRequest) -> bool {
+    byte_probe(headers, req, "x-violet-direct")
+}
+
+const RENDER_SCOPE: &str = "x-violet-render-scope";
+
+fn byte_probe(headers: &HeaderMap, req: &GetAlistFileStreamRequest, flag: &'static str) -> bool {
     !req.head
         && req.url_index == 0
         && matches!(
             req.mode_name.as_str(),
             "direct" | AlistProvider::WEB_MKV_HLS_MODE
         )
-        && headers.get_all("x-violet-direct").iter().eq(["1"])
+        && headers.get_all(flag).iter().eq(["1"])
         && headers.get_all(header::RANGE).iter().eq(["bytes=0-0"])
+}
+
+fn attach_render_scope(response: &mut Response, scope: Option<String>) {
+    let Some(scope) = scope else { return };
+    if response.status() != StatusCode::PARTIAL_CONTENT
+        || !response.headers().contains_key(header::ETAG)
+        || !response.headers().contains_key(header::LAST_MODIFIED)
+        || !response
+            .headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("bytes 0-0/"))
+            .and_then(|total| total.parse::<u64>().ok())
+            .is_some_and(|total| total > 0)
+    {
+        return;
+    }
+    if let Ok(value) = HeaderValue::from_str(&scope) {
+        response.headers_mut().insert(RENDER_SCOPE, value);
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+    }
 }
 
 // Early response headers require a client that can recover a missing tail.
@@ -232,6 +279,10 @@ fn vary_direct(mut response: Response) -> Response {
     response
         .headers_mut()
         .append(header::VARY, HeaderValue::from_static("X-Violet-Window"));
+    response.headers_mut().append(
+        header::VARY,
+        HeaderValue::from_static("X-Violet-Render-Scope"),
+    );
     response
 }
 
@@ -293,25 +344,29 @@ async fn alist_file_stream(
     }
     let accept_index = mp4_index::requested(&headers, &req);
     let window = streaming_window(&headers, &req);
+    let render_probe = byte_probe(&headers, &req, RENDER_SCOPE);
     let state_for_stream = state.clone();
-    let response = stream_http_response::<AlistFileStreamResponse, _>(
-        state,
-        request_meta,
-        method,
-        move |request_control| {
-            let state = state_for_stream;
-            async move {
-                synctv_api_common::playback_provider::alist::get_alist_file_stream_with_window(
-                    alist_deps(&state, Some(&request_control)),
-                    req,
-                    window,
-                )
-                .await
-            }
-            .boxed()
-        },
-    )
-    .await?;
+    let (mut response, scope) =
+        stream_http_response_with_metadata::<AlistFileStreamResponse, _, _>(
+            state,
+            request_meta,
+            method,
+            move |request_control| {
+                let state = state_for_stream;
+                async move {
+                    synctv_api_common::playback_provider::alist::open_alist_file_stream(
+                        alist_deps(&state, Some(&request_control)),
+                        req,
+                        window,
+                        render_probe,
+                    )
+                    .await
+                }
+                .boxed()
+            },
+        )
+        .await?;
+    attach_render_scope(&mut response, scope);
     Ok(vary_direct(if let Some(encoding) = accept_index {
         mp4_index::negotiate(response, encoding).await
     } else {
@@ -667,6 +722,49 @@ mod tests {
         assert!(!browser_direct_probe(&headers, &req));
         headers.remove(header::RANGE);
         assert!(!browser_direct_probe(&headers, &req));
+    }
+
+    #[test]
+    fn render_scope_requires_an_explicit_probe_and_validated_byte() {
+        let req = GetAlistFileStreamRequest {
+            mode_name: "violet_mkv".into(),
+            ..Default::default()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, HeaderValue::from_static("bytes=0-0"));
+        assert!(!byte_probe(&headers, &req, RENDER_SCOPE));
+        headers.insert(RENDER_SCOPE, HeaderValue::from_static("1"));
+        assert!(byte_probe(&headers, &req, RENDER_SCOPE));
+        assert!(!browser_direct_probe(&headers, &req));
+        headers.append(RENDER_SCOPE, HeaderValue::from_static("1"));
+        assert!(!byte_probe(&headers, &req, RENDER_SCOPE));
+        let scope = Some("9".repeat(64));
+        let mut response = StatusCode::PARTIAL_CONTENT.into_response();
+        response.headers_mut().insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_static("bytes 0-0/55"),
+        );
+        attach_render_scope(&mut response, scope.clone());
+        assert!(!response.headers().contains_key(RENDER_SCOPE));
+        response
+            .headers_mut()
+            .insert(header::ETAG, HeaderValue::from_static("test"));
+        response.headers_mut().insert(
+            header::LAST_MODIFIED,
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        *response.status_mut() = StatusCode::FORBIDDEN;
+        attach_render_scope(&mut response, scope.clone());
+        assert!(!response.headers().contains_key(RENDER_SCOPE));
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+        attach_render_scope(&mut response, None);
+        assert!(!response.headers().contains_key(RENDER_SCOPE));
+        attach_render_scope(&mut response, scope);
+        assert_eq!(response.headers()[RENDER_SCOPE], "9".repeat(64));
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
     }
 
     #[test]

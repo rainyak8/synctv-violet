@@ -110,6 +110,7 @@ struct Head<'a> {
     first: u64,
     index: u64,
     duration: f64,
+    ticks_per_second: f64,
 }
 
 fn head(prefix: &[u8], total: Option<u64>) -> Option<Head<'_>> {
@@ -147,6 +148,13 @@ fn head(prefix: &[u8], total: Option<u64>) -> Option<Head<'_>> {
             if !duration.is_finite() || duration <= 0.0 {
                 return None;
             }
+            let scale = match field(info.data, 0x002a_d7b1) {
+                None => 1_000_000,
+                Some(value) => u32::try_from(uint(value)?).ok()?,
+            };
+            if scale == 0 {
+                return None;
+            }
             return Some(Head {
                 ebml: ebml.raw,
                 info: info.raw,
@@ -156,6 +164,7 @@ fn head(prefix: &[u8], total: Option<u64>) -> Option<Head<'_>> {
                 first: pos,
                 index: index?,
                 duration,
+                ticks_per_second: 1_000_000_000.0 / f64::from(scale),
             });
         }
         let element = take(&mut bytes)?;
@@ -208,8 +217,22 @@ pub(super) fn cues(prefix: &[u8], total: u64) -> Option<(u64, u64)> {
     (len >= 5).then(|| (h.index, h.index + len - 1))
 }
 
+#[cfg(test)]
 pub(super) fn cluster(prefix: &[u8], table: &[u8], total: u64) -> Option<(u64, u64)> {
+    cluster_near(prefix, table, total, None)
+}
+
+pub(super) fn cluster_near(
+    prefix: &[u8],
+    table: &[u8],
+    total: u64,
+    played_seconds: Option<f64>,
+) -> Option<(u64, u64)> {
     let h = head(prefix, Some(total))?;
+    let preferred = played_seconds
+        .filter(|s| s.is_finite() && *s >= 3.0)
+        .map(|seconds| ((seconds - 2.5) * h.ticks_per_second).min(h.duration / 4.0));
+    let target = preferred.unwrap_or(h.duration / 4.0);
     if table.len() > MIB || h.index.checked_add(table.len() as u64)? > total {
         return None;
     }
@@ -259,8 +282,14 @@ pub(super) fn cluster(prefix: &[u8], table: &[u8], total: u64) -> Option<(u64, u
         {
             return None;
         }
-        let score = (time - h.duration / 4.0).abs();
-        if score < best || (start == Some(h.first) && offset > h.first) {
+        // Leave room for the small run of frames decoded from a video cue.
+        let score = (time - target).abs()
+            + if preferred.is_some() && time > target {
+                h.duration
+            } else {
+                0.0
+            };
+        if score < best || (preferred.is_none() && start == Some(h.first) && offset > h.first) {
             start = Some(offset);
             best = score;
             stop = limit;
@@ -400,6 +429,12 @@ mod tests {
             let table = &file[usize::try_from(a).expect("a")..=usize::try_from(b).expect("b")];
             assert!(cluster(prefix, &table[..4], total).is_none());
             let (start, end) = cluster(prefix, table, total).expect("video cue");
+            let (watched, _) = cluster_near(prefix, table, total, Some(3.8)).expect("earlier cue");
+            assert!(watched < start);
+            assert_eq!(
+                cluster_near(prefix, table, total, Some(f64::NAN)),
+                Some((start, end))
+            );
             assert!(end >= start && end - start < (2 * MIB) as u64 && end < total);
             assert!(start > head(prefix, Some(total)).expect("metadata").first);
             let data =

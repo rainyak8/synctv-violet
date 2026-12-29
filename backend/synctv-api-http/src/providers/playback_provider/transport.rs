@@ -283,6 +283,36 @@ where
     T: PlaybackProviderHttpResponse + Send + 'static,
     S: Stream<Item = Result<T, ApiError>> + Send + Unpin + 'static,
 {
+    let (response, ()) = stream_http_response_with_metadata::<T, S, ()>(
+        state,
+        request_meta,
+        method,
+        move |control| {
+            let stream = build_stream(control);
+            Box::pin(async move { Ok((stream.await?, ())) })
+        },
+    )
+    .await?;
+    Ok(response)
+}
+
+/// Keep optional server-derived metadata bound to this stream and its
+/// authorization. A failed stream or cancelled request returns neither.
+pub(super) async fn stream_http_response_with_metadata<T, S, M>(
+    state: AppState,
+    request_meta: crate::http::middleware::RequestMetadata,
+    method: Method,
+    build_stream: impl FnOnce(
+        synctv_core::provider::ExecutionControl,
+    ) -> futures::future::BoxFuture<'static, Result<(S, M), ApiError>>
+    + Send
+    + 'static,
+) -> AppResult<(Response, M)>
+where
+    T: PlaybackProviderHttpResponse + Send + 'static,
+    S: Stream<Item = Result<T, ApiError>> + Send + Unpin + 'static,
+    M: Send + 'static,
+{
     if method != Method::GET && method != Method::HEAD {
         return Err(AppError::new(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -292,7 +322,7 @@ where
 
     let request_executor = state.shared_api_runtime.request_executor.clone();
     let resolve_request_meta = request_meta.0.with_timeout(None);
-    let (stream, cancellation) = request_executor
+    let ((stream, metadata), cancellation) = request_executor
         .execute_public_with_control(
             &resolve_request_meta,
             EndpointRateLimitCategory::Streaming,
@@ -310,7 +340,7 @@ where
     action_control
         .check_active()
         .map_err(|err| super::super::app_error_from_control(&err))?;
-    Ok(response)
+    Ok((response, metadata))
 }
 
 pub(crate) async fn stream_chunk_http_response<S>(stream: S, method: Method) -> AppResult<Response>

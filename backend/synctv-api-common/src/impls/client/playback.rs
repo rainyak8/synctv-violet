@@ -25,6 +25,8 @@ use crate::impls::playback::{
 use crate::playback_fanout::{PlaybackFanoutActor, PreparedPlaybackStateFanout};
 use synctv_core::models::MediaId;
 
+mod still;
+
 pub(super) fn static_media_source_provider(
     media: &synctv_core::models::Media,
 ) -> Result<SourceProvider, ApiError> {

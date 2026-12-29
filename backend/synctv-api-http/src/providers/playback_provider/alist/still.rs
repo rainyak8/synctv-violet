@@ -1,5 +1,8 @@
 use std::{
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -29,6 +32,7 @@ use super::{
 const PREFIX: u64 = still_decoder::MAX_PREFIX as u64;
 // Keep the proxy's first two 1 MiB windows in flight together.
 const PROBE: u64 = 2 * 1024 * 1024;
+const MKV_PROBE: u64 = 128 * 1024;
 type Key = [u8; 32];
 
 // A new grant can resolve to a different, already-cached image. The client
@@ -57,6 +61,7 @@ impl Frame {
 #[derive(Debug, PartialEq, Eq)]
 enum FillError {
     Busy,
+    Interrupted,
     Unavailable,
 }
 
@@ -78,7 +83,7 @@ static SLOTS: Semaphore = Semaphore::const_new(2);
 
 async fn fill_once(
     key: Key,
-    fill: impl Future<Output = Option<Bytes>>,
+    fill: impl Future<Output = Result<Option<Bytes>, FillError>>,
 ) -> Result<Frame, Arc<FillError>> {
     STILLS
         .try_get_with(key, async {
@@ -86,7 +91,7 @@ async fn fill_once(
                 return Err(FillError::Unavailable);
             }
             let _slot = SLOTS.try_acquire().map_err(|_| FillError::Busy)?;
-            let Some(jpeg) = fill.await else {
+            let Some(jpeg) = fill.await? else {
                 MISSES.insert(key, ()).await;
                 return Err(FillError::Unavailable);
             };
@@ -98,25 +103,11 @@ async fn fill_once(
         .await
 }
 
-fn request_kind(
-    headers: &HeaderMap,
-    req: &GetAlistFileStreamRequest,
-) -> Option<(AlistStillScope, bool)> {
-    let valid = !req.head
-        && req.url_index == 0
-        && matches!(
-            req.mode_name.as_str(),
-            "direct" | AlistProvider::WEB_MKV_HLS_MODE
-        )
-        && !headers.contains_key("x-violet-direct")
-        && headers.get_all("x-violet-target").iter().count() <= 1
-        && headers.get("x-violet-target").is_none_or(|value| {
-            let hash = value.as_bytes();
-            hash.len() == 64 && hash.iter().all(u8::is_ascii_hexdigit)
-        })
-        && headers.get_all("x-violet-still").iter().count() == 1
-        && headers.get_all(header::RANGE).iter().eq(["bytes=0-0"]);
-    if !valid {
+fn still_mode(headers: &HeaderMap) -> Option<(AlistStillScope, bool)> {
+    if headers.contains_key("x-violet-direct")
+        || headers.get_all("x-violet-still").iter().count() != 1
+        || !headers.get_all(header::RANGE).iter().eq(["bytes=0-0"])
+    {
         return None;
     }
     match headers["x-violet-still"].as_bytes() {
@@ -126,6 +117,31 @@ fn request_kind(
         b"public-check" => Some((AlistStillScope::PublicCard, true)),
         _ => None,
     }
+}
+
+fn request_kind(
+    headers: &HeaderMap,
+    req: &GetAlistFileStreamRequest,
+) -> Option<(AlistStillScope, bool)> {
+    if req.head
+        || req.url_index != 0
+        || !matches!(
+            req.mode_name.as_str(),
+            "direct" | AlistProvider::WEB_MKV_HLS_MODE
+        )
+        || headers.get_all("x-violet-target").iter().count() > 1
+        || headers.get("x-violet-target").is_some_and(|value| {
+            let hash = value.as_bytes();
+            hash.len() != 64 || !hash.iter().all(u8::is_ascii_hexdigit)
+        })
+    {
+        return None;
+    }
+    still_mode(headers)
+}
+
+pub(super) fn bad_request() -> Response {
+    private(StatusCode::BAD_REQUEST.into_response())
 }
 
 fn private(mut response: Response) -> Response {
@@ -140,6 +156,17 @@ fn private(mut response: Response) -> Response {
     vary_direct(response)
 }
 
+enum Source {
+    Current {
+        req: GetAlistFileStreamRequest,
+        target: Option<String>,
+    },
+    Stopped {
+        room_id: String,
+        cursor: String,
+    },
+}
+
 pub(super) async fn respond(
     state: AppState,
     meta: RequestMetadata,
@@ -147,55 +174,183 @@ pub(super) async fn respond(
     req: GetAlistFileStreamRequest,
 ) -> Response {
     let Some((scope, check)) = request_kind(&headers, &req) else {
-        return private(StatusCode::BAD_REQUEST.into_response());
+        return bad_request();
     };
+    let target = headers
+        .get("x-violet-target")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    serve(state, meta, scope, check, Source::Current { req, target }).await
+}
+
+pub(super) async fn respond_stopped(
+    state: AppState,
+    meta: RequestMetadata,
+    headers: HeaderMap,
+    room_id: String,
+    cursor: String,
+) -> Response {
+    let Some((scope, check)) = still_mode(&headers) else {
+        return bad_request();
+    };
+    if headers.contains_key("x-violet-target") || cursor.len() > 64 || room_id.len() > 64 {
+        return bad_request();
+    }
+    serve(
+        state,
+        meta,
+        scope,
+        check,
+        Source::Stopped { room_id, cursor },
+    )
+    .await
+}
+
+fn signed_file(room_id: &str, signed: &str) -> Option<GetAlistFileStreamRequest> {
+    let (path, query) = signed.split_once('?')?;
+    let stub = path.strip_prefix(&format!("/api/playback-providers/{room_id}/alist/"))?;
+    let version = stub.strip_suffix("/files/direct/0")?;
+    if version.is_empty()
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-~".contains(&b))
+    {
+        return None;
+    }
+    let (sig, uid, rid, exp) = super::signed_query_fields(query, room_id).ok()?;
+    Some(GetAlistFileStreamRequest {
+        version: version.to_owned(),
+        mode_name: "direct".to_owned(),
+        url_index: 0,
+        sig,
+        uid,
+        rid,
+        exp,
+        range: Some("bytes=0-0".into()),
+        head: false,
+    })
+}
+
+fn with_title(mut response: Response, title: Option<&str>) -> Response {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    if let Some(text) = title
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && name.len() <= 1024)
+        && let Ok(value) = HeaderValue::from_str(&URL_SAFE_NO_PAD.encode(text))
+    {
+        response.headers_mut().insert("x-violet-title", value);
+    }
+    response
+}
+
+async fn serve(
+    state: AppState,
+    meta: RequestMetadata,
+    scope: AlistStillScope,
+    check: bool,
+    source: Source,
+) -> Response {
     let executor = state.shared_api_runtime.request_executor.clone();
     let result = executor.execute_user_with_control(
         &meta.0,
         EndpointRateLimitCategory::Streaming,
         move |control, auth| async move {
-            let hash = headers
-                .get("x-violet-target")
-                .and_then(|value| value.to_str().ok());
+            let viewer = auth.user_id();
+            let denied = || ApiError::Authorization("Still unavailable".into());
+            let (req, target, cursor, name) = match source {
+                Source::Current { req, target } => (req, target, None, None),
+                Source::Stopped { room_id, cursor } => {
+                    let history =
+                        Box::pin(state.shared_api_runtime.client_api.stopped_alist_still(
+                            alist_deps(&state, Some(&control)),
+                            viewer,
+                            &room_id,
+                            &cursor,
+                            scope,
+                        ))
+                        .await?;
+                    (
+                        signed_file(&room_id, &history.signed_file).ok_or_else(denied)?,
+                        history.target,
+                        Some(history.cursor),
+                        Some(history.name),
+                    )
+                }
+            };
             let authorize = || {
                 authorize_alist_still(
                     alist_deps(&state, Some(&control)),
                     &req,
-                    auth.user_id(),
-                    hash,
+                    viewer,
+                    target.as_deref(),
                     scope,
+                    cursor,
                 )
             };
-            let key = authorize().await?;
-            // A visible card may outlive a credential change. A check uses
-            // the fresh playback grant, never reads video or starts FFmpeg.
+            let grant = Box::pin(authorize()).await?;
+            let key = grant.key;
+            // A check uses the fresh playback grant and never reads video.
             if let Some(cached) = STILLS.get(&key).await {
-                return Ok(cached.response(check));
+                return Ok(with_title(cached.response(check), name.as_deref()));
             }
             if check {
                 return Ok(StatusCode::CONFLICT.into_response());
             }
-            let frame = Box::pin(fill_once(key, extract(&state, &control, req.clone()))).await;
-            // A switch or revocation can race a slow extraction or a shared fill.
-            if frame.is_ok() && key != authorize().await? {
-                return Err(ApiError::Authorization("Still unavailable".into()));
+            let cache = &state.proxy_slice_cache;
+            let limit = if grant.matroska {
+                MKV_PROBE
+            } else {
+                opening_limit(&req.mode_name, cache.config(), || {
+                    cache.stats().current_size_bytes
+                })
+            };
+            // An interrupted provider read is not evidence of a black or
+            // unusable file. Only completed samples enter the negative cache.
+            let interrupted = AtomicBool::new(false);
+            let read = |span: (u64, u64)| {
+                let (state, control, req) = (&state, &control, &req);
+                let interrupted = &interrupted;
+                async move {
+                    interrupted.store(true, Ordering::Relaxed);
+                    // A playlist or history permission may change without a
+                    // generation change. Recheck before each additional extent.
+                    if span != (0, limit - 1) && Box::pin(authorize()).await.ok()?.key != key {
+                        return None;
+                    }
+                    let sample = read_range(state, control, req, span).await?;
+                    interrupted.store(false, Ordering::Relaxed);
+                    Some(sample)
+                }
+            };
+            let fill = async {
+                let jpeg = extract_near(limit, Some(grant.played_seconds), read).await;
+                if jpeg.is_none() && interrupted.load(Ordering::Relaxed) {
+                    Err(FillError::Interrupted)
+                } else {
+                    Ok(jpeg)
+                }
+            };
+            let frame = Box::pin(fill_once(key, fill)).await;
+            // Verify even empty results before returning a private title.
+            if key != Box::pin(authorize()).await?.key {
+                return Err(denied());
             }
             Ok(match frame {
-                Ok(frame) => frame.response(false),
-                Err(reason) if *reason == FillError::Busy => (
+                Ok(frame) => with_title(frame.response(false), name.as_deref()),
+                Err(reason) if matches!(*reason, FillError::Busy | FillError::Interrupted) => (
                     StatusCode::SERVICE_UNAVAILABLE,
                     [(header::RETRY_AFTER, "5")],
                 )
                     .into_response(),
-                Err(_) => StatusCode::NO_CONTENT.into_response(),
+                Err(_) => with_title(StatusCode::NO_CONTENT.into_response(), name.as_deref()),
             })
         },
     );
     private(match timeout(Duration::from_secs(15), result).await {
         Ok(Ok(response)) => response,
-        Ok(Err(ApiError::Authentication(_) | ApiError::Authorization(_))) => {
-            StatusCode::FORBIDDEN.into_response()
-        }
+        Ok(Err(
+            ApiError::Authentication(_) | ApiError::Authorization(_) | ApiError::NotFound(_),
+        )) => StatusCode::FORBIDDEN.into_response(),
         Ok(Err(ApiError::RateLimited(_) | ApiError::RateLimitedWithRetry { .. })) => {
             StatusCode::TOO_MANY_REQUESTS.into_response()
         }
@@ -278,18 +433,6 @@ async fn read_range(
     sample(stream, start, end).await
 }
 
-async fn extract(
-    state: &AppState,
-    control: &ExecutionControl,
-    req: GetAlistFileStreamRequest,
-) -> Option<Bytes> {
-    let cache = &state.proxy_slice_cache;
-    let limit = opening_limit(&req.mode_name, cache.config(), || {
-        cache.stats().current_size_bytes
-    });
-    extract_with(limit, |range| read_range(state, control, &req, range)).await
-}
-
 fn opening_limit(
     mode: &str,
     cache: &synctv_proxy::slice_cache::SliceCacheConfig,
@@ -327,19 +470,84 @@ async fn extent<F: Future<Output = Option<Sample>>>(
     prefix.same_file(&part).then_some(part.bytes)
 }
 
+enum ClusterSelection {
+    Ready(Bytes),
+    Empty,
+}
+
+async fn cluster_frame<F: Future<Output = Option<Vec<u8>>>>(
+    prefix: &[u8],
+    (start, end): (u64, u64),
+    read: &impl Fn((u64, u64)) -> F,
+) -> Option<ClusterSelection> {
+    // A few complete video blocks normally fit in a single upstream
+    // window. If the keyframe spans the cut or the first candidates are
+    // dark, read the rest of this same, version-checked cluster once.
+    const FIRST: u64 = 768 * 1024;
+    let cut = end.min(start.checked_add(FIRST - 1)?);
+    let mut cluster = read((start, cut)).await?;
+    if let Some(movie) = still_mkv::movie(prefix, &cluster)
+        && let Some(frame) = still_decoder::decode(&movie).await
+    {
+        return Some(ClusterSelection::Ready(frame));
+    }
+    if cut < end {
+        cluster.extend_from_slice(&read((cut + 1, end)).await?);
+        if let Some(movie) = still_mkv::movie(prefix, &cluster)
+            && let Some(frame) = still_decoder::decode(&movie).await
+        {
+            return Some(ClusterSelection::Ready(frame));
+        }
+    }
+    // A complete but unusable sample can fall back to the opening. A
+    // refused, interrupted or mismatched range cannot.
+    Some(ClusterSelection::Empty)
+}
+
+#[cfg(test)]
 async fn extract_with<F: Future<Output = Option<Sample>>>(
     limit: u64,
     read: impl Fn((u64, u64)) -> F,
 ) -> Option<Bytes> {
+    extract_near(limit, None, read).await
+}
+
+async fn extract_near<F: Future<Output = Option<Sample>>>(
+    limit: u64,
+    played: Option<f64>,
+    read: impl Fn((u64, u64)) -> F,
+) -> Option<Bytes> {
     let mut prefix = read((0, limit - 1)).await?;
     let full = prefix.total.min(PREFIX);
+    // Modern Matroska SeekHead, Info and Tracks usually fit in 128 KiB.
+    // Avoid fetching the full opening just to discard it for a later cue.
+    if (prefix.bytes.len() as u64) < full
+        && prefix.can_seek_from_probe()
+        && let Some(range) = still_mkv::cues(&prefix.bytes, prefix.total)
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(9);
+        let fetch = |span| extent(&prefix, &read, span);
+        let cues = tokio::time::timeout_at(deadline, fetch(range))
+            .await
+            .ok()??;
+        if let Some(span) = still_mkv::cluster_near(&prefix.bytes, &cues, prefix.total, played) {
+            let decoded = cluster_frame(&prefix.bytes, span, &fetch);
+            if let ClusterSelection::Ready(jpeg) =
+                tokio::time::timeout_at(deadline, decoded).await.ok()??
+            {
+                return Some(jpeg);
+            }
+        }
+        prefix.grow(full, &read).await?;
+        return still_decoder::decode(&prefix.bytes).await;
+    }
     if (prefix.bytes.len() as u64) < full
         && prefix.can_seek_from_probe()
         && let Some(size) = still_keyframe::front_index_size(&prefix.bytes)
         && size < full
     {
         prefix.grow(size, &read).await?;
-        if let Some(frame) = still_keyframe::locate(&prefix.bytes, None, prefix.total)
+        if let Some(frame) = still_keyframe::locate_near(&prefix.bytes, None, prefix.total, played)
             && frame.start >= full
         {
             // A refused or changed range must stop here. Only a complete,
@@ -359,7 +567,7 @@ async fn extract_with<F: Future<Output = Option<Sample>>>(
         }
     }
     prefix.grow(full, &read).await?;
-    from_prefix(&prefix, |span| extent(&prefix, &read, span)).await
+    from_prefix_near(&prefix, played, |span| extent(&prefix, &read, span)).await
 }
 
 async fn decode_frame(frame: still_keyframe::Keyframe, data: &[u8]) -> Option<Bytes> {
@@ -367,8 +575,17 @@ async fn decode_frame(frame: still_keyframe::Keyframe, data: &[u8]) -> Option<By
     still_decoder::random_access(&picture, frame.demuxer).await
 }
 
+#[cfg(test)]
 async fn from_prefix<F: Future<Output = Option<Vec<u8>>>>(
     prefix: &Sample,
+    read: impl Fn((u64, u64)) -> F,
+) -> Option<Bytes> {
+    from_prefix_near(prefix, None, read).await
+}
+
+async fn from_prefix_near<F: Future<Output = Option<Vec<u8>>>>(
+    prefix: &Sample,
+    played: Option<f64>,
     read: impl Fn((u64, u64)) -> F,
 ) -> Option<Bytes> {
     // A trailing moov is required even for decoding the start of a non-seekable MP4.
@@ -383,12 +600,12 @@ async fn from_prefix<F: Future<Output = Option<Vec<u8>>>>(
     let feature = async {
         if let Some(range) = still_mkv::cues(&prefix.bytes, prefix.total) {
             let cues = read(range).await?;
-            let span = still_mkv::cluster(&prefix.bytes, &cues, prefix.total)?;
+            let span = still_mkv::cluster_near(&prefix.bytes, &cues, prefix.total, played)?;
             let cluster = read(span).await?;
             let movie = still_mkv::movie(&prefix.bytes, &cluster)?;
             return still_decoder::decode(&movie).await;
         }
-        let frame = still_keyframe::locate(&prefix.bytes, index, prefix.total)?;
+        let frame = still_keyframe::locate_near(&prefix.bytes, index, prefix.total, played)?;
         let data = read((frame.start, frame.end)).await?;
         decode_frame(frame, &data).await
     };
@@ -415,7 +632,7 @@ async fn sample(mut stream: AlistFileStreamResponseStream, start: u64, end: u64)
     let mut limit = end.checked_sub(start)?.checked_add(1)?;
     // A server ignoring the initial range can still return a complete
     // small file. Preserve the previous cap without reading it twice.
-    if first.status == 200 && start == 0 && limit == PROBE {
+    if first.status == 200 && start == 0 && matches!(limit, PROBE | MKV_PROBE) {
         limit = PREFIX;
     }
     if limit > PREFIX {
@@ -467,6 +684,33 @@ mod tests {
     use super::*;
     use synctv_proto::playback_provider::{alist::AlistFileStreamResponse, common::StreamChunk};
 
+    #[test]
+    fn history_accepts_only_the_server_generated_same_room_original() {
+        let path =
+            "/api/playback-providers/room_A/alist/version_2/files/direct/0?uid=u&sig=s&exp=2";
+        let req = signed_file("room_A", path).expect("original");
+        assert_eq!(req.version, "version_2");
+        assert_eq!(req.range.as_deref(), Some("bytes=0-0"));
+        assert!(signed_file("room_B", path).is_none());
+        for bad in [
+            format!("https://example.test{path}"),
+            path.replace("version_2", "../x"),
+            path.replace("direct", "transcoded"),
+            path.replace("direct/0", "direct/1"),
+            path.replace("sig=s&", ""),
+            path.replace("files/direct/0", "thumbnail"),
+        ] {
+            assert!(signed_file("room_A", &bad).is_none());
+        }
+        let with = with_title(StatusCode::NO_CONTENT.into_response(), Some("第 2 集"));
+        assert!(with.headers().contains_key("x-violet-title"));
+        let without = with_title(
+            StatusCode::NO_CONTENT.into_response(),
+            Some(&"x".repeat(1025)),
+        );
+        assert!(!without.headers().contains_key("x-violet-title"));
+    }
+
     #[tokio::test]
     async fn fills_share_work_and_busy_slots_do_not_poison_the_cache() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -476,7 +720,7 @@ mod tests {
         let read = || async {
             reads.fetch_add(1, Ordering::SeqCst);
             tokio::task::yield_now().await;
-            Some(frame.clone())
+            Ok(Some(frame.clone()))
         };
         let key = [1; 32];
         let (left, right) = tokio::join!(fill_once(key, read()), fill_once(key, read()));
@@ -510,7 +754,7 @@ mod tests {
         let next = fill_once([2; 32], read()).await.expect("slot available");
         assert_eq!(next.jpeg, frame);
         assert_ne!(next.id, first.id);
-        assert!(fill_once([3; 32], async { None }).await.is_err());
+        assert!(fill_once([3; 32], async { Ok(None) }).await.is_err());
         assert_eq!(
             *fill_once([3; 32], read())
                 .await
@@ -519,6 +763,15 @@ mod tests {
             FillError::Unavailable
         );
         assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *fill_once([4; 32], async { Err(FillError::Interrupted) })
+                .await
+                .err()
+                .expect("transport failure"),
+            FillError::Interrupted
+        );
+        assert!(fill_once([4; 32], read()).await.is_ok());
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
     }
 
     #[test]
@@ -902,6 +1155,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_short_cluster_probe_extends_once_but_never_retries_a_refused_read() {
+        use std::cell::RefCell;
+        let requested = RefCell::new(Vec::new());
+        let load = |range| {
+            requested.borrow_mut().push(range);
+            std::future::ready(Some(vec![0; 32]))
+        };
+        let cut = 768 * 1024;
+        let range = (500, 2 * cut + 499);
+        assert!(matches!(
+            cluster_frame(&[], range, &load).await,
+            Some(ClusterSelection::Empty)
+        ));
+        assert_eq!(requested.take(), [(500, cut + 499), (cut + 500, range.1)]);
+        let refuse = |span| {
+            requested.borrow_mut().push(span);
+            std::future::ready(None)
+        };
+        assert!(cluster_frame(&[], range, &refuse).await.is_none());
+        assert_eq!(requested.take(), [(500, cut + 499)]);
+    }
+
+    #[tokio::test]
     async fn a_server_ignoring_the_initial_probe_can_only_return_one_small_file() {
         let file = |size| {
             let response = AlistFileStreamResponse {
@@ -914,12 +1190,14 @@ mod tests {
             };
             Box::pin(futures::stream::iter([Ok(response)])) as AlistFileStreamResponseStream
         };
-        let small = sample(file(PROBE + 1), 0, PROBE - 1)
-            .await
-            .expect("complete file");
-        assert_eq!(small.bytes.len() as u64, PROBE + 1);
-        assert!(sample(file(PREFIX + 1), 0, PROBE - 1).await.is_none());
-        assert!(sample(file(PROBE + 1), 1, PROBE).await.is_none());
+        for size in [PROBE, MKV_PROBE] {
+            let small = sample(file(size + 1), 0, size - 1)
+                .await
+                .expect("complete file");
+            assert_eq!(small.bytes.len() as u64, size + 1);
+            assert!(sample(file(PREFIX + 1), 0, size - 1).await.is_none());
+            assert!(sample(file(size + 1), 1, size).await.is_none());
+        }
     }
 
     #[tokio::test]

@@ -1465,6 +1465,11 @@ fn register_all_routes() -> Router<AppState> {
                 .options(providers::playback_provider_options_preflight),
         )
         .route(
+            "/api/playback-providers/{roomId}/alist/still/{cursor}",
+            get(crate::providers::playback_provider::alist::get_stopped_alist_still)
+                .options(providers::playback_provider_options_preflight),
+        )
+        .route(
             "/api/playback-providers/{roomId}/alist/{version}/files/{modeName}/{urlIndex}",
             get(crate::providers::playback_provider::alist::get_alist_file_stream)
                 .head(crate::providers::playback_provider::alist::head_alist_file_stream)

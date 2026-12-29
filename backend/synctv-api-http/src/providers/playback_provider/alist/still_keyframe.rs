@@ -125,7 +125,8 @@ fn table(data: &[u8], width: usize) -> Option<&[u8]> {
     (word(data)? == 0 && count > 0 && count.checked_mul(width)? == entries.len()).then_some(entries)
 }
 
-fn sync_sample(entries: &[u8], count: usize) -> Option<usize> {
+fn sync_sample(entries: &[u8], count: usize, played: Option<usize>) -> Option<usize> {
+    let target = played.map_or(count / 4, |sample| sample.min(count / 4));
     let mut previous = 0;
     let mut best = None;
     for entry in table(entries, 4)?.as_chunks::<4>().0 {
@@ -135,10 +136,49 @@ fn sync_sample(entries: &[u8], count: usize) -> Option<usize> {
         }
         previous = n;
         // Avoid the opening IDR when any later random access point exists.
-        let score = (n == 1, (n - 1).abs_diff(count / 4), n - 1);
+        let avoid = played.map_or(n == 1, |_| n - 1 > target);
+        let score = (avoid, (n - 1).abs_diff(target), n - 1);
         best = Some(best.map_or(score, |old| score.min(old)));
     }
     best.map(|(_, _, sample)| sample)
+}
+
+// Map progress through the video track's time-to-sample table. This is
+// only a choice among validated random access samples, never a byte offset.
+fn played_sample(mdia: &[u8], stbl: &[u8], seconds: f64) -> Option<usize> {
+    if !seconds.is_finite() || seconds < 3.0 {
+        return None;
+    }
+    let mdhd = child(mdia, b"mdhd")?;
+    let scale = match mdhd.first()? {
+        0 => word(mdhd.get(12..)?)?,
+        1 => word(mdhd.get(20..)?)?,
+        _ => return None,
+    };
+    if scale == 0 {
+        return None;
+    }
+    let mut ticks = std::time::Duration::try_from_secs_f64(seconds - 1.0)
+        .ok()?
+        .as_nanos()
+        .checked_mul(u128::from(scale))?
+        / 1_000_000_000;
+    let mut sample = 0usize;
+    for run in table(child(stbl, b"stts")?, 8)?.as_chunks::<8>().0 {
+        let n = word(run)?;
+        let delta = word(&run[4..])?;
+        if n == 0 || delta == 0 {
+            return None;
+        }
+        let span = u128::from(n) * u128::from(delta);
+        if ticks < span {
+            let offset = usize::try_from(ticks / u128::from(delta)).ok()?;
+            return sample.checked_add(offset);
+        }
+        sample = sample.checked_add(usize::try_from(n).ok()?)?;
+        ticks -= span;
+    }
+    None
 }
 
 fn chunk_offsets(mut stbl: &[u8]) -> Option<(&[u8], usize)> {
@@ -157,7 +197,16 @@ fn chunk_offsets(mut stbl: &[u8]) -> Option<(&[u8], usize)> {
     offsets
 }
 
+#[cfg(test)]
 fn sample_extent(stbl: &[u8], media: &Range<u64>) -> Option<(u64, u64)> {
+    sample_extent_near(stbl, media, None)
+}
+
+fn sample_extent_near(
+    stbl: &[u8],
+    media: &Range<u64>,
+    played: Option<usize>,
+) -> Option<(u64, u64)> {
     let sizes = child(stbl, b"stsz")?;
     let fixed = usize::try_from(word(sizes.get(4..)?)?).ok()?;
     let count = usize::try_from(word(sizes.get(8..)?)?).ok()?;
@@ -167,7 +216,7 @@ fn sample_extent(stbl: &[u8], media: &Range<u64>) -> Option<(u64, u64)> {
     {
         return None;
     }
-    let selected = sync_sample(child(stbl, b"stss")?, count)?;
+    let selected = sync_sample(child(stbl, b"stss")?, count, played)?;
     let map = table(child(stbl, b"stsc")?, 12)?;
     let (offsets, width) = chunk_offsets(stbl)?;
     let mut run = map.as_chunks::<12>().0.iter().peekable();
@@ -344,11 +393,7 @@ impl Keyframe {
     }
 }
 
-fn video_track(track: &[u8], media: &Range<u64>) -> Option<Keyframe> {
-    let track_media = child(track, b"mdia")?;
-    if child(track_media, b"hdlr")?.get(8..12)? != b"vide" {
-        return None;
-    }
+fn video_track(track_media: &[u8], media: &Range<u64>, played: Option<f64>) -> Option<Keyframe> {
     let minf = child(track_media, b"minf")?;
     let refs = child(child(minf, b"dinf")?, b"dref")?;
     if refs != b"\0\0\0\0\0\0\0\x01\0\0\0\x0curl \0\0\0\x01" {
@@ -375,7 +420,8 @@ fn video_track(track: &[u8], media: &Range<u64>) -> Option<Keyframe> {
         _ => return None,
     };
     let (width, parameters) = parameter_sets(child(visual.get(78..)?, config)?, demuxer == "hevc")?;
-    let (start, end) = sample_extent(stbl, media)?;
+    let preferred = played.and_then(|seconds| played_sample(track_media, stbl, seconds));
+    let (start, end) = sample_extent_near(stbl, media, preferred)?;
     Some(Keyframe {
         start,
         end,
@@ -385,14 +431,32 @@ fn video_track(track: &[u8], media: &Range<u64>) -> Option<Keyframe> {
     })
 }
 
+#[cfg(test)]
 pub(super) fn locate(prefix: &[u8], tail: Option<&[u8]>, total: u64) -> Option<Keyframe> {
+    locate_near(prefix, tail, total, None)
+}
+
+pub(super) fn locate_near(
+    prefix: &[u8],
+    tail: Option<&[u8]>,
+    total: u64,
+    played: Option<f64>,
+) -> Option<Keyframe> {
     let (mut moov, media) = layout(prefix, tail, total)?;
     let mut frame = None;
     while !moov.is_empty() {
         let (kind, body) = pop(&mut moov)?;
         match kind {
             b"mvex" | b"cmov" | b"pssh" | b"rmra" => return None,
-            b"trak" if frame.is_none() => frame = video_track(body, &media),
+            b"trak" if frame.is_none() => {
+                let track = child(body, b"mdia")?;
+                if child(track, b"hdlr")?.get(8..12)? == b"vide" {
+                    // Never take a secondary picture track just because the
+                    // primary stream has an unsupported or damaged index.
+                    // Let the normal video-only demuxer handle that case.
+                    frame = Some(video_track(track, &media, played)?);
+                }
+            }
             _ => {}
         }
     }
@@ -408,6 +472,22 @@ mod tests {
     fn atom(kind: &[u8], payload: &[u8]) -> Vec<u8> {
         let len = u32::try_from(8 + payload.len()).expect("box size");
         [len.to_be_bytes().as_slice(), kind, payload].concat()
+    }
+
+    #[test]
+    fn prefers_a_watched_sync_sample_with_variable_frame_times() {
+        let mut mdhd = [0_u8; 16];
+        mdhd[12..].copy_from_slice(&1_000u32.to_be_bytes());
+        let media = atom(b"mdhd", &mdhd);
+        let timings = [0, 2, 80, 25, 30, 100].map(u32::to_be_bytes).concat();
+        let stbl = atom(b"stts", &timings);
+        assert_eq!(played_sample(&media, &stbl, 3.5), Some(85));
+        assert_eq!(played_sample(&media, &stbl, f64::NAN), None);
+        assert_eq!(played_sample(&media, &stbl, 2.0), None);
+        assert_eq!(played_sample(&media, &stbl, 120.0), None);
+        let sync = [0, 4, 1, 41, 81, 101].map(u32::to_be_bytes).concat();
+        assert_eq!(sync_sample(&sync, 440, Some(85)), Some(80));
+        assert_eq!(sync_sample(&sync, 440, None), Some(100));
     }
 
     #[test]
@@ -585,6 +665,12 @@ mod tests {
                     locate(&file[..cut], Some(&extra), media.end + extra.len() as u64)
                         .expect("chapter before video");
                 assert_eq!(with_chapters.start, frame.start);
+                let unavailable = atom(b"hdlr", b"\0\0\0\0\0\0\0\0vide");
+                let primary = atom(b"trak", &atom(b"mdia", &unavailable));
+                let extra = atom(b"moov", &[primary.as_slice(), &index[8..]].concat());
+                assert!(
+                    locate(&file[..cut], Some(&extra), media.end + extra.len() as u64).is_none()
+                );
             }
             let start = usize::try_from(frame.start).expect("start");
             let end = usize::try_from(frame.end).expect("end");

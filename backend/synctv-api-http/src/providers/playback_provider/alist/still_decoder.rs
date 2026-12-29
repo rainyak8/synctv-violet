@@ -1,5 +1,7 @@
 use std::{process::Stdio, time::Duration};
 
+use super::still_scene;
+
 use bytes::Bytes;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -33,7 +35,7 @@ const FILTER: &str = concat!(
     "select='not(mod(n,6))',",
     "scale='min(iw,960)':'min(ih,540)':force_original_aspect_ratio=decrease:force_divisible_by=2,",
     "format=yuv420p,blackframe=amount=0:threshold=40,",
-    "metadata=mode=select:key=lavfi.blackframe.pblack:value=82:function=less,thumbnail=12,format=yuvj420p",
+    "metadata=mode=select:key=lavfi.blackframe.pblack:value=82:function=less",
 );
 
 pub(super) async fn random_access(bytes: &[u8], format: &str) -> Option<Bytes> {
@@ -55,13 +57,13 @@ pub(super) async fn decode(prefix: &[u8]) -> Option<Bytes> {
         .ok()?
 }
 
-async fn decode_one(prefix: &[u8], format: &str) -> Option<Bytes> {
+fn ffmpeg() -> Command {
     let mut command = Command::new("ffmpeg");
     command.env_clear();
     if let Some(path) = std::env::var_os("PATH") {
         command.env("PATH", path);
     }
-    let mut child = command
+    command
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -69,11 +71,16 @@ async fn decode_one(prefix: &[u8], format: &str) -> Option<Bytes> {
         .args(["-nostdin", "-loglevel", "quiet", "-cpucount", "1"])
         .args(["-threads", "1", "-filter_threads", "1"])
         .args(["-max_alloc", "67108864", "-max_pixels", "9437184"])
+        .args(["-protocol_whitelist", "pipe"]);
+    command
+}
+
+async fn decode_one(prefix: &[u8], format: &str) -> Option<Bytes> {
+    let mut decoder = ffmpeg();
+    decoder
         .args(["-max_streams", "48", "-probesize", "1048576"])
         .args(["-analyzeduration", "500000"])
         .args([
-            "-protocol_whitelist",
-            "pipe",
             "-codec_whitelist",
             concat!(
                 "h264,hevc,av1,libaom-av1,libdav1d,vp8,vp9,libvpx,libvpx-vp9,",
@@ -82,30 +89,58 @@ async fn decode_one(prefix: &[u8], format: &str) -> Option<Bytes> {
         ])
         .args(["-f", format, "-i", "pipe:0", "-map", "0:V:0"])
         .args(["-an", "-sn", "-dn", "-map_metadata", "-1"])
-        .args(["-frames:v", "1", "-vf", FILTER, "-c:v", "mjpeg"])
-        .args(["-q:v", "4", "-threads", "1", "-f", "image2pipe", "pipe:1"])
-        .spawn()
-        .ok()?;
+        .args(["-frames:v", "10", "-vf", FILTER, "-fps_mode", "passthrough"])
+        .args(["-threads", "1", "-f", "yuv4mpegpipe", "pipe:1"]);
+    let decoded = pipe(decoder, prefix, still_scene::MAX_OUTPUT).await?;
+    let scene = still_scene::pick(&decoded)?;
+    let size = format!("{}x{}", scene.width, scene.height);
+    let mut encoder = ffmpeg();
+    encoder
+        .args([
+            "-f",
+            "rawvideo",
+            "-pixel_format",
+            "yuv420p",
+            "-video_size",
+            &size,
+        ])
+        .args(["-i", "pipe:0", "-frames:v", "1", "-pix_fmt", "yuvj420p"])
+        .args([
+            "-c:v",
+            "mjpeg",
+            "-q:v",
+            "4",
+            "-threads",
+            "1",
+            "-f",
+            "image2pipe",
+            "pipe:1",
+        ]);
+    let jpeg = pipe(encoder, scene.pixels, MAX_JPEG).await?;
+    (jpeg.starts_with(b"\xff\xd8\xff") && jpeg.ends_with(b"\xff\xd9")).then(|| Bytes::from(jpeg))
+}
+
+async fn pipe(mut command: Command, data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let mut child = command.spawn().ok()?;
     let mut input = child.stdin.take()?;
     let output = child.stdout.take()?;
     // Drain stdout while writing. FFmpeg may close stdin as soon as it has
     // one frame. Dropping the future kills the child even during a blocked IO.
     let write = async move {
-        let _ = input.write_all(prefix).await;
+        let _ = input.write_all(data).await;
     };
     let read = async move {
-        let mut jpeg = Vec::new();
+        let mut bytes = Vec::new();
         output
-            .take(MAX_JPEG as u64 + 1)
-            .read_to_end(&mut jpeg)
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
             .await
             .ok()?;
-        (jpeg.len() <= MAX_JPEG && jpeg.starts_with(b"\xff\xd8\xff") && jpeg.ends_with(b"\xff\xd9"))
-            .then(|| Bytes::from(jpeg))
+        (bytes.len() <= limit).then_some(bytes)
     };
-    let ((), jpeg) = tokio::join!(write, read);
-    let jpeg = jpeg?;
-    child.wait().await.ok()?.success().then_some(jpeg)
+    let ((), bytes) = tokio::join!(write, read);
+    let bytes = bytes?;
+    child.wait().await.ok()?.success().then_some(bytes)
 }
 
 #[cfg(test)]
@@ -121,6 +156,49 @@ mod tests {
         large[4..8].copy_from_slice(b"ftyp");
         assert_eq!(demuxer(&large), None);
         assert_eq!(demuxer(&large[..16]), Some("mov"));
+    }
+
+    #[tokio::test]
+    async fn attached_art_never_substitutes_for_a_missing_or_black_video() {
+        let dir = tempfile::tempdir().expect("fixture directory");
+        for video in [false, true] {
+            let file = dir
+                .path()
+                .join(if video { "black.mp4" } else { "audio.mp4" });
+            let mut fixture = Command::new("ffmpeg");
+            fixture.args(["-nostdin", "-loglevel", "error", "-n", "-f", "lavfi", "-i"]);
+            fixture.arg(if video {
+                "color=c=black:size=160x90:rate=12:duration=2"
+            } else {
+                "sine=sample_rate=48000:duration=2"
+            });
+            fixture
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=160x90:rate=1:duration=1",
+                ])
+                .args(["-map", "0", "-map", "1:v", "-threads", "1"]);
+            if video {
+                fixture.args(["-c:v:0", "mpeg4", "-c:v:1", "mjpeg", "-disposition:v:1"]);
+            } else {
+                fixture.args(["-c:a", "aac", "-c:v", "mjpeg", "-disposition:v:0"]);
+            }
+            let result = fixture
+                .args(["attached_pic", "-movflags", "+faststart"])
+                .arg(&file)
+                .output()
+                .await;
+            if matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                eprintln!("skipping artwork fixture test without FFmpeg");
+                return;
+            }
+            assert!(result.expect("run local FFmpeg").status.success());
+            let bytes = std::fs::read(file).expect("read fixture");
+            assert!(bytes.windows(4).any(|tag| tag == b"covr"));
+            assert!(decode(&bytes).await.is_none());
+        }
     }
 
     #[tokio::test]
