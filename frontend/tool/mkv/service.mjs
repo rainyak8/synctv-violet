@@ -13,7 +13,7 @@ import {movieDemuxer, isMp4, renditions, compatibilityLevel, renditionSize, prob
 const MiB = 1024 * 1024;
 const prefix = '/api/violet-mkv/v1/';
 const playlist = 'application/vnd.apple.mpegurl';
-const signedFile = /^\/api\/playback-providers\/[\w~-]+\/alist\/[\w~-]+\/files\/(violet_mkv|direct)\/0\?sig=[\w.%~-]+&uid=[\w.%~-]+&exp=\d{1,16}$/;
+const signedFile = /^\/api\/playback-providers\/([\w~-]+)\/alist\/[\w~-]+\/files\/(violet_mkv|direct)\/(0)\?sig=[\w.%~-]+&uid=[\w.%~-]+&exp=\d{1,16}$/;
 const original = /^(?:master\.m3u8|external\.m3u8|video\.m3u8|cc-\d{1,8}\.m3u8|v-\d{1,5}\.ts|s-\d{1,8}-\d{1,5}\.vtt)$/;
 const quality = /^(?:adaptive\.m3u8|(?:smooth|hd)(?:\.m3u8|-\d{1,5}\.ts))$/;
 class Failure extends Error {
@@ -28,21 +28,40 @@ function parse(url) {
   const allowHevc=resource.startsWith('hevc-');
   const name=allowHevc?resource.slice(5):resource;
   const source=url.slice(slash);
-  const mode=signedFile.exec(source)?.[1];
+  const [,room,mode,fileIndex]=signedFile.exec(source)??[];
   // Only the additional quality routes can accept a signed direct file.
   // The original alias, subtitle and mux routes remain MKV-only.
   const variant=!allowHevc && quality.test(name);
   requireThat(mode && (variant || (mode==='violet_mkv' && original.test(name))),404,'invalid resource');
-  return {name,source,mode,variant,allowHevc};
+  return {name,source,room,mode,fileIndex,variant,allowHevc};
 }
 
-// Cache only by exact signed resource, size and validator. Deduplicate
-// concurrent work. Every HTTP request passes the authorization probe first.
+// Keep pending work, source bytes, indexes and subtitles private to each
+// signed grant. Only completed encodes may use the provider's render scope.
 export class Cache {
   entries = new Map();
   pending = new Map();
   bytes = 0;
   constructor(cap, ttl) { this.cap = cap; this.ttl = ttl; }
+  peek(key) {
+    const item=this.entries.get(key);
+    if (item && item.until>Date.now()) return item.value;
+  }
+  store(key,value,bytes=value.length) {
+    if (!(bytes>=0 && bytes<=this.cap)) return;
+    const previous=this.entries.get(key);
+    if (previous) {
+      this.entries.delete(key);
+      this.bytes-=previous.bytes;
+    }
+    while (this.bytes+bytes>this.cap || this.entries.size>=512) {
+      const oldest=this.entries.keys().next().value;
+      this.bytes-=this.entries.get(oldest).bytes;
+      this.entries.delete(oldest);
+    }
+    this.entries.set(key,{value,bytes,until:Date.now()+this.ttl});
+    this.bytes+=bytes;
+  }
   async get(key, signal, fill, weight = x=>x.length, touch = false) {
     signal.throwIfAborted();
     const now = Date.now();
@@ -101,16 +120,7 @@ export class Cache {
     try {
       const value=await fill(load.controller.signal);
       load.controller.signal.throwIfAborted();
-      const bytes = weight(value);
-      if (bytes <= this.cap) {
-        while (this.bytes + bytes > this.cap || this.entries.size >= 512) {
-          const oldest = this.entries.keys().next().value;
-          this.bytes -= this.entries.get(oldest).bytes;
-          this.entries.delete(oldest);
-        }
-        this.entries.set(key,{value,bytes,until:Date.now()+this.ttl});
-        this.bytes += bytes;
-      }
+      this.store(key,value,weight(value));
       return value;
     } catch (error) {
       // One range can fail while its siblings still occupy I/O slots.
@@ -168,6 +178,7 @@ const interruptedBody = new Set(['UND_ERR_SOCKET','UND_ERR_BODY_TIMEOUT','ECONNR
 
 async function range(url, start, end, signal, expected, windowed=false) {
   const len = end - start;
+  const probe = !expected && start===0 && end===1;
   requireThat(len > 0 && len <= 48*MiB,422,'unsupported byte window');
   let data, count=0;
   for (let attempt=0;attempt<2;attempt++) {
@@ -181,7 +192,8 @@ async function range(url, start, end, signal, expected, windowed=false) {
     let res;
     try {
       res=await fetch(url,{
-        headers:{Range:`bytes=${first}-${end-1}`, 'Accept-Encoding':'identity'},
+        headers:{Range:`bytes=${first}-${end-1}`, 'Accept-Encoding':'identity',
+          ...(probe && {'X-Violet-Render-Scope':'1'})},
         redirect:'manual',signal
       });
     } catch (error) {
@@ -200,9 +212,10 @@ async function range(url, start, end, signal, expected, windowed=false) {
       // OpenList can supply an unquoted tag together with Last-Modified.
       // A weak or unquoted tag alone must not mask a change to the date.
       const strong = etag && /^"[\x21\x23-\x7e\x80-\xff]+"$/.test(etag);
-      const modified = strong ? null : res.headers.get('last-modified');
+      const date = res.headers.get('last-modified');
+      const modified = strong ? null : date;
       if (expected) requireThat(expected.size===size && expected.etag===etag &&
-        expected.modified===modified,409,'source changed');
+        expected.modified===modified && (!expected.scope || expected.date===date),409,'source changed');
       data??=Buffer.allocUnsafe(len);
       try {
         for await (const chunk of res.body) {
@@ -220,7 +233,14 @@ async function range(url, start, end, signal, expected, windowed=false) {
         continue;
       }
       requireThat(count===len,502,'short range');
-      return {size,etag,modified,data};
+      const group=probe && res.headers.get('x-violet-render-scope');
+      // A header from the trusted provider is only a grouping hint. OpenList
+      // can return a bare content digest. Require a canonical HTTP date too,
+      // and refuse missing, weak, malformed or duplicated validators.
+      const scope=group && /^[a-f0-9]{64}$/.test(group) &&
+        /^("?)(?:[0-9a-f]{32}|[0-9a-f]{64})\1$/i.test(etag) &&
+        date && Date.parse(date)>0 && new Date(date).toUTCString()===date ? group : null;
+      return {size,etag,modified,data,scope,date};
     } finally { if (res.body && !res.body.locked) await res.body.cancel().catch(()=>{}); }
   }
 }
@@ -372,6 +392,7 @@ export function createHandler(origin, report=()=>{}, {
   const chunks=new Cache(64*MiB,300000);
   const results=new Cache(96*MiB,300000);
   const activeSpans=new Cache(0,0);
+  const activeEncodes=new Cache(0,0);
   const io=workers(4);
   const cooldown=new Map();
   const metadata=workers(2,jobMs);
@@ -382,14 +403,15 @@ export function createHandler(origin, report=()=>{}, {
 
   async function serve(req,res) {
     requireThat(req.method==='GET',405,'GET only');
-    const {name,source,mode,variant,allowHevc}=parse(req.url);
+    const {name,source,room,mode,fileIndex,variant,allowHevc}=parse(req.url);
     const url=base.origin+source;
     // A one-byte GET exercises the same access and Range path as all
     // subsequent reads. A stale or revoked URL cannot hit a warm cache.
     const client=new AbortController();
     res.once('close',()=>{ if(!res.writableFinished) client.abort(); });
     const auth=await range(url,0,1,AbortSignal.any([client.signal,AbortSignal.timeout(probeMs)]));
-    const key=createHash('sha256').update(JSON.stringify([source,auth.size,auth.etag,auth.modified])).digest('hex');
+    const identity=[auth.size,auth.etag,auth.scope?auth.date:auth.modified,auth.scope,auth.data[0]];
+    const key=createHash('sha256').update(JSON.stringify([source,...identity])).digest('hex');
     // Align requests with the provider's slice boundaries. Cache each
     // successful part independently, even if its neighbor times out.
     const readParts=async (cuts,signal,background=false,merge=false,parallel=4)=>{
@@ -541,9 +563,23 @@ export function createHandler(origin, report=()=>{}, {
         }));
         return send('text/vtt; charset=utf-8',body);
       }
-      const body=await results.get(key+':'+(rendition?.name??'compat')+':'+n,client.signal,shared=>encode(shared,async signal=>{
+      const grantKey=key+':'+(rendition?.name??'compat')+':'+n;
+      // A provider snapshot version changes per viewer. Only the trusted
+      // scope binds the underlying locator, owner and playback generation.
+      const outputKey=auth.scope ? 'render:'+createHash('sha256').update(JSON.stringify([
+        room,mode,fileIndex,...identity,index.demuxer,index.video,index.audio,index.width,index.height,
+        index.rate,rendition,n,span.start,span.end,
+      ])).digest('hex') : grantKey;
+      // Each grant independently passes the 1-byte check above. Do not join
+      // another viewer's pending signed read. A second viewer waits for the
+      // encoder slot, then reuses only a successfully completed segment.
+      const body=results.peek(outputKey) ?? await activeEncodes.get(grantKey,client.signal,shared=>encode(shared,async signal=>{
+        const hit=results.peek(outputKey);
+        if (hit) return hit;
         const startedAt=Date.now();
         const ts=await convertSegment(rendition?scaledFile:file,index,span,signal,rendition);
+        signal.throwIfAborted();
+        results.store(outputKey,ts);
         report({n,start:span.start,end:span.end,bytes:ts.length,compat:true,rendition:rendition?.name,
           large:!!compatibilityLevel(index),elapsed:Date.now()-startedAt});
         return ts;
