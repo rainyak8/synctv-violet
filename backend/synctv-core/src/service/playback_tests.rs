@@ -434,6 +434,50 @@ fn test_position_update_requires_current_playback_source() {
 }
 
 #[test]
+fn stopped_or_cleared_history_is_not_rewritten_by_the_next_selection() {
+    let mut state = RoomPlaybackState::new(RoomId::expect_positive(10_009));
+    let position = PlaybackService::departing_history_position;
+    assert_eq!(position(&state), None);
+    state.history_cursor_id = Some(41);
+    assert_eq!(position(&state), None);
+    state.playing_playlist_id = Some(PlaylistId::expect_positive(40_001));
+    assert_eq!(position(&state), None, "no dynamic item selected");
+    state.playing_playlist_id = None;
+    state.playing_media_id = Some(MediaId::expect_positive(30_001));
+    state.position = 17.25;
+    assert_eq!(position(&state), Some(17.25));
+    state.history_cursor_id = None;
+    assert_eq!(
+        position(&state),
+        None,
+        "clearing history must survive a switch"
+    );
+}
+
+#[test]
+fn a_real_source_at_zero_writes_its_own_rewind() {
+    let mut state = RoomPlaybackState::new(RoomId::expect_positive(10_010));
+    state.history_cursor_id = Some(42);
+    state.playing_media_id = Some(MediaId::expect_positive(30_002));
+    assert_eq!(
+        PlaybackService::departing_history_position(&state),
+        Some(0.0)
+    );
+    state.playing_media_id = None;
+    state.playing_playlist_id = Some(PlaylistId::expect_positive(40_002));
+    state.target = Some(ProviderTarget::alist("episode.mp4".to_owned()));
+    assert_eq!(
+        PlaybackService::departing_history_position(&state),
+        Some(0.0)
+    );
+    state.position = 48.125;
+    assert_eq!(
+        PlaybackService::departing_history_position(&state),
+        Some(48.125)
+    );
+}
+
+#[test]
 fn test_switch_target_source_shape_matches_progress_schema() {
     assert!(
         validate_switch_target(&SwitchPlaybackTarget {

@@ -886,6 +886,23 @@ impl PlaybackService {
         Ok(PlaybackSourceNames::default())
     }
 
+    fn departing_history_position(previous: &RoomPlaybackState) -> Option<f64> {
+        // Stop saves the departing position before clearing the source.
+        // Its retained cursor then belongs to a different state. Do not
+        // overwrite it with the empty player's zero on the next selection.
+        // A real source paused at zero still records an intentional rewind.
+        previous.history_cursor_id?;
+        matches!(
+            (
+                previous.playing_media_id,
+                previous.playing_playlist_id,
+                &previous.target
+            ),
+            (Some(_), _, None) | (None, Some(_), Some(_))
+        )
+        .then(|| previous.computed_position())
+    }
+
     async fn persist_source_transition(
         &self,
         state: &RoomPlaybackState,
@@ -936,9 +953,11 @@ impl PlaybackService {
         let result = async {
             self.lock_and_recheck_source_creator_in_tx(state, &mut tx)
                 .await?;
-            self.history_repo
-                .save_cursor_position_on_conn(&state.room_id, previous.computed_position(), &mut tx)
-                .await?;
+            if let Some(position) = Self::departing_history_position(previous) {
+                self.history_repo
+                    .save_cursor_position_on_conn(&state.room_id, position, &mut tx)
+                    .await?;
+            }
             let previous_progress_position =
                 previous_progress_position_for_source_transition(previous, state);
             let mut updated = self
