@@ -1,5 +1,6 @@
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/material.dart';
+import 'package:synctv_app/core/presentation/media_title.dart';
 import 'package:synctv_app/src/generated/proto/client.pb.dart' as client;
 import 'package:synctv_app/core/presentation/widgets/app_form_controls.dart';
 
@@ -50,7 +51,9 @@ class PlaybackHistoryList extends StatelessWidget {
             final isCurrent = entry.id == historyCursorId;
             final mediaName = entry.mediaName.trim();
             final playlistName = entry.playlistName.trim();
-            final source = mediaName.isEmpty ? unknownSourceLabel : mediaName;
+            final source = mediaName.isEmpty
+                ? unknownSourceLabel
+                : mediaDisplayTitle(mediaName);
             final sourceDetails =
                 sourceDetailsBuilder?.call(entry).trim() ?? '';
             // Validate before converting or multiplying: Int64 values can overflow.
