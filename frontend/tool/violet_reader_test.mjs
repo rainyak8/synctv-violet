@@ -2172,3 +2172,129 @@ for (const mode of ['same', 'next', 'after', 'both', 'prefix', 'idle', 'head', '
 for (const mode of ['finite', 'finite-cross', 'finite-cached', 'finite-split', 'finite-warm']) {
   test('a finite range alongside a parked consumer can progress ' + mode, t => idleWindow(t, mode));
 }
+
+async function bufferedWindow(t, mode) {
+  const content = Buffer.concat([movie, movie], 136 * block);
+  const start = 42 * block, split = 72 * block;
+  const state = {...video, paused: false, readyState: 4, playbackRate: mode === 'faster' ? 1.5 : 1};
+  const timers = new Map(), failures = [], gate = Promise.withResolvers(), held = Promise.withResolvers();
+  const logout = new AbortController(), cancelled = Promise.withResolvers();
+  let now = 0, epoch = 2e12, cancel;
+  const {open, read, requests} = setup(t, (row, n, signal) => {
+    if (n === 1) {
+      indexResponse(row, 24 * block);
+      row.headers['X-Violet-Index-Range'] = 'bytes 0-' + (24 * block - 1) + '/' + content.length;
+      if (mode === 'weak') row.headers['X-Violet-Index-Validator'] = 'W/"weak"';
+    }
+    if (n === 2) {
+      // Finish one window before the decoder asks for the next 2 MiB.
+      if (mode === 'weak') row.headers.ETag = 'W/"weak"';
+      state.buffered = {length: 2, start: i => i ? 60 : 0,
+        end: i => i ? 160 : mode === 'gap' && now ? 18.5 : mode === 'faster' ? 40 : 36};
+    }
+    if (n === 3) {
+      if (mode === 'revoked') row.status = 403;
+      if (mode === 'busy') row.status = 429;
+      if (mode === 'modified') row.headers['Last-Modified'] = 'Sun, 06 Nov 1994 08:49:37 GMT';
+      if (mode === 'changed') row.headers.ETag = '"other"';
+      if (mode === 'body') row.body = new ReadableStream({start(c) {
+        signal.addEventListener('abort', () => c.error(Error('cancelled')), {once: true});
+      }});
+      signal.addEventListener('abort', () => cancelled.resolve(), {once: true});
+      held.resolve();
+      return Promise.race([gate.promise, untilAborted(signal)]);
+    }
+    if (mode === 'account' && n === 4) row.status = 403;
+  }, {
+    bytes: content, index: true, video: state, clock: {...timings(), now: () => now}, date: {now: () => epoch + now},
+    onStream: (_, stop) => { cancel = stop; },
+    setTimer(fn, ms) {
+      if (ms < 8000 || ms > 16000) return setTimeout(fn, ms);
+      timers.set(fn, ms);
+      return fn;
+    },
+    clearTimer(id) { if (!timers.delete(id)) clearTimeout(id); },
+  });
+  const session = await open(signed, 'mp4', logout.signal, {onFailure: code => failures.push(code)});
+  const result = read(session, 'bytes=' + start + '-');
+  await Promise.race([held.promise, result.then(() => assert.fail(mode))]);
+  const third = requests[2].init;
+  assert.equal(third.headers.Range, 'bytes=' + split + '-' + (content.length - 1), mode);
+  assert.equal(third.headers['X-Violet-Window'], undefined);
+  function tick(ms) {
+    assert.deepEqual([...timers.values()], [ms], mode);
+    const [timer] = timers.keys();
+    timers.delete(timer);
+    now += ms;
+    state.currentTime += ms / 1000 * state.playbackRate;
+    timer();
+  }
+  if (mode === 'short') epoch = 4102444788000;
+  if (mode === 'paused') state.paused = true;
+  if (mode === 'seeking') state.seeking = true;
+  tick(8000);
+  if (!['gap', 'paused', 'seeking', 'short', 'weak'].includes(mode)) {
+    const extra = mode === 'faster' ? 11500 : 16000;
+    assert(!third.signal.aborted, mode);
+    assert.deepEqual([...timers.values()], [extra], mode);
+    assert.equal(requests.length, 3);
+    assert(session.stats().cachedBlocks > 0);
+    if (mode === 'pause-later') state.paused = true;
+    if (mode === 'expired') epoch = 4102444800000;
+    if (mode === 'account') {
+      const other = signed.replace('viewer', 'guest').replace('a%2Fb', 'renewed');
+      const denied = [];
+      assert.equal(await open(other, 'mp4', undefined, {onFailure: x => denied.push(x)}), null);
+      assert.deepEqual(denied, ['denied']);
+      assert.equal(requests[3].url, other);
+      assert(!third.signal.aborted);
+    }
+    if (mode === 'seek-later') {
+      state.seeking = true;
+      cancel();
+      assert.equal((await result).end, 'cancel');
+      await cancelled.promise;
+      gate.resolve();
+      assert.deepEqual((await read(session, 'bytes=' + 120 * block + '-')).body, content.subarray(120 * block));
+      // A reconnect racing the previous stream's removal can still
+      // require a one-byte membership check. Never duplicate the body.
+      const next = 'bytes=' + 120 * block + '-';
+      const ranges = requests.slice(3).map(r => r.init.headers.Range);
+      if (ranges.length === 2) assert.equal(ranges.shift(), next + 120 * block);
+      assert.deepEqual(ranges, [next + (content.length - 1)]);
+      assert.deepEqual(failures, []);
+      assert.equal(timers.size, 0);
+      return;
+    }
+    if (mode === 'logout') logout.abort();
+    else if (mode === 'silent') tick(extra);
+    else {
+      now += 10000;
+      gate.resolve();
+      if (mode === 'body') {
+        await new Promise(resolve => setImmediate(resolve));
+        tick(8000);
+      }
+    }
+  }
+  const response = await result;
+  assert.equal(requests.length, mode === 'account' ? 4 : 3, mode);
+  assert.equal(timers.size, 0, mode);
+  if (['late', 'faster', 'pause-later', 'account'].includes(mode)) {
+    assert.deepEqual(failures, [], mode);
+    assert.equal(response.end, 'end');
+    assert(response.body.equals(content.subarray(start)), mode);
+  } else {
+    assert.equal(response.end, 'error', mode);
+    assert.equal(session.stats().cachedBlocks, 0);
+    const code = {revoked: 'denied', changed: 'invalid-range', modified: 'invalid-range',
+      expired: 'expired', busy: 'busy'}[mode] || 'range-timeout';
+    assert.deepEqual(failures, mode === 'logout' ? [] : [code], mode);
+    assert(response.body.equals(content.subarray(start, split)), mode);
+  }
+}
+
+for (const mode of ['late', 'faster', 'silent', 'body', 'gap', 'paused', 'seeking', 'short',
+  'pause-later', 'seek-later', 'logout', 'revoked', 'expired', 'weak', 'changed', 'modified', 'busy', 'account']) {
+  test('buffered H2 MP4 playback keeps at most one pending full range ' + mode, t => bufferedWindow(t, mode));
+}

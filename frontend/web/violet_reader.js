@@ -403,6 +403,20 @@
           const v = this.video;
           const stalled = !v.paused && !v.ended &&
             !v.error && v.readyState > 0 && v.readyState < 3;
+          // A large bounded H2 read can be waiting for the proxy to
+          // assemble the whole range while native playback is healthy.
+          // Keep that same GET once, for less than the contiguous runway.
+          // No retry or change to the response body timeout.
+          if (waitingFor === 'buffered' && !job.headers && !job.abort.signal.aborted &&
+              this.jobs.size === 1 && this.streams.size === 1 && this.streams.has(consumer) &&
+              consumer.index === first && !v.paused && !v.seeking && !v.error && !v.ended &&
+              v.readyState >= 3 && v.playbackRate > 0) {
+            const extra = Math.min(16000, Math.floor(1000 * this.runway() / v.playbackRate) - 500);
+            if (extra >= 1000 && this.expiry > Date.now() + extra) {
+              deadline(extra);
+              return;
+            }
+          }
           if (((waitingFor === 'successor' && stalled) || (waitingFor === 'seek' && v.seeking)) &&
               !job.headers && !job.abort.signal.aborted && this.expiry > Date.now() + ms &&
               [...this.streams].some(s => s.index === first)) {
@@ -437,6 +451,11 @@
       let count = 0, record = BLOCK;
       const canRescue = this.proxyStream && !this.h2 && continuous && first > 0 && !this.retried &&
         this.jobs.size === 1 && this.video.duration > 0;
+      const consumer = options.window && this.proxyStream && this.h2 && limit - first > 32 &&
+        this.revision?.etag && !/^W\//i.test(this.revision.etag) && this.windowWait != null &&
+        this.metrics.indexBytes > 0 && this.metrics.delivered > this.metrics.indexBytes &&
+        this.jobs.size === 1 && this.streams.size === 1 && !this.video.paused && !this.video.seeking
+        ? this.streams.values().next().value : null;
       try {
         if (options.seek) {
           job.target = this.video.currentTime;
@@ -468,7 +487,8 @@
           limit - first <= 32;
         const canWait = windowed && first > 0 && this.metrics.indexBytes > 0;
         if (options.window) job.pending = () => deadline(8000, canWait && 'successor');
-        deadline(probe ? probeMs : canRescue || rescue ? 4000 : 8000, canWait && 'seek');
+        const waitFor = canWait ? 'seek' : consumer?.index === first && 'buffered';
+        deadline(probe ? probeMs : canRescue || rescue ? 4000 : 8000, waitFor);
         input = await this.request(first * BLOCK, limit * BLOCK, job.abort.signal,
           continuous || job.prefix, indexJob, windowed);
         job.headers = true;
