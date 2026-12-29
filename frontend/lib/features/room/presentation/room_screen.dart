@@ -2378,6 +2378,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
     bool forceSeek = false,
     bool alignOnOpen = false,
     bool finishPlayingSeek = false,
+    bool recoveredRoomClock = false,
     Duration? stalledLead,
     bool newRoomCommand = false,
     bool startingOrChangingSpeed = false,
@@ -2446,11 +2447,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
           status.isPlaying &&
           status.entry?.live == false &&
           isMkvPlaybackUrl(status.entry?.url ?? '') &&
-          !_playbackModeConfig.freeModeEnabled &&
-          _playbackModeConfig.autoSeekDriftThresholdSeconds ==
-              PlaybackModeConfig.defaults.autoSeekDriftThresholdSeconds &&
-          _playbackModeConfig.manualSeekDriftThresholdSeconds ==
-              PlaybackModeConfig.defaults.manualSeekDriftThresholdSeconds &&
+          _playbackModeConfig.usesDefaultSync &&
           !controller.nativeFullscreenInteractionPending;
       if (rateEligible && forceSeek) {
         // A web controller's last 100 ms poll can itself exceed the manual
@@ -2553,6 +2550,18 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
           _seekAlignment.observeAutomaticSeek(
             position: controller.value.position,
             target: target,
+            status: status,
+            config: _playbackModeConfig,
+          );
+        } else if (kIsWeb &&
+            recoveredRoomClock &&
+            _playbackModeConfig.usesDefaultSync &&
+            !controller.nativeFullscreenInteractionPending &&
+            target > controller.value.position) {
+          // A frozen tab can reconnect from a locally paused frame. Recheck
+          // this forward seek once in the buffer. Keep ordinary retries if
+          // the available buffer is too short to ever cover both positions.
+          _seekAlignment.observeOpening(
             status: status,
             config: _playbackModeConfig,
           );
@@ -3841,6 +3850,7 @@ class _RoomScreenBase extends State<RoomScreen> with WidgetsBindingObserver {
         _performSync(
           status,
           forceSeek: forceSeek || sourceChanged || roomSeek,
+          recoveredRoomClock: recoveredRoomClock && !sourceChanged,
           startingOrChangingSpeed:
               startingOrChangingSpeed &&
               !forceSeek &&

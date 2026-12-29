@@ -42,6 +42,12 @@ class PlaybackModeConfig {
     'freeModeEnabled': freeModeEnabled,
   };
 
+  bool get usesDefaultSync =>
+      !freeModeEnabled &&
+      autoSeekDriftThresholdSeconds == defaults.autoSeekDriftThresholdSeconds &&
+      manualSeekDriftThresholdSeconds ==
+          defaults.manualSeekDriftThresholdSeconds;
+
   /// A confirmed stall leaves a persistent gap, even when the normal drift
   /// tolerance masks it. Use the tighter alignment tolerance once playback
   /// has resumed into a continuous buffer. Keep custom correction settings.

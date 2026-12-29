@@ -394,6 +394,31 @@ void main() {
       },
     );
 
+    test('a forward seek from a suspended player can finish once', () async {
+      const defaults = PlaybackModeConfig.defaults;
+      expect(defaults.usesDefaultSync, isTrue);
+      for (final mode in [
+        defaults.copyWith(freeModeEnabled: true),
+        defaults.copyWith(autoSeekDriftThresholdSeconds: 1.3),
+        defaults.copyWith(manualSeekDriftThresholdSeconds: .3),
+      ]) {
+        expect(mode.usesDefaultSync, isFalse);
+      }
+      final player = _FakeSyncPlayer(
+        position: const Duration(seconds: 4),
+        isPlaying: false,
+      );
+      final pausedAt = player.position;
+      await run(player, after);
+      expect(player.ops, ['seek:10000', 'play']);
+      expect(player.position, greaterThan(pausedAt));
+      alignment.observeOpening(status: after, config: defaults);
+      expect(take(ranges: []), isFalse);
+      expect(alignment.protectAutomatic(const Duration(seconds: 2)), isFalse);
+      expect(take(), isTrue);
+      expect(take(), isFalse);
+    });
+
     test('one buffered finish after joining a moving room', () async {
       alignment.cancel();
       alignment.observeOpening(status: after, config: config);
