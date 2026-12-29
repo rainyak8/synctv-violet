@@ -3,6 +3,17 @@
 pub(super) const MAX_OUTPUT: usize = 8 * 1024 * 1024;
 const MAX_FRAMES: usize = 10;
 
+/// For long videos, skip likely opening titles until the viewer has seen
+/// enough to anchor on their position. Stay clear of the final credits.
+/// Return None for clips so the original short-video fallback still applies.
+pub(super) fn scene_time(duration: f64, played: f64, preroll: f64) -> Option<f64> {
+    if !duration.is_finite() || duration < 180.0 || !played.is_finite() || played < 0.0 {
+        return None;
+    }
+    let earliest = (duration * 0.1).min(600.0);
+    Some((played - preroll).clamp(earliest, duration * 0.9))
+}
+
 pub(super) struct Scene<'a> {
     pub width: usize,
     pub height: usize,
@@ -119,6 +130,22 @@ fn quality(luma: &[u8], width: usize, height: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_time_respects_credits_progress_and_short_clips() {
+        assert_eq!(scene_time(1440.0, 0.0, 2.5), Some(144.0));
+        assert_eq!(scene_time(3600.0, 52.0, 1.0), Some(360.0));
+        assert_eq!(scene_time(3600.0, 151.0, 1.0), Some(360.0));
+        assert_eq!(scene_time(3600.0, 361.0, 1.0), Some(360.0));
+        assert_eq!(scene_time(3600.0, 362.0, 1.0), Some(361.0));
+        assert_eq!(scene_time(86400.0, 52.0, 1.0), Some(600.0));
+        assert_eq!(scene_time(7200.0, 4545.0, 1.0), Some(4544.0));
+        assert_eq!(scene_time(1440.0, 1439.0, 2.5), Some(1296.0));
+        assert_eq!(scene_time(30.0, 12.0, 2.5), None);
+        assert_eq!(scene_time(f64::INFINITY, 12.0, 2.5), None);
+        assert_eq!(scene_time(300.0, f64::NAN, 1.0), None);
+        assert_eq!(scene_time(300.0, -1.0, 1.0), None);
+    }
 
     fn stream(frames: &[Vec<u8>]) -> Vec<u8> {
         let mut result = b"YUV4MPEG2 W64 H36 F12:1 Ip C420mpeg2\n".to_vec();

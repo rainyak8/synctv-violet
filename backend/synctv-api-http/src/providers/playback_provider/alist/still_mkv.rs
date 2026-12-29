@@ -229,9 +229,14 @@ pub(super) fn cluster_near(
     played_seconds: Option<f64>,
 ) -> Option<(u64, u64)> {
     let h = head(prefix, Some(total))?;
-    let preferred = played_seconds
-        .filter(|s| s.is_finite() && *s >= 3.0)
-        .map(|seconds| ((seconds - 2.5) * h.ticks_per_second).min(h.duration / 4.0));
+    let preferred = played_seconds.and_then(|seconds| {
+        super::still_scene::scene_time(h.duration / h.ticks_per_second, seconds, 2.5)
+            .map(|s| s * h.ticks_per_second)
+            .or_else(|| {
+                (seconds.is_finite() && seconds >= 3.0)
+                    .then(|| ((seconds - 2.5) * h.ticks_per_second).min(h.duration / 4.0))
+            })
+    });
     let target = preferred.unwrap_or(h.duration / 4.0);
     if table.len() > MIB || h.index.checked_add(table.len() as u64)? > total {
         return None;

@@ -126,7 +126,7 @@ fn table(data: &[u8], width: usize) -> Option<&[u8]> {
 }
 
 fn sync_sample(entries: &[u8], count: usize, played: Option<usize>) -> Option<usize> {
-    let target = played.map_or(count / 4, |sample| sample.min(count / 4));
+    let target = played.unwrap_or(count / 4);
     let mut previous = 0;
     let mut best = None;
     for entry in table(entries, 4)?.as_chunks::<4>().0 {
@@ -146,7 +146,7 @@ fn sync_sample(entries: &[u8], count: usize, played: Option<usize>) -> Option<us
 // Map progress through the video track's time-to-sample table. This is
 // only a choice among validated random access samples, never a byte offset.
 fn played_sample(mdia: &[u8], stbl: &[u8], seconds: f64) -> Option<usize> {
-    if !seconds.is_finite() || seconds < 3.0 {
+    if !seconds.is_finite() || seconds < 0.0 {
         return None;
     }
     let mdhd = child(mdia, b"mdhd")?;
@@ -158,13 +158,30 @@ fn played_sample(mdia: &[u8], stbl: &[u8], seconds: f64) -> Option<usize> {
     if scale == 0 {
         return None;
     }
-    let mut ticks = std::time::Duration::try_from_secs_f64(seconds - 1.0)
+    let runs = table(child(stbl, b"stts")?, 8)?.as_chunks::<8>().0;
+    let duration_ticks = runs.iter().try_fold(0_u64, |total, row| {
+        let n = u64::from(word(row)?);
+        let delta = u64::from(word(&row[4..])?);
+        (n > 0 && delta > 0).then_some(())?;
+        total.checked_add(n * delta)
+    })?;
+    let whole = u32::try_from(duration_ticks / u64::from(scale)).ok()?;
+    let remainder = u32::try_from(duration_ticks % u64::from(scale)).ok()?;
+    let length = f64::from(whole) + f64::from(remainder) / f64::from(scale);
+    let target = super::still_scene::scene_time(length, seconds, 1.0).or_else(|| {
+        (seconds >= 3.0 && seconds - 1.0 < length).then_some((seconds - 1.0).min(length / 4.0))
+    })?;
+    sample_at_time(runs, scale, target)
+}
+
+fn sample_at_time(runs: &[[u8; 8]], scale: u32, target: f64) -> Option<usize> {
+    let mut ticks = std::time::Duration::try_from_secs_f64(target)
         .ok()?
         .as_nanos()
         .checked_mul(u128::from(scale))?
         / 1_000_000_000;
     let mut sample = 0usize;
-    for run in table(child(stbl, b"stts")?, 8)?.as_chunks::<8>().0 {
+    for run in runs {
         let n = word(run)?;
         let delta = word(&run[4..])?;
         if n == 0 || delta == 0 {
@@ -475,13 +492,46 @@ mod tests {
     }
 
     #[test]
+    fn indexes_the_episode_not_only_the_opening() {
+        let mut mdhd = [0_u8; 16];
+        mdhd[12..].copy_from_slice(&1_000u32.to_be_bytes());
+        let media = atom(b"mdhd", &mdhd);
+        let timings = [0, 1, 90_000, 40].map(u32::to_be_bytes).concat();
+        let stbl = atom(b"stts", &timings);
+        assert_eq!(played_sample(&media, &stbl, 0.0), Some(9000));
+        assert_eq!(played_sample(&media, &stbl, 15.0), Some(9000));
+        assert_eq!(played_sample(&media, &stbl, 2401.0), Some(60000));
+        assert_eq!(played_sample(&media, &stbl, 3600.0), Some(81000));
+        let sync = [0, 4, 1, 3741, 59991, 81001].map(u32::to_be_bytes).concat();
+        assert_eq!(sync_sample(&sync, 90_000, Some(60000)), Some(59990));
+    }
+
+    #[test]
+    fn short_clips_keep_the_time_based_quarter_limit() {
+        let mut mdhd = [0_u8; 16];
+        mdhd[12..].copy_from_slice(&1_000u32.to_be_bytes());
+        let media = atom(b"mdhd", &mdhd);
+        let timings = [0, 2, 200, 50, 440, 250].map(u32::to_be_bytes).concat();
+        let stbl = atom(b"stts", &timings);
+        // 120 s, quarter at 30 s, per-run durations change at 10 s.
+        assert_eq!(played_sample(&media, &stbl, 100.0), Some(280));
+        assert_eq!(played_sample(&media, &stbl, 12.0), Some(204));
+        assert_eq!(played_sample(&media, &stbl, 200.0), None);
+        let invalid = [0, 1, 200, 0].map(u32::to_be_bytes).concat();
+        assert_eq!(played_sample(&media, &atom(b"stts", &invalid), 5.0), None);
+    }
+
+    #[test]
     fn prefers_a_watched_sync_sample_with_variable_frame_times() {
         let mut mdhd = [0_u8; 16];
         mdhd[12..].copy_from_slice(&1_000u32.to_be_bytes());
         let media = atom(b"mdhd", &mdhd);
         let timings = [0, 2, 80, 25, 30, 100].map(u32::to_be_bytes).concat();
         let stbl = atom(b"stts", &timings);
-        assert_eq!(played_sample(&media, &stbl, 3.5), Some(85));
+        let runs = table(&timings, 8).expect("timing table").as_chunks::<8>().0;
+        assert_eq!(sample_at_time(runs, 1000, 2.5), Some(85));
+        assert_eq!(sample_at_time(runs, 1000, 5.0), None);
+        assert_eq!(played_sample(&media, &stbl, 3.5), Some(50));
         assert_eq!(played_sample(&media, &stbl, f64::NAN), None);
         assert_eq!(played_sample(&media, &stbl, 2.0), None);
         assert_eq!(played_sample(&media, &stbl, 120.0), None);
