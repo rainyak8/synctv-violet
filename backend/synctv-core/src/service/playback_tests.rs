@@ -982,6 +982,134 @@ async fn unavailable_creator_reset_does_not_overwrite_a_newer_source() {
     assert!(current.is_playing);
 }
 
+#[tokio::test]
+#[ignore = "Requires Docker"]
+async fn auto_advance_consumes_only_the_playback_version_that_was_due() {
+    use crate::models::{DirectUrlMediaSourceConfig, FromProviderParams, Media, MediaSourceConfig};
+
+    let (_container, pool) = synctv_core_testing::create_test_pool().await;
+    let owner = ok(
+        crate::repository::UserRepository::new(pool.clone())
+            .create(&make_user("auto_advance_version_owner"))
+            .await,
+        "owner should be created",
+    );
+    let rooms = ok(
+        crate::service::RoomService::new_for_tests(pool.clone(), make_user_service(&pool)),
+        "room service should build",
+    );
+    let room = ok(
+        rooms
+            .create_room(
+                "Auto Advance Version".to_string(),
+                String::new(),
+                owner.id,
+                None,
+                None,
+            )
+            .await,
+        "room should be created",
+    );
+    let media = MediaRepository::new(pool);
+    let mut episodes = Vec::new();
+    for index in 0..3 {
+        let episode = Media::from_provider_with_params(FromProviderParams {
+            playlist_id: None,
+            room_id: room.id,
+            creator_id: Some(owner.id),
+            name: format!("Episode {index}"),
+            description: String::new(),
+            source_provider: SourceProvider::DirectUrl,
+            source_config: MediaSourceConfig::DirectUrl(DirectUrlMediaSourceConfig::single(
+                format!("https://example.com/{index}.mp4"),
+                std::collections::HashMap::new(),
+            )),
+            provider_instance_name: None,
+            position: f64::from(index),
+        });
+        episodes.push(ok(media.create(&episode).await, "episode should be created").id);
+    }
+    let playback = rooms.playback_service();
+    let settings = RoomSettings::default();
+    let first = ok(
+        playback
+            .switch(room.id, owner.id, Some(episodes[0]), None, None)
+            .await,
+        "first episode should start",
+    );
+    let identity = some(
+        ok(
+            PlaybackSourceIdentity::from_state(&first),
+            "source identity",
+        ),
+        "first episode should have an identity",
+    );
+    ok(
+        playback
+            .source_metadata_repo
+            .upsert_provider_source_metadata(
+                &identity,
+                PlaybackKind::Regular,
+                Some(60.0),
+                None,
+                None,
+            )
+            .await,
+        "first episode duration should be available",
+    );
+    let due = ok(
+        playback.update_state(room.id, |s| s.position = 59.5).await,
+        "the first episode should be due",
+    );
+    let paused = ok(
+        playback
+            .update_state(room.id, |s| s.is_playing = false)
+            .await,
+        "pause before the due observer re-reads the room",
+    );
+    let stale = ok(
+        playback
+            .auto_advance_state_if_due(&due, &settings, None)
+            .await,
+        "the stale observation should be harmless",
+    );
+    assert!(stale.is_none());
+    assert_eq!(
+        ok(playback.get_state(&room.id).await, "paused room"),
+        paused
+    );
+
+    // Both observers saw the same due version. The second decision must
+    // not consume episode 2 even when it reads the room after the commit.
+    let resumed = ok(
+        playback
+            .update_state(room.id, |s| s.is_playing = true)
+            .await,
+        "resume the first episode",
+    );
+    let second = some(
+        ok(
+            playback
+                .auto_advance_state_if_due(&resumed, &settings, None)
+                .await,
+            "the current observation should advance",
+        ),
+        "second episode should start",
+    );
+    assert_eq!(second.playing_media_id, Some(episodes[1]));
+    let duplicate = ok(
+        playback
+            .auto_advance_state_if_due(&resumed, &settings, None)
+            .await,
+        "the duplicate observation should be harmless",
+    );
+    assert!(duplicate.is_none());
+    assert_eq!(
+        ok(playback.get_state(&room.id).await, "current room"),
+        second
+    );
+}
+
 /// Tests for optimistic lock retry mechanism
 mod optimistic_retry_tests {
     use super::*;

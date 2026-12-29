@@ -1570,7 +1570,7 @@ impl PlaybackService {
             room_id,
             settings,
             None,
-            true,
+            None,
             PlaybackChangeReason::AutoAdvance,
             None,
         )
@@ -1595,7 +1595,7 @@ impl PlaybackService {
             room_id,
             settings,
             Some(user_id),
-            false,
+            None,
             PlaybackChangeReason::Next,
             outbox_event_factory,
         )
@@ -1607,14 +1607,14 @@ impl PlaybackService {
         room_id: &RoomId,
         settings: &RoomSettings,
         actor_user_id: Option<UserId>,
-        require_auto_play_enabled: bool,
+        due_version: Option<i64>,
         reason: PlaybackChangeReason,
         outbox_event_factory: Option<RealtimeOutboxPlaybackStateEventFactory>,
     ) -> Result<Option<RoomPlaybackState>> {
         let enabled = settings.auto_play.value.enabled;
         let mode = settings.auto_play.value.mode;
 
-        if require_auto_play_enabled && !enabled {
+        if reason == PlaybackChangeReason::AutoAdvance && !enabled {
             return Ok(None);
         }
 
@@ -1630,6 +1630,12 @@ impl PlaybackService {
                     Some(s) => s,
                     None => self.playback_repo.create_or_get(room_id).await?,
                 };
+
+                // The end-of-media decision belongs to one snapshot. A seek,
+                // pause or another observer's advance also supersedes a retry.
+                if due_version.is_some_and(|version| state.version != version) {
+                    return Ok(None);
+                }
 
                 let history_cursor_entry = self.history_repo.cursor_entry(room_id).await?;
                 if let Some(cursor_entry) = &history_cursor_entry
@@ -2171,7 +2177,7 @@ impl PlaybackService {
                 &state.room_id,
                 settings,
                 None,
-                true,
+                Some(state.version),
                 PlaybackChangeReason::AutoAdvance,
                 outbox_event_factory,
             )
