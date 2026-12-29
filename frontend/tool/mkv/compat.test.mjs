@@ -8,8 +8,9 @@ import {createServer} from 'node:http';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
-import {readIndex} from './index.mjs';
-import {createHandler} from './service.mjs';
+import {readIndex, packetWindow} from './index.mjs';
+import {createHandler, compactSpan, plan} from './service.mjs';
+import {mux} from './mux.mjs';
 import {movieDemuxer,compatibilityLevel} from './fallback.mjs';
 
 const enabled=process.env.MKV_COMPAT_TEST==='1' || !!process.env.MKV_FIXTURE;
@@ -256,6 +257,24 @@ test('HEVC opt-in copies open GOPs, including leading frames, on an independent 
   const pictures=parts.map(ts=>ff(['-xerror','-f','mpegts','-i','pipe:0',
     '-map','0:v:0','-c:v','copy','-f','hevc','pipe:1'],ts));
   assert.equal(digest(Buffer.concat(pictures),'hevc'),digest(data,'matroska'));
+  // Exercise compact pre-roll with a real open GOP without generating
+  // a 50 MiB file in every test run. The first two intervals each span
+  // four seconds and the tail of an open GOP includes leading pictures.
+  const ix=plan(await readIndex((a,b)=>data.subarray(a,b),data.length,{allowHevc:true}));
+  assert.equal(ix.segments.length,3);
+  const compact=[];
+  for (const [n,span] of ix.segments.entries()) {
+    const from=ix.cues[n].offset, to=ix.cues[n+1]?.offset??ix.end;
+    assert(to>from);
+    const bytes=await compactSpan({...span,core:{from,to}},ix,cuts=>data.subarray(cuts[0],cuts.at(-1)));
+    const w=packetWindow(bytes,ix,span.start,span.end,span.preStart);
+    const ts=await mux(ix.header,w.data,ix.origin,span.start,span.end,AbortSignal.timeout(15000),w.skip);
+    const picture=ff(['-xerror','-f','mpegts','-i','pipe:0',
+      '-map','0:v:0','-c:v','copy','-f','hevc','pipe:1'],ts);
+    assert.deepEqual(picture,pictures[n]);
+    compact.push(picture);
+  }
+  assert.equal(digest(Buffer.concat(compact),'hevc'),digest(data,'matroska'));
   const codec=bytes=>execFileSync('ffprobe',['-v','error','-f','mpegts','-i','pipe:0',
     '-select_streams','v:0','-show_entries','stream=codec_name','-of','csv=p=0'],
     {input:bytes,windowsHide:true}).toString().trim().split(/\s+/)[0];

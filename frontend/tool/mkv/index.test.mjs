@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import {open} from 'node:fs/promises';
 import test from 'node:test';
-import {mediaWindow, readIndex, subtitleCues} from './index.mjs';
+import {mediaWindow, readIndex, subtitleCues, adjacentPackets, packetWindow} from './index.mjs';
+import {plan, compactSpan} from './service.mjs';
 
 // Tiny in-memory elements also cover cases a regular FFmpeg mux does not
 // emit, such as two video cues at different timestamps in one cluster.
@@ -63,6 +64,120 @@ function mkv({codec='A_EAC3',offset=0,profile=100,other=[],flags=[],prefix=Buffe
   return Buffer.concat([header,el('18538067',prefix,info,tracks,index,cluster)]);
 }
 const parse = b => readIndex((a,z) => b.subarray(a,z),b.length);
+
+const MiB=1<<20;
+const hevcIndex={
+  hevc:true,scale:0.001,duration:30,video:1,audio:2,audioDelay:0,audioPreRoll:0.2,
+  subtitles:[{track:3,codec:'S_TEXT/UTF8'}],subtitleOffsets:[],
+  cues:[{time:0,offset:0},{time:10,offset:18*MiB},{time:20,offset:44*MiB}],end:69*MiB,
+};
+
+test('large HEVC neighbors can be separated without raising a single GOP limit',()=>{
+  const {segments}=plan(hevcIndex);
+  assert.deepEqual(segments.map(s=>s.core),[
+    {from:0,to:18*MiB},{from:18*MiB,to:44*MiB},{from:44*MiB,to:69*MiB},
+  ]);
+  for(const change of [
+    {hevc:false},{end:76*MiB+1},{cues:[{time:0,offset:0},{time:21,offset:18*MiB}]},
+  ]) assert.throws(()=>plan({...hevcIndex,...change}),e=>e.status===422);
+  assert.equal(plan({...hevcIndex,duration:10,cues:[hevcIndex.cues[0]],end:48*MiB}).segments[0].core,undefined);
+  assert.throws(()=>plan({...hevcIndex,duration:10,cues:[hevcIndex.cues[0]],end:48*MiB+1}),e=>e.status===422);
+});
+
+const group=(ms,...packets)=>el('1f43b675',el('e7',n(ms)),...packets);
+const sample=(...args)=>el('a3',block(...args));
+const caption=(ms,duration,text)=>el('a0',el('a1',block(3,ms,text)),el('9b',n(duration)));
+const previous=group(0,sample(1,0,'IDR',true),sample(1,4000,'early picture'),
+  sample(1,9950,'last picture'),sample(2,9900,'audio warmup'),caption(9800,750,'across start'));
+const current=group(10000,sample(1,0,'CRA',true),sample(1,-41,'leading'),
+  sample(2,0,'AAC'),caption(5000,250,'current text'));
+const following=group(20000,sample(1,-40,'last B'),sample(1,0,'next CRA',true),
+  sample(2,80,'trailing audio'),sample(2,120,'future audio'),
+  caption(-400,600,'across end'),sample(1,450,'later picture'));
+
+test('compact HEVC preserves leading pictures, trailing audio and crossing subtitles',()=>{
+  const span=plan(hevcIndex).segments[1];
+  const before=adjacentPackets(previous,hevcIndex,span,{before:true});
+  const after=adjacentPackets(following,hevcIndex,span);
+  const parts=[before,current,after];
+  const w=packetWindow(parts,hevcIndex,span.start,span.end,span.preStart);
+  assert.equal(w.skip,2);
+  assert.equal(w.earliest,9.959);
+  for(const text of ['IDR','last picture','audio warmup','CRA','leading','AAC','last B','trailing audio']) {
+    assert(w.data.includes(text),text);
+  }
+  for(const text of ['early picture','next CRA','later picture','future audio']) assert(!w.data.includes(text),text);
+  assert.deepEqual(subtitleCues(parts,hevcIndex,3).map(c=>c.text),['across start','current text','across end']);
+});
+
+test('a prefix ending in a partial element only contributes complete Matroska blocks',()=>{
+  const span=plan(hevcIndex).segments[1];
+  const edge=following.indexOf('future audio')+'future audio'.length;
+  const finished=following.indexOf('across end')+'across end'.length;
+  for(let n=12;n<=following.length;n++){
+    const buffer=following.subarray(0,n);
+    const out=adjacentPackets(buffer,hevcIndex,span,{prefix:true});
+    if (n<edge) {assert.equal(out,null);continue;}
+    assert(out.includes('last B'));
+    assert(out.includes('trailing audio'));
+    assert(!out.includes('future audio'));
+    assert(!out.includes('next CRA'));
+    const cues=subtitleCues(out,hevcIndex,3);
+    if(n<finished)assert.equal(cues.length,0);
+    for(const c of cues)assert.equal(c.text,'across end');
+  }
+  assert.throws(()=>adjacentPackets(following.subarray(0,edge),hevcIndex,span));
+});
+
+test('large HEVC reads finish delayed interleave, honor grants and check the exact core',async()=>{
+  // Model a three-GOP window with a tiny central GOP. The neighboring
+  // buffers are compact fixture records; their byte cuts are checked below.
+  const to=previous.length+current.length;
+  const span={...plan(hevcIndex).segments[1],lo:0,hi:3*MiB,
+    core:{from:previous.length,to},cuts:[0,previous.length,to,3*MiB]};
+  for (const mode of ['ready','partial','lateText','noTextIndex','denied','short']) {
+    const ix={...hevcIndex,subtitleOffsets:mode==='noTextIndex'?[]:
+      [{time:19.6,offset:mode==='lateText'?to:0}]};
+    const calls=[];
+    const read=async cuts=>{
+      calls.push(cuts);
+      if (cuts[0]===0)return previous;
+      if (cuts[0]===previous.length)return mode==='short'?current.subarray(1):current;
+      assert.equal(cuts[0],to);
+      if(mode==='denied')throw Object.assign(Error('denied'),{status:403});
+      if(mode==='partial'&&cuts[1]===2*MiB)return following.subarray(0,following.indexOf('trailing audio'));
+      return following;
+    };
+    const out=compactSpan(span,ix,read);
+    if(mode==='denied'||mode==='short') {
+      await assert.rejects(out,e=>e.status===(mode==='denied'?403:502));
+      if(mode==='denied')assert.equal(calls.length,2);
+      continue;
+    }
+    const parts=await out;
+    assert.deepEqual(subtitleCues(parts,ix,3).map(c=>c.text),['across start','current text','across end']);
+    assert.deepEqual(calls.filter(c=>c[0]===to).map(c=>c[1]),
+      mode==='partial'?[2*MiB,3*MiB]:[mode==='ready'?2*MiB:3*MiB]);
+  }
+});
+
+test('oversized overlap stops before allocating the central GOP or invoking FFmpeg',async()=>{
+  const fixture=plan({...hevcIndex,cues:[
+    {time:0,offset:0},{time:10,offset:18*MiB},{time:20,offset:50*MiB},
+  ]});
+  const span=fixture.segments[1],reads=[];
+  // Simulate unusually large keyframes and interleaved tail pictures.
+  // The high end of the core plus both neighbors must still fit 48 MiB.
+  const large=group(0,sample(1,0,Buffer.alloc(8*MiB),true));
+  const tail=group(20000,sample(1,-1,Buffer.alloc(8*MiB)));
+  await assert.rejects(compactSpan(span,fixture,async cuts=>{
+    reads.push(cuts[0]);
+    if (cuts[0]===span.lo)return large;
+    if (cuts[0]===span.core.to)return tail;
+    assert.fail('unexpected core read');
+  }),e=>e.status===422);
+  assert.deepEqual(reads,[span.lo,span.core.to]);
+});
 
 test('sorts video-only CuePoints and retains a shared Cluster offset', async () => {
   const b = mkv(), i = await parse(b);

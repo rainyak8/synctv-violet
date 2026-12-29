@@ -30,9 +30,19 @@ function tag(b, pos = 0) {
   return {id, size, start};
 }
 
-function* children(b, max = 200000) {
+function* children(b, max = 200000, prefix = false) {
   for (let pos = 0; pos < b.length;) {
+    // A look-ahead may stop inside an element header or its payload.
+    // Only open the final partial Cluster. Never yield a partial Block.
+    if (prefix && b.length-pos < 12) {
+      const idBytes=Math.clz32(b[pos])-23;
+      if (pos+idBytes>=b.length || pos+idBytes+Math.clz32(b[pos+idBytes])-23>b.length) return;
+    }
     const {id, size, start} = tag(b, pos);
+    if (prefix && size !== null && size > b.length-start) {
+      if (id === CLUSTER && --max >= 0) yield [id, b.subarray(start)];
+      return;
+    }
     need(--max >= 0 && size !== null && size <= b.length-start);
     const raw = b.subarray(pos,start+size);
     pos = start + size;
@@ -312,9 +322,9 @@ export async function readIndex(read, size, {allowHevc=false}={}) {
 // A BlockGroup is independently decodable when it has no ReferenceBlock.
 // SimpleBlock carries a separate keyframe bit. PTS can move backwards in
 // decode order. Do not stop parsing when an earlier packet crosses end.
-function* blocks(cluster, scale) {
+function* blocks(cluster, scale, prefix = false) {
   let timestamp;
-  for (const [id, payload, raw] of children(cluster, 32768)) {
+  for (const [id, payload, raw] of children(cluster, 32768, prefix)) {
     if (id === 0xe7) {
       need(!timestamp);
       timestamp = {value: uint(payload), raw};
@@ -362,12 +372,60 @@ export async function earlierText(index, span, track, read) {
   return parts;
 }
 
-function* clusters(buffer) {
+function* clusters(buffer, prefix = false) {
+  if (Array.isArray(buffer)) {
+    for (const part of buffer) yield* clusters(part);
+    return;
+  }
   need(Buffer.isBuffer(buffer) && buffer.length <= (128<<20), 'oversized Matroska window');
   need(buffer.length >= 5 && buffer.readUInt32BE(0) === CLUSTER, 'expected Cluster at range start');
-  for (const [id, data] of children(buffer, 512)) {
+  for (const [id, data] of children(buffer, 512, prefix)) {
     if (id === CLUSTER) yield data;
   }
+}
+
+// A long 4K GOP can fit comfortably while three consecutive GOPs do
+// not. Rebuild only the adjacent Clusters, leaving the target untouched.
+// The first keyframe lets the demuxer accept the tail of the preceding
+// GOP. Its last pictures restore DTS for the next CRA and leading frames.
+export function adjacentPackets(buffer, index, span, {before=false, prefix=false}={}) {
+  const text = new Set(index.subtitles.map(s => s.track));
+  const out = [];
+  let bytes = 0, videoDone = false, audioDone = false;
+  for (const cluster of clusters(buffer,prefix)) {
+    const parts = [];
+    let length = 0;
+    for (const b of blocks(cluster,index.scale,prefix)) {
+      if (b.track === index.video) {
+        if (before) {
+          if (!b.key && b.time < span.start-2) continue;
+        } else {
+          // The next indexed Cluster can begin with the end of this GOP.
+          if (b.key && b.time >= span.end-0.0005) videoDone = true;
+          if (videoDone) continue;
+        }
+      } else if (b.track === index.audio) {
+        const time = b.time-index.audioDelay;
+        if (time < span.start-Math.max(1,index.audioPreRoll)) continue;
+        if (time >= span.end+0.10) { audioDone = true; continue; }
+      } else if (!text.has(b.track) || b.time+b.duration <= span.start || b.time >= span.end) continue;
+      if (!parts.length) { parts.push(b.timestamp); length += b.timestamp.length; }
+      parts.push(b.raw);
+      length += b.raw.length;
+      need(bytes+length+8 <= (16<<20) && parts.length<=32769, 'oversized GOP overlap');
+    }
+    if (parts.length) {
+      const header = Buffer.alloc(8);
+      header.writeUInt32BE(CLUSTER);
+      header.writeUInt32BE(0x10000000+length,4);
+      out.push(header,...parts);
+      bytes += length+8;
+    }
+  }
+  // Complete the aligned read if interleaving or a large IDR delayed
+  // either boundary. Do not substitute silence for missing look-ahead.
+  if (prefix && !(videoDone && audioDone)) return null;
+  return Buffer.concat(out,bytes);
 }
 
 // Return just the selected Clusters. The caller prepends index.header.

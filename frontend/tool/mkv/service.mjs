@@ -6,7 +6,7 @@ import {createHash} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {gzipSync} from 'node:zlib';
-import {readIndex, packetWindow, subtitleCues, earlierText} from './index.mjs';
+import {readIndex, packetWindow, subtitleCues, earlierText, adjacentPackets} from './index.mjs';
 import {mux, subtitleAnchor} from './mux.mjs';
 import {movieDemuxer, isMp4, renditions, compatibilityLevel, renditionSize, probeMovie, convertSegment} from './fallback.mjs';
 
@@ -225,7 +225,7 @@ async function range(url, start, end, signal, expected, windowed=false) {
   }
 }
 
-function plan(index) {
+export function plan(index) {
   const {cues,duration} = index;
   const origin = cues[0].time;
   requireThat(origin<=0.25,422,'unsupported timeline');
@@ -250,13 +250,49 @@ function plan(index) {
     let k=j+1;
     while (k<cues.length && cues[k].offset===cues[j].offset) k++;
     const hi=cues[k]?.offset ?? index.end;
-    requireThat(hi>lo && hi-lo<=48*MiB,422,'GOP exceeds window budget');
+    const from=cues[i].offset, to=cues[j]?.offset ?? index.end;
+    // Reserve 16 MiB of the existing 48 MiB budget for the two filtered
+    // neighbors. Each input read must itself fit in the smaller budget.
+    const compact=index.hevc && hi-lo>16*MiB && to>from &&
+      Math.max(from-lo,to-from,hi-to)<=32*MiB;
+    requireThat(hi>lo && (compact || hi-lo<=48*MiB),422,'GOP exceeds window budget');
     const cuts = [...new Set([lo,...cues.slice(i,k).map(c=>c.offset),hi])];
     requireThat(cuts.length<=64,422,'too many clusters per segment');
-    segments.push({start,end,lo,hi,cuts,preStart:cues[Math.max(i-1,0)].time});
+    const span={start,end,lo,hi,cuts,preStart:cues[Math.max(i-1,0)].time};
+    if (compact) span.core={from,to};
+    segments.push(span);
     i=j;
   }
   return {...index,segments,origin};
+}
+
+// Keep the original cuts as cache keys. On a cold seek discard the
+// unused part of each neighbor before acquiring the next large buffer.
+export async function compactSpan(span,index,read) {
+  const {lo,hi,cuts,core:{from,to}}=span;
+  const overlap=(data,options)=>{
+    // Only local Matroska parsing can make this timeline unsupported.
+    // Propagate all request and authorization errors unchanged.
+    try { return adjacentPackets(data,index,span,options); }
+    catch { throw new Failure(422,'unsupported GOP overlap'); }
+  };
+  const before=from>lo ? overlap(await read([lo,from]),{before:true}) : null;
+  let after;
+  if (to<hi) {
+    // Match the first merged range of the following GOP exactly.
+    // A subtitle whose text starts before the cut can be interleaved
+    // later than the first audio and video blocks in that Cluster.
+    const text=index.subtitles.length && (!index.subtitleOffsets.length ||
+      index.subtitleOffsets.some(c=>c.offset>=to && c.offset<hi && c.time<span.end));
+    const edge=text ? hi : Math.min(hi,to+2*MiB-to%(128*1024));
+    after=overlap(await read([to,edge]),{prefix:edge<hi});
+    if (!after) after=overlap(await read([to,hi]));
+  }
+  const length=(before?.length??0)+(after?.length??0)+to-from;
+  requireThat(length<=48*MiB,422,'GOP exceeds window budget');
+  const current=await read(cuts.filter(x=>x>=from && x<=to));
+  requireThat(current.length===to-from,502,'invalid provider range');
+  return [before,current,after].filter(part=>part?.length);
 }
 
 function master(index, link, external) {
@@ -331,6 +367,7 @@ export function createHandler(origin, report=()=>{}, {
   const indexes=new Cache(32*MiB,600000);
   const chunks=new Cache(64*MiB,300000);
   const results=new Cache(96*MiB,300000);
+  const activeSpans=new Cache(0,0);
   const io=workers(4);
   const cooldown=new Map();
   const metadata=workers(2,jobMs);
@@ -493,7 +530,7 @@ export function createHandler(origin, report=()=>{}, {
     let started;
     const warmNext=()=>{
       const following=index.segments[n+1];
-      if(!preload || track || !following || started || warming ||
+      if(!preload || track || !following || span.core || following.core || started || warming ||
          io.available()!==4 || client.signal.aborted) return;
       if(following.hi<=span.hi || following.hi-span.hi>8*MiB) return;
       const cuts=[span.hi,...following.cuts.filter(pos=>pos>span.hi)];
@@ -502,7 +539,10 @@ export function createHandler(origin, report=()=>{}, {
       const signal=AbortSignal.any([started.signal,client.signal,AbortSignal.timeout(jobMs)]);
       readParts(cuts,signal,true,windows).catch(()=>{}).finally(()=>{warming=undefined;});
     };
-    const readSpan=({cuts},signal)=>readParts(cuts,signal,false,windows);
+    const readSpan=(segment,signal)=>segment.core
+      ? activeSpans.get(timeline+':'+segment.start,signal,shared=>
+        compactSpan(segment,index,cuts=>readParts(cuts,shared,false,windows)))
+      : readParts(segment.cuts,signal,false,windows);
     const videoKey=i=>timeline+':video:'+i;
     const video=i=>results.get(videoKey(i),client.signal,shared=>schedule(shared,async signal=>{
       const segment=index.segments[i];
@@ -531,7 +571,7 @@ export function createHandler(origin, report=()=>{}, {
     const body=track ? await results.get(timeline+':'+name,client.signal,shared=>schedule(shared,async signal=>{
       const early=await earlierText(index,span,track,(a,b)=>read(a,b,signal));
       const current=await readSpan(span,signal);
-      return vtt(early.length?Buffer.concat([...early,current]):current,index,span,track);
+      return vtt(early.length?[...early,current]:current,index,span,track);
     })) : await video(n);
     send(track?'text/vtt; charset=utf-8':'video/mp2t',body);
     // Cache hits and readers sharing another request's mux skipped the hook.
