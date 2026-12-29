@@ -10058,6 +10058,35 @@ fn test_watch_disconnect_signal_matches_revocation_targets() {
 }
 
 #[test]
+fn test_watch_membership_revocation_requires_both_room_and_user() {
+    let room_id = room_id();
+    let user_id = user_id();
+    let event = RealtimeEvent::KickUserFromRoom {
+        event_id: "member-removed".into(),
+        room_id,
+        user_id,
+        reason: "kicked".into(),
+        timestamp: now(),
+    };
+    let signal = synctv_realtime::sync::DisconnectSignal::UserFromRoom { user_id, room_id };
+    for (viewer, room, expected) in [
+        (Some(user_id), room_id, true),
+        (Some(UserId::expect_positive(2)), room_id, false),
+        (Some(user_id), RoomId::expect_positive(2), false),
+        (None, room_id, false),
+    ] {
+        assert_eq!(
+            super::watch_admin_event_matches(&event, viewer, &room),
+            expected
+        );
+        assert_eq!(
+            super::watch_disconnect_signal_matches(&signal, viewer, &room, "watch"),
+            expected
+        );
+    }
+}
+
+#[test]
 fn test_watch_admin_event_matches_access_revocation_events() {
     let rid = room_id();
     let uid = user_id();

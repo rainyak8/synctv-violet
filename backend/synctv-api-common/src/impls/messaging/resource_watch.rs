@@ -5,7 +5,7 @@ use synctv_core::{
     service::{ChatService, OnlinePresenceService, RoomService},
 };
 use synctv_realtime::fanout::RealtimeEventService;
-use synctv_realtime::sync::{ConnectionId, RealtimeEvent, SharedRealtimeEvent};
+use synctv_realtime::sync::{ConnectionId, DisconnectSignal, RealtimeEvent, SharedRealtimeEvent};
 
 use crate::impls::playback::PlaybackService;
 use crate::impls::playlist_items_snapshot::PlaylistItemsSnapshotService;
@@ -290,6 +290,9 @@ impl PreparedResourceWatchSession {
                             session.principal.user_id(),
                             &session.room_id,
                         ) {
+                            if matches!(event.as_ref(), RealtimeEvent::KickUserFromRoom { .. }) {
+                                session.revoke_playback_state().await;
+                            }
                             tracing::info!(
                                 actor = ?session.principal,
                                 room_id = %session.room_id,
@@ -315,6 +318,9 @@ impl PreparedResourceWatchSession {
                                     &session.room_id,
                                     session.connection_id.as_str(),
                                 ) {
+                                    if matches!(signal, DisconnectSignal::UserFromRoom { .. }) {
+                                        session.revoke_playback_state().await;
+                                    }
                                     tracing::info!(
                                         actor = ?session.principal,
                                         room_id = %session.room_id,
@@ -383,6 +389,9 @@ impl PreparedResourceWatchSession {
                                     session.principal.user_id(),
                                     &session.room_id,
                                 ) {
+                                    if matches!(event, RealtimeEvent::KickUserFromRoom { .. }) {
+                                        session.revoke_playback_state().await;
+                                    }
                                     tracing::info!(
                                         actor = ?session.principal,
                                         room_id = %session.room_id,
@@ -441,6 +450,17 @@ impl PreparedResourceWatchSession {
 }
 
 impl ResourceWatchSession {
+    // A proxy can deliver SSE events promptly but delay EOF. Tell the
+    // affected viewer to clear the preview before closing this watch.
+    async fn revoke_playback_state(&self) {
+        let requests = self.resource_observer.observation_requests().await;
+        if let Some(id) = playback_state_observation_id(&requests) {
+            self.resource_observer
+                .revoke_observation(id, synctv_common::messages::PERMISSION_DENIED.to_owned())
+                .await;
+        }
+    }
+
     async fn ensure_realtime_room_access(&self) -> Result<(), String> {
         let room = self
             .room_service
@@ -719,6 +739,48 @@ fn build_watch_observe(
     })
 }
 
+fn playback_state_observation_id(requests: &[ObserveResource]) -> Option<&str> {
+    use synctv_proto::client::observe_resource::Resource;
+
+    requests.iter().find_map(|request| {
+        matches!(request.resource, Some(Resource::PlaybackState(_)))
+            .then_some(request.observe_id.as_str())
+    })
+}
+
 fn generate_resource_watch_connection_id() -> ConnectionId {
     ConnectionId::new(format!("conn_c{}", synctv_common::snanoid!(16)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use synctv_proto::client::observe_resource::Resource;
+
+    #[test]
+    fn playback_state_revocation_requires_an_active_state_observation() {
+        let mut request = ObserveResource {
+            observe_id: "playback_state".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(playback_state_observation_id(&[]), None);
+        for resource in [
+            None,
+            Some(Resource::Playback(Default::default())),
+            Some(Resource::RoomSettings(Default::default())),
+            Some(Resource::ChatEvents(Default::default())),
+        ] {
+            request.resource = resource;
+            assert_eq!(
+                playback_state_observation_id(std::slice::from_ref(&request)),
+                None
+            );
+        }
+        request.observe_id = "active-state".to_owned();
+        request.resource = Some(Resource::PlaybackState(Default::default()));
+        assert_eq!(
+            playback_state_observation_id(&[request]),
+            Some("active-state")
+        );
+    }
 }
