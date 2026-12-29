@@ -297,6 +297,10 @@ export async function compactSpan(span,index,read) {
 
 function master(index, link, external) {
   const lines=['#EXTM3U','#EXT-X-VERSION:3'];
+  // A viewer's original-quality preference can still require AVC encoding.
+  // Report the selected video path without changing any signed child URI.
+  const video=index.hevc?'hevc-copy':index.compat?'avc-encode':'avc-copy';
+  lines.push('#EXT-X-SESSION-DATA:DATA-ID="wiki.violet.video",VALUE="'+video+'"');
   const subs=external?[]:index.subtitles;
   const preferred=subs.find(s=>/^(zh|chi|zho)/i.test(s.lang)) || subs[0];
   for (const sub of subs) {

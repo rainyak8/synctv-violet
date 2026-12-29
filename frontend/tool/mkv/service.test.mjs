@@ -259,6 +259,7 @@ test('cold 600 s seek, one worker per segment, permissions on cache hits', {skip
   const front=await listen(t,createHandler(origin,e=>events.push(e)));
   const get=part=>fetch(front+prefix+part+path,{headers:{Cookie:'synthetic=only',Authorization:'synthetic'}});
   const master=await (await get('master.m3u8')).text();
+  assert(master.includes('#EXT-X-SESSION-DATA:DATA-ID="wiki.violet.video",VALUE="avc-copy"'));
   assert.match(master,/LANGUAGE="zh",DEFAULT=YES/);
   assert.match(master,/LANGUAGE="en"/);
   const external=await (await get('external.m3u8')).text();

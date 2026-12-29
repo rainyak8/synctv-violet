@@ -239,6 +239,7 @@ test('HEVC opt-in copies open GOPs, including leading frames, on an independent 
   for (const name of ['hevc-master.m3u8','hevc-external.m3u8']) {
     const text=await (await get(name)).text();
     assert(text.includes('RESOLUTION=320x180'));
+    assert(text.includes('#EXT-X-SESSION-DATA:DATA-ID="wiki.violet.video",VALUE="hevc-copy"'));
     assert(text.includes(prefix+'hevc-video.m3u8'+path));
   }
   const list=await (await get('hevc-video.m3u8')).text();
@@ -307,6 +308,7 @@ test('large HEVC fallback scales seek and opening segments and reauthorizes HD r
   for(const name of ['master.m3u8','external.m3u8']) {
     const text=await (await get(name)).text();
     assert(text.includes('BANDWIDTH=2200000,RESOLUTION=1280x720'));
+    assert(text.includes('#EXT-X-SESSION-DATA:DATA-ID="wiki.violet.video",VALUE="avc-encode"'));
     assert(text.includes(prefix+'video.m3u8'+path));
   }
   const list=await (await get('video.m3u8')).text();
