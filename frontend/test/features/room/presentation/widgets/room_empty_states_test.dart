@@ -119,52 +119,48 @@ void main() {
     });
   }
 
-  testWidgets(
-    'a room cover is limited to the idle stage and uses the local width',
-    (tester) async {
-      final cover = find.byWidgetPredicate(
-        (widget) =>
-            widget is DecoratedBox &&
-            widget.decoration is BoxDecoration &&
-            (widget.decoration as BoxDecoration).image?.image ==
-                const AssetImage('assets/artwork/violet-hero.jpg'),
-      );
-      for (final size in const [Size(720, 480), Size(320, 180)]) {
-        await tester.pumpWidget(
-          _app(
-            const PlaybackEmptyState(
-              roomName: 'Cinema',
-              error: null,
-              loading: false,
-              hasPlayback: false,
-            ),
-            1,
-            size: size,
-          ),
-        );
-        await tester.pumpAndSettle();
-        expect(cover, findsOneWidget);
-        expect(find.text('Waiting for playback'), findsOneWidget);
-        expect(
-          find.text('Cinema'),
-          size.width > 600 ? findsOneWidget : findsNothing,
-        );
-        expect(tester.takeException(), isNull);
-      }
+  testWidgets('idle and loading stages never show artwork', (tester) async {
+    final cover = find.byWidgetPredicate(
+      (widget) =>
+          widget is DecoratedBox &&
+          widget.decoration is BoxDecoration &&
+          (widget.decoration as BoxDecoration).image != null,
+    );
+    for (final size in const [Size(720, 480), Size(320, 180)]) {
       await tester.pumpWidget(
         _app(
           const PlaybackEmptyState(
             roomName: 'Cinema',
             error: null,
-            loading: true,
-            hasPlayback: true,
+            loading: false,
+            hasPlayback: false,
           ),
           1,
+          size: size,
         ),
       );
+      await tester.pumpAndSettle();
       expect(cover, findsNothing);
-    },
-  );
+      expect(find.text('Waiting for playback'), findsOneWidget);
+      expect(
+        find.text('Cinema'),
+        size.width > 600 ? findsOneWidget : findsNothing,
+      );
+      expect(tester.takeException(), isNull);
+    }
+    await tester.pumpWidget(
+      _app(
+        const PlaybackEmptyState(
+          roomName: 'Cinema',
+          error: null,
+          loading: true,
+          hasPlayback: true,
+        ),
+        1,
+      ),
+    );
+    expect(cover, findsNothing);
+  });
 
   testWidgets(
     'a short playlist exposes the add action without a nested scroll',

@@ -106,28 +106,29 @@ void main() {
     },
   );
 
-  test('real protobuf mappings retain room, media, library poster and signed stream', () async {
-    addTearDown(mock.close);
-    final state =
-        await service.watchPlaybackState(room).first
-            as RoomResourceChanged<SyncTvPlaybackStatus>;
-    expect(state.snapshot!.isPlaying, isTrue);
-    expect(hasNoPlaybackTarget(state.snapshot!), isTrue);
-    expect(state.snapshot!.entry!.roomId, room);
-    expect(state.snapshot!.entry!.id, mediaId);
-    final media = await service.getMedia(room, mediaId);
-    expect(
-      libraryPosterUri(server, room, mediaId, media),
-      server.resolve(poster),
-    );
-    final snapshot =
-        await service.watchPlaybackSnapshot(room).first
-            as RoomResourceChanged<SyncTvPlaybackStatus>;
-    expect(
-      roomFrameUri(server, room, mediaId, snapshot.snapshot!.entry),
-      server.resolve(video),
-    );
-  });
+  test(
+    'only the matching signed stream is usable after protobuf mapping',
+    () async {
+      addTearDown(mock.close);
+      final state =
+          await service.watchPlaybackState(room).first
+              as RoomResourceChanged<SyncTvPlaybackStatus>;
+      expect(state.snapshot!.isPlaying, isTrue);
+      expect(hasNoPlaybackTarget(state.snapshot!), isTrue);
+      expect(state.snapshot!.entry!.roomId, room);
+      expect(state.snapshot!.entry!.id, mediaId);
+      final media = await service.getMedia(room, mediaId);
+      expect(isPreviewableMedia(room, mediaId, media), isTrue);
+      expect(roomFrameUri(server, room, mediaId, media), isNull);
+      final snapshot =
+          await service.watchPlaybackSnapshot(room).first
+              as RoomResourceChanged<SyncTvPlaybackStatus>;
+      expect(
+        roomFrameUri(server, room, mediaId, snapshot.snapshot!.entry),
+        server.resolve(video),
+      );
+    },
+  );
 
   test('dynamic watch and playlist detail resolve one signed MKV file', () async {
     const playlist = 'pl_1';

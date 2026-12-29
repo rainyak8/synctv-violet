@@ -7,6 +7,7 @@ import 'package:synctv_app/features/home/presentation/home_view.dart';
 import 'package:synctv_app/contracts/synctv_models.dart';
 import 'package:synctv_app/contracts/account_models.dart';
 import 'package:synctv_app/src/generated/proto/client.pbenum.dart' as client;
+import 'package:synctv_app/core/presentation/widgets/cinema_backdrop.dart';
 import 'package:synctv_app/features/home/presentation/widgets/cinema_billboard.dart';
 import 'package:synctv_app/features/home/presentation/widgets/cinema_room_card.dart';
 import 'package:synctv_app/l10n/l10n.dart';
@@ -192,7 +193,7 @@ void main() {
   );
 
   testWidgets(
-    'signed-out home has an actionable local image across viewports',
+    'signed-out home has an actionable text welcome across viewports',
     (tester) async {
       var logins = 0;
       for (final size in const [
@@ -209,8 +210,8 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(find.byType(CinemaStill), findsOneWidget);
-        expect(tester.getSize(find.byType(CinemaStill)).width, size.width);
+        expect(find.byType(CinemaBackdrop), findsOneWidget);
+        expect(tester.getSize(find.byType(CinemaBackdrop)).width, size.width);
         expect(find.text('Watch together'), findsOneWidget);
         expect(find.text('No rooms match the current filters'), findsNothing);
         expect(find.byType(TextField), findsOneWidget);

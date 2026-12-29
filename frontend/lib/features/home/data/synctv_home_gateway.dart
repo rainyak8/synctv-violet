@@ -5,6 +5,8 @@ import 'package:synctv_app/features/home/domain/spotlight_policy.dart';
 import 'package:synctv_app/features/home/infrastructure/spotlight_frame_stub.dart'
     if (dart.library.js_interop) 'package:synctv_app/features/home/infrastructure/spotlight_frame_web.dart';
 import 'package:synctv_app/features/home/infrastructure/spotlight_poster.dart';
+import 'package:synctv_app/features/home/infrastructure/spotlight_transport_stub.dart'
+    if (dart.library.js_interop) 'package:synctv_app/features/home/infrastructure/spotlight_transport_web.dart';
 import 'package:synctv_app/features/home/application/home_gateway.dart';
 import 'package:synctv_app/contracts/public_models.dart';
 import 'package:synctv_app/contracts/room_management_models.dart';
@@ -13,6 +15,11 @@ import 'package:synctv_app/contracts/account_models.dart';
 import 'package:synctv_app/data/synctv_api/synctv_api_client.dart'
     show SyncTvApiException;
 import 'package:synctv_app/data/synctv_api/synctv_service.dart';
+import 'package:synctv_app/src/generated/proto/client.pbenum.dart' as client;
+
+const _recentRooms =
+    client.MyRoomListSortBy.MY_ROOM_LIST_SORT_BY_LAST_VISITED_AT;
+const _newestFirst = client.SortDirection.SORT_DIRECTION_DESC;
 
 class SyncTvHomeGateway implements HomeGateway, SpotlightProvider {
   const SyncTvHomeGateway();
@@ -44,17 +51,18 @@ class SyncTvHomeGateway implements HomeGateway, SpotlightProvider {
     bool authorized(Uri uri) {
       if (!current() || uri.origin != server.origin) return false;
       final query = uri.queryParameters;
-      if (!query.containsKey('sig')) return true;
+      if (!query.containsKey('sig')) return false;
       final expiry = int.tryParse(query['exp'] ?? '') ?? 0;
       return query['uid'] == userId && expiry > SyncedClock.nowMillis() ~/ 1000;
     }
 
     final sameSite = !supportsVideoStill || server.origin == Uri.base.origin;
+    final multiplexed = sameSite && multiplexedNavigation;
     Future<StillAccess> checkStill(
       String roomId,
       String id,
       String targetHash,
-      String frameId,
+      String? frameId,
       bool publicCard,
     ) async {
       if (!current()) return StillAccess.denied;
@@ -88,6 +96,7 @@ class SyncTvHomeGateway implements HomeGateway, SpotlightProvider {
     }
 
     SpotlightSession create({required bool member}) => SpotlightSession(
+      multiplexed: multiplexed,
       generation: generation,
       userId: userId,
       memberOnly: member,
@@ -104,16 +113,39 @@ class SyncTvHomeGateway implements HomeGateway, SpotlightProvider {
               final room = await SyncTvService.getRoomDiscovery(roomId);
               return current() && stillPubliclyVisible(roomId, room);
             },
+      checkMemberVisibility: !member
+          ? null
+          : (roomId) async {
+              if (!current()) return false;
+              final room = await SyncTvService.getRoomDiscovery(roomId);
+              return current() && stillVisibleToMember(roomId, room);
+            },
       checkAccess: (roomId) async {
         if (!current()) return false;
         final discovery = await SyncTvService.getRoomDiscovery(roomId);
-        if (!current()) return false;
-        final membership = await SyncTvService.getMyRoomsPage(
-          page: 1,
-          pageSize: 12,
-          refresh: true,
-        );
-        if (!current() || discovery.roomId != roomId) return false;
+        if (!current() || discovery.roomId != roomId || !discovery.joined) {
+          return false;
+        }
+        // A card in the ordinary grid can refer to a room beyond the first
+        // "My rooms" rail. Require the member record even then.
+        final timer = Stopwatch()..start();
+        late RoomsPage membership;
+        for (var page = 1; ; page++) {
+          membership = await SyncTvService.getMyRoomsPage(
+            page: page,
+            pageSize: 12,
+            sortBy: _recentRooms,
+            sortDirection: _newestFirst,
+            refresh: true,
+          );
+          if (!current() || membership.page != page) return false;
+          if (membership.rooms.any((room) => room.roomId == roomId)) break;
+          if (membership.rooms.isEmpty ||
+              page * membership.pageSize >= membership.total ||
+              timer.elapsed >= const Duration(seconds: 7)) {
+            return false;
+          }
+        }
         if (member) {
           return canPreviewMemberRoom(
             roomId: roomId,
@@ -134,17 +166,33 @@ class SyncTvHomeGateway implements HomeGateway, SpotlightProvider {
       getPlaylist: (room, id) async =>
           (await SyncTvService.getPlaylist(room, id)).playlist,
       watchPlayback: SyncTvService.watchPlaybackSnapshot,
+      stoppedStill: sameSite
+          ? (roomId, cursor) => current()
+                ? loadStoppedStill(
+                    server,
+                    roomId,
+                    cursor,
+                    SyncTvService.authenticatedResourceHeaders,
+                    publicCard: !member,
+                  )
+                : const Stream.empty()
+          : null,
+      checkStoppedStill: sameSite
+          ? (roomId, cursor, frameId) => current()
+                ? checkStoppedStillAccess(
+                    server,
+                    roomId,
+                    cursor,
+                    SyncTvService.authenticatedResourceHeaders,
+                    frameId: frameId,
+                    publicCard: !member,
+                  )
+                : Future.value(StillAccess.denied)
+          : null,
       checkAlistStill: sameSite
           ? (roomId, id, hash, frameId) =>
                 checkStill(roomId, id, hash, frameId, !member)
           : null,
-      poster: (uri) => !member && authorized(uri)
-          ? loadSpotlightPoster(
-              server,
-              uri,
-              SyncTvService.authenticatedResourceHeaders,
-            )
-          : const Stream.empty(),
       alistStill: sameSite
           ? (uri, target) => authorized(uri)
                 ? loadAlistStill(
@@ -153,6 +201,7 @@ class SyncTvHomeGateway implements HomeGateway, SpotlightProvider {
                     SyncTvService.authenticatedResourceHeaders,
                     targetHash: target,
                     publicCard: !member,
+                    reportEmpty: true,
                   )
                 : const Stream.empty()
           : null,
@@ -208,8 +257,19 @@ class SyncTvHomeGateway implements HomeGateway, SpotlightProvider {
   }
 
   @override
-  Future<RoomsPage> getJoinedRooms({required int page, required int pageSize}) {
-    return SyncTvService.getMyRoomsPage(page: page, pageSize: pageSize);
+  Future<RoomsPage> getJoinedRooms({
+    required int page,
+    required int pageSize,
+    String? search,
+  }) {
+    return SyncTvService.getMyRoomsPage(
+      page: page,
+      pageSize: pageSize,
+      search: search,
+      refresh: search != null,
+      sortBy: _recentRooms,
+      sortDirection: _newestFirst,
+    );
   }
 
   @override

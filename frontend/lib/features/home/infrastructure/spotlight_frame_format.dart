@@ -42,6 +42,57 @@ bool isBlackVideoStill(Uint8List rgba) {
   return black * 100 >= samples * 99;
 }
 
+/// A browser-only fallback for signed progressive video. Require visible
+/// detail across several regions before a canvas frame becomes a room cover.
+bool hasVideoSceneDetail(Uint8List rgba, int width, int height) {
+  if (width < 32 ||
+      height < 18 ||
+      width > 1280 ||
+      height > 720 ||
+      rgba.length != width * height * 4) {
+    return false;
+  }
+  int luma(int i) => (77 * rgba[i] + 150 * rgba[i + 1] + 29 * rgba[i + 2]) >> 8;
+  final histogram = List<int>.filled(32, 0);
+  final tiles = List<int>.filled(40, 0);
+  var samples = 0, dark = 0, sharp = 0, central = 0;
+  final step = width >= 480 ? 4 : 1;
+  for (var y = 1; y < height - 2; y += step) {
+    final ty = y * 5 ~/ height;
+    for (var x = 1; x < width - 2; x += step) {
+      final i = (y * width + x) * 4;
+      final light = luma(i);
+      histogram[light >> 3]++;
+      samples++;
+      if (light < 28) dark++;
+      if ((light - luma(i + 8)).abs() >= 16 ||
+          (light - luma(i + width * 8)).abs() >= 16) {
+        sharp++;
+        final tx = x * 8 ~/ width;
+        tiles[ty * 8 + tx]++;
+        if (ty >= 1 && ty <= 3 && tx >= 2 && tx <= 5) central++;
+      }
+    }
+  }
+  if (dark * 100 >= samples * 82 ||
+      sharp * 400 < samples ||
+      central * 2000 < samples) {
+    return false;
+  }
+  for (var i = 1; i < histogram.length; i++) {
+    if ((histogram[i - 1] + histogram[i]) * 100 > samples * 91) return false;
+  }
+  var active = 0;
+  final rows = <int>{};
+  for (var i = 0; i < tiles.length; i++) {
+    if (tiles[i] * 8000 >= samples) {
+      active++;
+      rows.add(i ~/ 8);
+    }
+  }
+  return active >= 6 && rows.length >= 2;
+}
+
 /// Only feed the browser progressive video bytes. A MIME type alone does not
 /// exclude a playlist, a reference movie, or a linked Matroska segment.
 bool isInlineVideo(Uint8List bytes, String type) {

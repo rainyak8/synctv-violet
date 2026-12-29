@@ -81,6 +81,7 @@ Future<StillPixels?> _fetchStill(
     type!,
     seconds,
     signal: signal,
+    acceptFrame: hasVideoSceneDetail,
     onUnusableSample: () => unusable = true,
   );
   if (unusable && completeVideoPrefix(length, contentRange)) {

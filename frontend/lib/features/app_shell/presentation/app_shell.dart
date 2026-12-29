@@ -10,6 +10,7 @@ import 'package:synctv_app/core/async/async_operation_coordinator.dart';
 import 'package:synctv_app/features/home/domain/home_room_access.dart';
 import 'package:synctv_app/features/home/application/home_gateway.dart';
 import 'package:synctv_app/features/home/application/spotlight_session.dart';
+import 'package:synctv_app/features/home/domain/spotlight_policy.dart';
 import 'package:synctv_app/features/room/presentation/room_screen.dart';
 import 'package:synctv_app/features/room/presentation/room_settings_page.dart';
 import 'package:synctv_app/features/room/domain/room_realtime.dart';
@@ -64,6 +65,8 @@ class _AppShellState extends State<AppShell> {
   List<SyncTvRoom> _rooms = [];
   List<SyncTvRoom> _featuredRooms = [];
   List<SyncTvRoom> _joinedRooms = [];
+  String? _joinedSearch;
+  bool _searchingMemberships = false;
   List<RoomCategoryInfo> _roomCategories = const [];
   List<RoomLabelInfo> _roomLabels = const [];
   int _roomsTotal = 0;
@@ -176,6 +179,8 @@ class _AppShellState extends State<AppShell> {
     _rooms = const [];
     _featuredRooms = const [];
     _joinedRooms = const [];
+    _joinedSearch = null;
+    _searchingMemberships = false;
     _roomsTotal = 0;
     _roomLoadError = null;
     _roomPage = 1;
@@ -423,6 +428,8 @@ class _AppShellState extends State<AppShell> {
           _rooms = const [];
           _featuredRooms = const [];
           _joinedRooms = const [];
+          _joinedSearch = null;
+          _searchingMemberships = false;
           _roomsTotal = 0;
           _isLoading = false;
           _roomLoadError = null;
@@ -430,7 +437,11 @@ class _AppShellState extends State<AppShell> {
       }
       return;
     }
-    setState(() => _isLoading = true);
+    setState(() {
+      _isLoading = true;
+      _joinedSearch = null;
+      _searchingMemberships = false;
+    });
     try {
       if (!_taxonomyLoaded) {
         unawaited(_loadRoomTaxonomy(refresh: true));
@@ -441,6 +452,12 @@ class _AppShellState extends State<AppShell> {
           search.isEmpty &&
           _selectedRoomCategoryId.isEmpty &&
           _selectedRoomLabelIds.isEmpty;
+      final includeOwnRooms =
+          _isAccountSession &&
+          requestedPage == 1 &&
+          search.isNotEmpty &&
+          _selectedRoomCategoryId.isEmpty &&
+          _selectedRoomLabelIds.isEmpty;
       final discoveryFuture = _gateway.discoverRooms(
         page: requestedPage,
         pageSize: _roomPageSize,
@@ -448,26 +465,21 @@ class _AppShellState extends State<AppShell> {
         categoryId: _selectedRoomCategoryId,
         labelIds: _selectedRoomLabelIds.toList(growable: false),
       );
-      final joinedFuture = _isAccountSession && showHomeSections
-          ? _gateway.getJoinedRooms(page: 1, pageSize: 12)
-          : Future.value(
-              const RoomsPage(
-                rooms: <SyncTvRoom>[],
-                total: 0,
-                page: 1,
-                pageSize: 12,
-              ),
-            );
+      bool current() =>
+          mounted &&
+          _homeStateEpoch.isCurrent(epoch) &&
+          loadGeneration == _roomLoadGeneration;
       final results = await Future.wait<Object>([
         discoveryFuture,
-        joinedFuture,
+        if (showHomeSections && _isAccountSession)
+          _gateway.getJoinedRooms(page: 1, pageSize: 12),
       ]);
       final discovery = results[0] as RoomDiscoveryPage;
-      final joined = results[1] as RoomsPage;
+      final joined = results.length == 2
+          ? (results[1] as RoomsPage).rooms
+          : const <SyncTvRoom>[];
 
-      if (mounted &&
-          _homeStateEpoch.isCurrent(epoch) &&
-          loadGeneration == _roomLoadGeneration) {
+      if (current()) {
         final lastPage = discovery.total <= 0
             ? 1
             : ((discovery.total - 1) ~/ _roomPageSize) + 1;
@@ -497,11 +509,22 @@ class _AppShellState extends State<AppShell> {
               .toList(growable: false);
           _rooms = reconcile(discovery.rooms);
           _featuredRooms = reconcile(discovery.featuredRooms);
-          _joinedRooms = reconcile(joined.rooms);
+          _joinedRooms = reconcile(joined);
+          _joinedSearch = includeOwnRooms ? search : null;
+          _searchingMemberships = includeOwnRooms;
           _roomsTotal = discovery.total;
           _roomLoadError = null;
           _isLoading = false;
         });
+        if (!showHomeSections &&
+            _isAccountSession &&
+            (includeOwnRooms || _gateway is SpotlightProvider)) {
+          // Publish the text results first. A slow or failed membership
+          // lookup should only delay the protected artwork.
+          unawaited(
+            _loadSearchMemberships(discovery.rooms, current, _joinedSearch),
+          );
+        }
       }
     } catch (e) {
       if (mounted &&
@@ -511,6 +534,65 @@ class _AppShellState extends State<AppShell> {
           _isLoading = false;
           _roomLoadError = e.toString();
         });
+      }
+    }
+  }
+
+  Future<void> _loadSearchMemberships(
+    List<SyncTvRoom> hits,
+    bool Function() current,
+    String? search,
+  ) async {
+    final wanted = {
+      for (final room in hits)
+        if (stillPubliclyVisible(room.roomId, room)) room.roomId,
+    };
+    if (wanted.isEmpty && search == null) return;
+    final timer = Stopwatch()..start();
+    try {
+      for (var page = 1; current(); page++) {
+        final remaining = const Duration(seconds: 7) - timer.elapsed;
+        if (remaining <= Duration.zero) return;
+        final result = await _gateway
+            .getJoinedRooms(page: page, pageSize: 24, search: search)
+            .timeout(remaining);
+        if (!current() || result.page != page || result.pageSize <= 0) return;
+        final matches = result.rooms
+            .where(
+              (room) =>
+                  wanted.contains(room.roomId) ||
+                  (search != null &&
+                      room.joined &&
+                      !room.hidden &&
+                      !room.isBanned &&
+                      !room.creatorBlocked),
+            )
+            .toList(growable: false);
+        if (matches.isNotEmpty) {
+          wanted.removeAll(matches.map((room) => room.roomId));
+          setState(() {
+            _joinedRooms = [
+              ..._joinedRooms,
+              for (final room in matches)
+                room.copyWith(
+                  isFavorite:
+                      _favoriteOverrides[room.roomId]?.value ?? room.isFavorite,
+                ),
+            ];
+          });
+        }
+        if (search != null ||
+            wanted.isEmpty ||
+            result.rooms.isEmpty ||
+            page * result.pageSize >= result.total) {
+          return;
+        }
+      }
+    } catch (_) {
+      // Never use a discovery hit by itself to grant access to a frame.
+    } finally {
+      if (current() && _searchingMemberships) {
+        setState(() => _searchingMemberships = false);
       }
     }
   }
@@ -1208,6 +1290,8 @@ class _AppShellState extends State<AppShell> {
         rooms: _rooms,
         featuredRooms: _featuredRooms,
         joinedRooms: _joinedRooms,
+        joinedSearch: _joinedSearch,
+        searchingMemberships: _searchingMemberships,
         categories: _roomCategories,
         totalRooms: _roomsTotal,
         page: _roomPage,

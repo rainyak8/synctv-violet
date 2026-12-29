@@ -6190,7 +6190,8 @@ class _RoomSettingsPageState extends State<RoomSettingsPage>
       child: Row(
         children: [
           _buildCoverPreview(
-            url: entry.coverUrl,
+            // Upload previews belong in the edit dialog only.
+            url: '',
             fallbackIcon: entry.isPlaylist
                 ? Icons.folder_rounded
                 : entry.live

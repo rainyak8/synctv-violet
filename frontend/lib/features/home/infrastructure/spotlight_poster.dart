@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -10,8 +11,7 @@ import 'package:synctv_app/features/home/domain/spotlight_policy.dart';
 import 'spotlight_poster_io.dart'
     if (dart.library.js_interop) 'spotlight_poster_web.dart';
 
-const _maxBytes = 4 * 1024 * 1024;
-const _formats = {'image/jpeg', 'image/png', 'image/webp'};
+const _maxBytes = 512 * 1024;
 final _frameId = RegExp(r'^[a-f0-9]{32}$');
 
 /// Prevent a fallback request when the server explicitly denies access.
@@ -19,22 +19,6 @@ final _frameId = RegExp(r'^[a-f0-9]{32}$');
 final class PosterAccessDenied implements Exception {
   const PosterAccessDenied();
 }
-
-/// Fetch one policy-approved library poster without a disk or ImageCache entry.
-/// The subscriber owns the delivered image and must dispose it on replacement.
-/// Never log transport exceptions: they may include a signed request URI.
-Stream<ui.Image> loadSpotlightPoster(
-  Uri server,
-  Uri uri,
-  Map<String, String> headers, {
-  http.Client Function() clientFactory = createPosterClient,
-}) => _loadImage(
-  server,
-  uri,
-  headers,
-  clientFactory,
-  still: false,
-).map((frame) => frame.image);
 
 /// A playback grant alone is insufficient. Require a current bearer on the
 /// same API. An older server may return one video byte, discarded unread.
@@ -44,6 +28,7 @@ Stream<SpotlightFrame> loadAlistStill(
   Map<String, String> headers, {
   String targetHash = '',
   required bool publicCard,
+  bool reportEmpty = false,
   http.Client Function() clientFactory = createPosterClient,
 }) {
   if (!isAlistStillSource(server, uri) ||
@@ -55,10 +40,48 @@ Stream<SpotlightFrame> loadAlistStill(
     uri,
     headers,
     clientFactory,
-    still: true,
     targetHash: targetHash,
     publicCard: publicCard,
+    reportEmpty: reportEmpty,
+  ).where((preview) => preview.frame != null).map((preview) => preview.frame!);
+}
+
+Stream<SpotlightPreview> loadStoppedStill(
+  Uri server,
+  String roomId,
+  String cursor,
+  Map<String, String> headers, {
+  required bool publicCard,
+  http.Client Function() clientFactory = createPosterClient,
+}) {
+  final uri = stoppedStillUri(server, roomId, cursor);
+  if (uri == null) return const Stream.empty();
+  return _loadImage(
+    server,
+    uri,
+    headers,
+    clientFactory,
+    publicCard: publicCard,
+    stopped: true,
   );
+}
+
+String? _readTitle(String? encoded) {
+  if (encoded == null ||
+      encoded.length > 1366 ||
+      !RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(encoded)) {
+    return null;
+  }
+  try {
+    final title = utf8
+        .decode(base64Url.decode(base64Url.normalize(encoded)))
+        .trim();
+    return title.isEmpty || title.contains(RegExp(r'[\x00-\x1f\x7f]'))
+        ? null
+        : title;
+  } on FormatException {
+    return null;
+  }
 }
 
 http.AbortableRequest? _request(
@@ -66,7 +89,6 @@ http.AbortableRequest? _request(
   Uri uri,
   Map<String, String> headers,
   Future<void> abort, {
-  required bool still,
   required String targetHash,
   required bool publicCard,
   bool check = false,
@@ -90,14 +112,13 @@ http.AbortableRequest? _request(
     ..followRedirects = false
     ..headers.addAll({
       'authorization': auth,
-      if (still) ...{
-        'x-violet-still': publicCard
-            ? (check ? 'public-check' : 'public')
-            : (check ? 'check' : '1'),
-        'range': 'bytes=0-0',
-        if (targetHash.isNotEmpty) 'x-violet-target': targetHash,
-      },
-      'accept': still ? 'image/jpeg' : _formats.join(', '),
+
+      'x-violet-still': publicCard
+          ? (check ? 'public-check' : 'public')
+          : (check ? 'check' : '1'),
+      'range': 'bytes=0-0',
+      if (targetHash.isNotEmpty) 'x-violet-target': targetHash,
+      'accept': 'image/jpeg',
       'cache-control': 'no-store',
     });
 }
@@ -109,22 +130,57 @@ Future<StillAccess> checkAlistStillAccess(
   Uri uri,
   Map<String, String> headers, {
   required String targetHash,
-  required String frameId,
+  required String? frameId,
   required bool publicCard,
   http.Client Function() clientFactory = createPosterClient,
 }) async {
-  if (!_frameId.hasMatch(frameId) ||
+  if ((frameId != null && !_frameId.hasMatch(frameId)) ||
       !isAlistStillSource(server, uri) ||
       (targetHash.isNotEmpty && !isAlistTargetHash(targetHash))) {
     return StillAccess.denied;
   }
+  return _check(
+    server,
+    uri,
+    headers,
+    targetHash,
+    frameId,
+    publicCard,
+    clientFactory,
+  );
+}
+
+Future<StillAccess> checkStoppedStillAccess(
+  Uri server,
+  String roomId,
+  String cursor,
+  Map<String, String> headers, {
+  required String? frameId,
+  required bool publicCard,
+  http.Client Function() clientFactory = createPosterClient,
+}) async {
+  final uri = stoppedStillUri(server, roomId, cursor);
+  if (uri == null || (frameId != null && !_frameId.hasMatch(frameId))) {
+    return StillAccess.denied;
+  }
+  return _check(server, uri, headers, '', frameId, publicCard, clientFactory);
+}
+
+Future<StillAccess> _check(
+  Uri server,
+  Uri uri,
+  Map<String, String> headers,
+  String targetHash,
+  String? frameId,
+  bool publicCard,
+  http.Client Function() clientFactory,
+) async {
   final abort = Completer<void>();
   final request = _request(
     server,
     uri,
     headers,
     abort.future,
-    still: true,
     targetHash: targetHash,
     publicCard: publicCard,
     check: true,
@@ -142,7 +198,11 @@ Future<StillAccess> checkAlistStillAccess(
       }
       return actual == frameId ? StillAccess.current : StillAccess.changed;
     }
-    if (response.statusCode == 409) return StillAccess.changed;
+    if (response.statusCode == 409) {
+      // The grant is valid but no image is cached. Keep a verified title
+      // without restarting a decoder or resetting its negative-cache timer.
+      return frameId == null ? StillAccess.current : StillAccess.changed;
+    }
     if (response.statusCode == 429 || response.statusCode >= 500) {
       throw const PreviewUnavailable();
     }
@@ -155,17 +215,17 @@ Future<StillAccess> checkAlistStillAccess(
   }
 }
 
-Stream<SpotlightFrame> _loadImage(
+Stream<SpotlightPreview> _loadImage(
   Uri server,
   Uri uri,
   Map<String, String> headers,
   http.Client Function() clientFactory, {
-  required bool still,
   String targetHash = '',
   bool publicCard = false,
+  bool stopped = false,
+  bool reportEmpty = false,
 }) {
-  final limit = still ? 512 * 1024 : _maxBytes;
-  final output = StreamController<SpotlightFrame>(sync: true);
+  final output = StreamController<SpotlightPreview>(sync: true);
   final abort = Completer<void>();
   http.Client? client;
   Timer? deadline;
@@ -190,7 +250,6 @@ Stream<SpotlightFrame> _loadImage(
         uri,
         headers,
         abort.future,
-        still: still,
         targetHash: targetHash,
         publicCard: publicCard,
       );
@@ -204,14 +263,26 @@ Stream<SpotlightFrame> _loadImage(
         output.addError(const PosterAccessDenied());
         return;
       }
-      if (still &&
-          response.statusCode == 503 &&
-          response.headers['retry-after'] == '5') {
+      // A provider timeout produces a plain 503. It has not populated
+      // the server's negative cache and should get the same short retry
+      // as a full decoder queue.
+      if (response.statusCode == 503 || response.statusCode == 504) {
         output.addError(const PreviewUnavailable());
         return;
       }
+      final title = stopped
+          ? _readTitle(response.headers['x-violet-title'])
+          : null;
+      if (response.statusCode == 204 && title != null) {
+        output.add((frame: null, title: title));
+        return;
+      }
+      if (response.statusCode == 204 && reportEmpty) {
+        output.addError(const AuthorizedEmptyStill());
+        return;
+      }
       final frameId = response.headers['x-violet-frame'] ?? '';
-      if (still && !_frameId.hasMatch(frameId)) return;
+      if (!_frameId.hasMatch(frameId)) return;
       final type = response.headers['content-type']
           ?.split(';')
           .first
@@ -220,29 +291,28 @@ Stream<SpotlightFrame> _loadImage(
       if (abort.isCompleted ||
           response.statusCode != 200 ||
           response.isRedirect ||
-          type == null ||
-          (still ? type != 'image/jpeg' : !_formats.contains(type)) ||
-          (response.contentLength ?? 0) > limit) {
+          type != 'image/jpeg' ||
+          (response.contentLength ?? 0) > _maxBytes) {
         return;
       }
 
       final bytes = BytesBuilder(copy: false);
       await for (final chunk in response.stream) {
-        if (abort.isCompleted || bytes.length + chunk.length > limit) {
+        if (abort.isCompleted || bytes.length + chunk.length > _maxBytes) {
           return;
         }
         bytes.add(chunk);
       }
       if (abort.isCompleted) return;
-      final image = await _decode(bytes.takeBytes(), type);
+      final image = await _decode(bytes.takeBytes());
       if (image == null) return;
       if (!abort.isCompleted && output.hasListener && !output.isPaused) {
-        output.add((image: image, frameId: frameId));
+        output.add((frame: (image: image, frameId: frameId), title: title));
       } else {
         image.dispose();
       }
     } catch (_) {
-      // Missing or invalid images fall through to the next source.
+      // Keep the room text visible. Do not log signed request details.
     } finally {
       finish();
     }
@@ -250,14 +320,14 @@ Stream<SpotlightFrame> _loadImage(
 
   output.onCancel = cancel;
   output.onListen = () {
-    deadline = Timer(Duration(seconds: still ? 17 : 5), finish);
+    deadline = Timer(const Duration(seconds: 17), finish);
     scheduleMicrotask(load);
   };
   return output.stream;
 }
 
-Future<ui.Image?> _decode(Uint8List bytes, String type) async {
-  final size = _dimensions(ByteData.sublistView(bytes), type);
+Future<ui.Image?> _decode(Uint8List bytes) async {
+  final size = _jpegDimensions(ByteData.sublistView(bytes));
   if (size == null) return null;
   final (width, height) = size;
   if (width < 1 ||
@@ -283,16 +353,9 @@ Future<ui.Image?> _decode(Uint8List bytes, String type) async {
 
 // Web may decode the full image just to discover its dimensions. Reject large
 // images and mismatched content types before handing bytes to the codec.
-(int, int)? _dimensions(ByteData data, String type) {
+(int, int)? _jpegDimensions(ByteData data) {
   final length = data.lengthInBytes;
-  if (length < 24) return null;
-  if (type == 'image/png' &&
-      data.getUint32(0) == 0x89504e47 &&
-      data.getUint32(4) == 0x0d0a1a0a &&
-      data.getUint32(12) == 0x49484452) {
-    return (data.getUint32(16), data.getUint32(20));
-  }
-  if (type == 'image/jpeg' && data.getUint16(0) == 0xffd8) {
+  if (length >= 24 && data.getUint16(0) == 0xffd8) {
     var offset = 2;
     while (offset + 9 <= length && data.getUint8(offset) == 0xff) {
       final marker = data.getUint8(offset + 1);
@@ -305,26 +368,6 @@ Future<ui.Image?> _decode(Uint8List bytes, String type) async {
       offset += 2 + size;
     }
   }
-  if (type == 'image/webp' &&
-      length >= 30 &&
-      data.getUint32(0) == 0x52494646 &&
-      data.getUint32(8) == 0x57454250) {
-    switch (data.getUint32(12)) {
-      case 0x56503820: // VP8
-        return (
-          data.getUint16(26, Endian.little) & 0x3fff,
-          data.getUint16(28, Endian.little) & 0x3fff,
-        );
-      case 0x5650384c: // VP8L
-        final packed = data.getUint32(21, Endian.little);
-        return ((packed & 0x3fff) + 1, ((packed >> 14) & 0x3fff) + 1);
-      case 0x56503858: // VP8X
-        if (data.getUint8(20) & 2 != 0) return null; // Animated
-        return (
-          (data.getUint32(24, Endian.little) & 0xffffff) + 1,
-          (data.getUint32(26, Endian.little) >> 8) + 1,
-        );
-    }
-  }
+
   return null;
 }

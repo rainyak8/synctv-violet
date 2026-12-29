@@ -46,6 +46,7 @@ class _PosterClient extends http.BaseClient {
         for (final name in const [
           'content-type',
           'x-violet-frame',
+          'x-violet-title',
           'retry-after',
         ])
           name: ?response.headers.get(name),

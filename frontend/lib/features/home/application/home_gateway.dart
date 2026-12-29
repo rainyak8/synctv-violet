@@ -25,7 +25,11 @@ abstract interface class HomeGateway {
     List<String> labelIds = const [],
   });
 
-  Future<RoomsPage> getJoinedRooms({required int page, required int pageSize});
+  Future<RoomsPage> getJoinedRooms({
+    required int page,
+    required int pageSize,
+    String? search,
+  });
 
   Future<SyncTvRoom> getRoom(String roomId);
 

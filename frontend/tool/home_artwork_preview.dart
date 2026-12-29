@@ -1,8 +1,6 @@
 /// Offline adapter for the home showcase. Not composed into AppShell.
 ///
-/// Only use test inputs and already decoded, viewer-scoped images. The URL
-/// fields below are opaque lookup keys, never network destinations. A real
-/// service must authorize a projection for discovery before providing images.
+/// Only use test inputs and already decoded, viewer-scoped video frames.
 library;
 
 import 'dart:ui' as ui;
@@ -11,8 +9,6 @@ import 'package:synctv_app/contracts/synctv_models.dart';
 import 'package:synctv_app/features/home/presentation/widgets/cinema_room_card.dart';
 import 'package:synctv_app/src/generated/proto/client.pb.dart' as client;
 import 'package:synctv_app/src/generated/proto/common.pbenum.dart' as common;
-import 'package:synctv_app/src/generated/proto/source_config.pbenum.dart'
-    as source;
 
 /// One test session, one room and one media item. A video still must be
 /// supplied independently. Neither a file thumbnail nor a storyboard URL
@@ -23,7 +19,6 @@ class OfflineRoomArtwork {
     required this.membership,
     required this.playback,
     required this.media,
-    required this.images,
     this.videoStill,
   });
 
@@ -31,7 +26,6 @@ class OfflineRoomArtwork {
   final client.MyRoom membership;
   final client.PlaybackState playback;
   final client.Media media;
-  final Map<String, ui.Image> images;
   final ({String roomId, String mediaId, ui.Image image})? videoStill;
 
   SpotlightArtwork? select(String roomId) {
@@ -67,25 +61,9 @@ class OfflineRoomArtwork {
       return null;
     }
 
-    final provider = media.metadata.provider;
-    final poster = switch (media.sourceProvider) {
-      source.SourceProvider.SOURCE_PROVIDER_SYNOLOGY =>
-        provider.synology.posterUrl,
-      source.SourceProvider.SOURCE_PROVIDER_FNOS =>
-        provider.fnos.media.posterUrl,
-      _ => '',
-    };
-    if (images[poster] case final image? when poster.isNotEmpty) {
-      return (image: image, sourceLabel: '媒体库海报');
-    }
     if (videoStill case final still?
         when still.roomId == roomId && still.mediaId == media.id) {
       return (image: still.image, sourceLabel: '视频画面');
-    }
-    // Media.cover can be user-uploaded. There is no assertion of official origin.
-    final cover = media.cover.url;
-    if (images[cover] case final image? when cover.isNotEmpty) {
-      return (image: image, sourceLabel: '媒体封面');
     }
     return null;
   }

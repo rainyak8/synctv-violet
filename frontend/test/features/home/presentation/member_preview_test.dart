@@ -3,9 +3,11 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synctv_app/contracts/account_models.dart';
+import 'package:synctv_app/contracts/room_management_models.dart';
 import 'package:synctv_app/contracts/synctv_models.dart';
 import 'package:synctv_app/features/home/application/spotlight_session.dart';
 import 'package:synctv_app/features/home/presentation/home_view.dart';
+import 'package:synctv_app/features/home/presentation/widgets/cinema_room_card.dart';
 import 'package:synctv_app/features/home/showcase/home_showcase.dart';
 import 'package:synctv_app/src/generated/proto/client.pbenum.dart';
 import 'package:synctv_app/src/generated/proto/common.pbenum.dart';
@@ -41,7 +43,9 @@ void main() {
     int generation = 1,
     String endpoint = 'https://example.test',
     bool current = true,
+    bool multiplexed = false,
   }) => SpotlightSession(
+    multiplexed: multiplexed,
     server: Uri.parse(endpoint),
     generation: generation,
     userId: account,
@@ -68,7 +72,6 @@ void main() {
     },
     watchPlayback: (_) => throw StateError('Unexpected playback read'),
     getMedia: (_, _) => throw StateError('Unexpected media read'),
-    poster: (_) => throw StateError('Unexpected poster read'),
   );
 
   setUp(() {
@@ -93,6 +96,7 @@ void main() {
     List<SyncTvRoom> rooms = const [],
     bool signedIn = true,
     bool loading = false,
+    bool filtered = false,
   }) => HomeShowcaseApp(
     state: HomeViewState(
       identity: signedIn
@@ -109,7 +113,7 @@ void main() {
       totalRooms: rooms.length,
       page: 1,
       pageCount: 1,
-      selectedCategoryId: '',
+      selectedCategoryId: filtered ? 'animation' : '',
       selectedLabelCount: 0,
       favoriteRoomIdsInFlight: const {},
       spotlightSession: session,
@@ -132,6 +136,97 @@ void main() {
     expect(member.hasListener, isFalse);
     expect(public.hasListener, isFalse);
     expect(opened, ['room_1']);
+  });
+
+  testWidgets('a visible search hit requires independent public membership', (
+    tester,
+  ) async {
+    final shared = room(1, shared: true);
+    final private = room(2);
+    final unconfirmed = room(3, shared: true);
+    Widget search({bool signedIn = true}) => home(
+      joined: [shared, private],
+      rooms: [shared, private, unconfirmed],
+      filtered: true,
+      signedIn: signedIn,
+    );
+    await tester.pumpWidget(search());
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    expect(checks, ['room_1']);
+    expect(public.hasListener, isTrue);
+    expect(member.hasListener, isFalse);
+    await tester.pumpWidget(search(signedIn: false));
+    await tester.pumpAndSettle();
+    expect(active, isEmpty);
+    expect(public.hasListener, isFalse);
+  });
+
+  testWidgets('passing over results does not open a late authenticated watch', (
+    tester,
+  ) async {
+    final catalog = [for (var i = 1; i <= 20; i++) room(i, shared: true)];
+    await tester.pumpWidget(
+      home(joined: catalog, rooms: catalog, filtered: true),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(checks, isEmpty);
+    await tester.pumpWidget(home(joined: [], rooms: [], signedIn: false));
+    await tester.pump(const Duration(seconds: 1));
+    expect(checks, isEmpty);
+    expect(active, isEmpty);
+  });
+
+  testWidgets('two placements for a public room share one live watch', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 960));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final first = room(1, shared: true);
+    await tester.pumpWidget(
+      home(joined: [first], rooms: [room(1, shared: true), room(2), room(3)]),
+    );
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 220));
+    expect(find.text('Cinema 1'), findsNWidgets(2));
+    expect(opened, ['room_1']);
+    expect(checks, ['room_1']);
+    await tester.pumpWidget(const SizedBox());
+    expect(active, isEmpty);
+    expect(public.hasListener, isFalse);
+  });
+
+  testWidgets('a scrolled search watches only the settled, visible rows', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(390, 700));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final catalog = [for (var i = 1; i <= 20; i++) room(i, shared: true)];
+    await tester.pumpWidget(
+      home(joined: catalog, rooms: catalog, filtered: true),
+    );
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    expect(active, {'room_1', 'room_2'});
+    final vertical = find.byWidgetPredicate(
+      (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+    );
+    final position = tester.state<ScrollableState>(vertical.first).position;
+    position.jumpTo(1450);
+    await tester.pump();
+    position.jumpTo(position.maxScrollExtent);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    expect(peak, 2);
+    expect(checks, hasLength(4));
+    expect(active, hasLength(2));
+    for (final id in active) {
+      final card = find.text('Cinema ${id.substring(5)}');
+      expect(tester.getRect(card).top, lessThan(700));
+    }
+    await tester.pumpWidget(const SizedBox());
+    expect(active, isEmpty);
   });
 
   testWidgets('reading room details keeps the same preview subscription', (
@@ -157,6 +252,115 @@ void main() {
     expect(member.hasListener, isFalse);
     await tester.pumpWidget(const SizedBox());
     expect(public.hasListener, isFalse);
+  });
+
+  testWidgets('a quiet home keeps the last accessible visit on stage', (
+    tester,
+  ) async {
+    final recent = [
+      for (final index in [3, 2, 1, 4])
+        room(index).copyWith(onlineMemberCount: 0),
+    ];
+    final hero = find.byWidgetPredicate(
+      (widget) => widget is CinemaRoomCard && widget.spotlight,
+    );
+    await tester.pumpWidget(home(joined: recent));
+    await tester.pumpAndSettle();
+    expect(tester.widget<CinemaRoomCard>(hero).roomName, 'Cinema 3');
+    expect(opened, ['room_3', 'room_2']);
+    expect(public.hasListener, isFalse);
+    await tester.pumpWidget(
+      home(
+        joined: [
+          recent.first.copyWith(creatorBlocked: true),
+          ...recent.skip(1),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.widget<CinemaRoomCard>(hero).roomName, 'Cinema 2');
+    expect(active.contains('room_3'), isFalse);
+    await tester.pumpWidget(home(joined: recent, filtered: true));
+    await tester.pumpAndSettle();
+    expect(hero, findsNothing);
+    expect(member.hasListener, isFalse);
+    await tester.pumpWidget(home(joined: recent, signedIn: false));
+    await tester.pumpAndSettle();
+    expect(hero, findsNothing);
+    expect(member.hasListener, isFalse);
+  });
+
+  testWidgets('the visible rail fills in pairs and releases on account exit', (
+    tester,
+  ) async {
+    addTearDown(tester.view.reset);
+    tester.view
+      ..physicalSize = const Size(1440, 900)
+      ..devicePixelRatio = 1;
+    final rooms = [for (var i = 1; i <= 9; i++) room(i)];
+    await tester.pumpWidget(home(joined: rooms));
+    await tester.pumpAndSettle();
+    expect(opened, ['room_1', 'room_2']);
+    member.add(const RoomResourceChanged<SyncTvPlaybackStatus>(version: '1'));
+    await tester.pumpAndSettle();
+    expect(opened, ['room_1', 'room_2', 'room_3', 'room_4']);
+    member.add(const RoomResourceChanged<SyncTvPlaybackStatus>(version: '2'));
+    await tester.pumpAndSettle();
+    expect(peak, 4);
+    expect(opened.length, 4);
+    await tester.pumpWidget(home(joined: rooms, signedIn: false));
+    await tester.pumpAndSettle();
+    expect(member.hasListener, isFalse);
+    await tester.pumpWidget(home(joined: rooms));
+    await tester.pumpAndSettle();
+    expect(opened.skip(4), ['room_1', 'room_2']);
+  });
+
+  testWidgets('a multiplexed session fills the row beside a quiet hero', (
+    tester,
+  ) async {
+    addTearDown(tester.view.reset);
+    tester.view
+      ..physicalSize = const Size(1440, 900)
+      ..devicePixelRatio = 1;
+    session = source(private: source(multiplexed: true), multiplexed: true);
+    final rooms = [
+      for (var i = 1; i <= 8; i++) room(i).copyWith(onlineMemberCount: 0),
+    ];
+    await tester.pumpWidget(home(joined: rooms));
+    await tester.pumpAndSettle();
+    expect(opened.length, 2);
+    for (var batch = 1; batch <= 3; batch++) {
+      member.add(RoomResourceChanged<SyncTvPlaybackStatus>(version: '$batch'));
+      await tester.pumpAndSettle();
+      expect(opened.length, batch == 1 ? 4 : 5);
+    }
+    expect(active, {'room_1', 'room_2', 'room_3', 'room_4', 'room_5'});
+    expect(public.hasListener, isFalse);
+  });
+
+  testWidgets('recent favorites filter restores all rooms on last removal', (
+    tester,
+  ) async {
+    final recent = [
+      room(1),
+      room(2),
+      room(3).copyWith(isFavorite: true),
+      room(4),
+    ];
+    await tester.pumpWidget(home(joined: recent));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.bookmarks_outlined));
+    await tester.pumpAndSettle();
+    expect(find.text('Cinema 3'), findsOneWidget);
+    expect(find.text('Cinema 1'), findsNothing);
+    expect(active, {'room_3'});
+    await tester.pumpWidget(home(joined: [room(1), room(2), room(3), room(4)]));
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.bookmarks_rounded), findsNothing);
+    expect(find.text('Cinema 1'), findsOneWidget);
+    expect(active, {'room_1', 'room_2'});
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('the lead and member rail share two watch slots', (tester) async {

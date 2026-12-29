@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
-import 'dart:ui' as ui;
 
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -20,6 +19,135 @@ void main() {
   const hash =
       'ecd01a6d1ef764976f5a7c27cc6b595e2188e4f15ffef3cda0d00376404a1ab9';
   const frameId = '123456789abcdef0123456789abcdef0';
+
+  test(
+    'a provider deadline permits a short retry even without Retry-After',
+    () async {
+      for (final status in [503, 504]) {
+        await expectLater(
+          loadAlistStill(
+            server,
+            file,
+            headers,
+            publicCard: false,
+            clientFactory: () =>
+                MockClient((_) async => http.Response('', status)),
+          ),
+          emitsError(isA<PreviewUnavailable>()),
+        );
+      }
+    },
+  );
+
+  test(
+    'history endpoint accepts only a local cursor without any signed URL',
+    () async {
+      var calls = 0;
+      http.Client build() => MockClient((request) async {
+        calls++;
+        expect(
+          request.url,
+          Uri.parse('$server/api/playback-providers/room_1/alist/still/ph_7'),
+        );
+        expect(request.headers['authorization'], headers['authorization']);
+        expect(request.headers['range'], 'bytes=0-0');
+        expect(request.headers['x-violet-target'], isNull);
+        expect(request.followRedirects, isFalse);
+        return http.Response(
+          '',
+          204,
+          headers: {
+            'x-violet-title': base64Url
+                .encode(utf8.encode('第 7 集'))
+                .replaceAll('=', ''),
+            if (request.headers['x-violet-still'] == 'check')
+              'x-violet-frame': frameId,
+          },
+        );
+      });
+      for (final cursor in ['', 'ph_7/..', 'ph_7?sig=1', 'med_7', 'ph_../x']) {
+        expect(
+          await loadStoppedStill(
+            server,
+            'room_1',
+            cursor,
+            headers,
+            publicCard: false,
+            clientFactory: build,
+          ).toList(),
+          isEmpty,
+        );
+      }
+      final result = await loadStoppedStill(
+        server,
+        'room_1',
+        'ph_7',
+        headers,
+        publicCard: false,
+        clientFactory: build,
+      ).single;
+      expect(result.frame, isNull);
+      expect(result.title, '第 7 集');
+      expect(
+        await checkStoppedStillAccess(
+          server,
+          'room_1',
+          'ph_7',
+          headers,
+          frameId: frameId,
+          publicCard: false,
+          clientFactory: build,
+        ),
+        StillAccess.current,
+      );
+      expect(calls, 2);
+    },
+  );
+
+  test('denial discards even a well-formed private title', () async {
+    await expectLater(
+      loadStoppedStill(
+        server,
+        'room_1',
+        'ph_7',
+        headers,
+        publicCard: true,
+        clientFactory: () => MockClient((request) async {
+          expect(request.headers['x-violet-still'], 'public');
+          return http.Response(
+            '',
+            403,
+            headers: {
+              'x-violet-title': base64Url.encode(utf8.encode('blocked')),
+            },
+          );
+        }),
+      ),
+      emitsError(isA<PosterAccessDenied>()),
+    );
+  });
+
+  test('a title-only check never requests a second decode', () async {
+    Future<StillAccess> check(int status) => checkStoppedStillAccess(
+      server,
+      'room_1',
+      'ph_7',
+      headers,
+      frameId: null,
+      publicCard: false,
+      clientFactory: () => MockClient((request) async {
+        expect(request.headers['x-violet-still'], 'check');
+        return http.Response(
+          '',
+          status,
+          headers: {if (status == 204) 'x-violet-frame': frameId},
+        );
+      }),
+    );
+    expect(await check(409), StillAccess.current);
+    expect(await check(204), StillAccess.changed);
+    expect(await check(403), StillAccess.denied);
+  });
 
   test(
     'recheck uses a signed same-origin grant and never fetches a new frame',
@@ -196,69 +324,19 @@ void main() {
     },
   );
 
-  Stream<ui.Image> load(
+  Stream<SpotlightFrame> load(
     http.Client client, {
     Uri? url,
     Map<String, String> auth = headers,
   }) {
-    return loadSpotlightPoster(
+    return loadAlistStill(
       server,
-      url ?? poster,
+      url ?? file,
       auth,
+      publicCard: false,
       clientFactory: () => client,
     );
   }
-
-  testWidgets(
-    'same-server poster decodes once and forwards only session authorization',
-    (tester) async {
-      late http.Request sent;
-      final client = MockClient((request) async {
-        sent = request;
-        return MockClient.pngResponse();
-      });
-      final images = await tester.runAsync(() => load(client).toList());
-      expect(images, hasLength(1));
-      final image = images!.single;
-      addTearDown(image.dispose);
-      expect((image.width, image.height), (1, 1));
-      expect(sent.url, poster);
-      expect(sent.followRedirects, isFalse);
-      expect(sent.headers['cache-control'], 'no-store');
-      expect(sent.headers['authorization'], headers['authorization']);
-      expect(sent.headers.containsKey('x-origin'), isFalse);
-    },
-  );
-
-  testWidgets(
-    'poster decodes at a bounded display size without an image cache',
-    (tester) async {
-      final images = await tester.runAsync(() async {
-        final recorder = ui.PictureRecorder();
-        ui.Canvas(recorder);
-        final picture = recorder.endRecording();
-        final fixture = await picture.toImage(1600, 2400);
-        picture.dispose();
-        final data = await fixture.toByteData(format: ui.ImageByteFormat.png);
-        fixture.dispose();
-        final bytes = data!.buffer.asUint8List();
-        return load(
-          MockClient(
-            (_) async => http.Response.bytes(
-              bytes,
-              200,
-              headers: {'content-type': 'image/png'},
-            ),
-          ),
-        ).toList();
-      });
-      expect(images, hasLength(1));
-      final image = images!.single;
-      addTearDown(image.dispose);
-      expect(image.height, 1280);
-      expect(image.width, inInclusiveRange(852, 854));
-    },
-  );
 
   test(
     'never sends credentials outside the selected API or with no session',
@@ -299,16 +377,22 @@ void main() {
   test(
     'redirect, unsupported content and oversize responses are silent',
     () async {
-      const png = {'content-type': 'image/png'};
+      const jpeg = {'content-type': 'image/jpeg', 'x-violet-frame': frameId};
       for (final response in [
         http.Response('', 302, headers: {'location': 'https://other.test'}),
         http.Response('', 404),
         http.Response('<html>', 200, headers: {'content-type': 'text/html'}),
-        http.Response('<html>', 200, headers: png),
+        http.Response('<html>', 200, headers: jpeg),
+        http.Response('', 200, headers: {'content-type': 'image/jpeg'}),
+        http.Response(
+          '',
+          200,
+          headers: {'content-type': 'image/png', 'x-violet-frame': frameId},
+        ),
         http.Response.bytes(
           MockClient.pngResponse().bodyBytes,
           200,
-          headers: {'content-type': 'image/jpeg'},
+          headers: jpeg,
         ),
       ]) {
         expect(await load(MockClient((_) async => response)).toList(), isEmpty);
@@ -321,17 +405,17 @@ void main() {
             sink.close();
           }),
           200,
-          contentLength: 5 * 1024 * 1024,
-          headers: png,
+          contentLength: 512 * 1024 + 1,
+          headers: jpeg,
         ),
       );
       expect(await load(tooLarge).toList(), isEmpty);
       expect(opened, isFalse);
       final unbounded = MockClient.streaming(
         (_, _) async => http.StreamedResponse(
-          Stream.value(Uint8List(4 * 1024 * 1024 + 1)),
+          Stream.value(Uint8List(512 * 1024 + 1)),
           200,
-          headers: png,
+          headers: jpeg,
         ),
       );
       expect(await load(unbounded).toList(), isEmpty);
@@ -356,7 +440,7 @@ void main() {
         if (cancel) {
           unawaited(sub.cancel());
         }
-        clock.elapse(const Duration(seconds: 5));
+        clock.elapse(const Duration(seconds: 17));
         expect(aborted, isTrue);
         expect(done, !cancel);
       }

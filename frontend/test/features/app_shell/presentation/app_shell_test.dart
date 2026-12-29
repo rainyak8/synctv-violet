@@ -24,6 +24,7 @@ import 'package:synctv_app/features/auth/application/opaque_authenticator.dart';
 import 'package:synctv_app/features/auth/application/passkey_client.dart';
 import 'package:synctv_app/features/auth/presentation/auth_panel.dart';
 import 'package:synctv_app/features/home/application/home_gateway.dart';
+import 'package:synctv_app/features/home/application/spotlight_session.dart';
 import 'package:synctv_app/features/home/presentation/home_view.dart';
 import 'package:synctv_app/features/media_p2p/application/p2p_media_preferences_controller.dart';
 import 'package:synctv_app/features/media_p2p/domain/p2p_media_preferences.dart';
@@ -1618,6 +1619,133 @@ void main() {
     },
   );
 
+  testWidgets('search results do not wait for private preview checks', (
+    tester,
+  ) async {
+    final harness = await _pumpShell(tester, authenticated: true);
+    HomeView home() => tester.widget<HomeView>(find.byType(HomeView));
+    final match = SyncTvRoom(
+      roomId: 'room_5',
+      roomName: 'A pause in the rain',
+      creatorId: 'creator',
+      joined: true,
+      isPublic: true,
+      hasExplicitVisibility: true,
+      status: common.RoomStatus.ROOM_STATUS_ACTIVE,
+      availability: client.ResourceAvailability.RESOURCE_AVAILABILITY_AVAILABLE,
+      discoveryAccess: client.RoomDiscoveryAccess.ROOM_DISCOVERY_ACCESS_ENTER,
+    );
+    final pending = Completer<RoomsPage>();
+    harness.home.pendingMemberships = pending.future;
+    harness.home.discoveryResponse = (page) async => RoomDiscoveryPage(
+      rooms: [match],
+      featuredRooms: const [],
+      total: 1,
+      page: page,
+      pageSize: 24,
+    );
+    home().searchController.text = 'rain';
+    home().callbacks.search('rain');
+    await tester.pumpAndSettle();
+    expect(home().state.rooms, [match]);
+    expect(home().state.isLoading, isFalse);
+    expect(home().state.joinedRooms, isEmpty);
+    expect(harness.home.membershipPages, [1, 1]);
+    expect(harness.home.membershipQueries, [null, 'rain']);
+    harness.home.discoveryResponse = null;
+    harness.home.pendingMemberships = null;
+    home().searchController.text = 'moon';
+    home().callbacks.search('moon');
+    await tester.pumpAndSettle();
+    pending.complete(
+      RoomsPage(rooms: [match], total: 1, page: 1, pageSize: 24),
+    );
+    await tester.pumpAndSettle();
+    expect(home().state.rooms, isEmpty);
+    expect(home().state.joinedRooms, isEmpty);
+    expect(home().state.loadError, isNull);
+  });
+
+  testWidgets('a stalled private search expires without showing late rooms', (
+    tester,
+  ) async {
+    final harness = await _pumpShell(tester, authenticated: true);
+    HomeView home() => tester.widget<HomeView>(find.byType(HomeView));
+    final pending = Completer<RoomsPage>();
+    harness.home.pendingMemberships = pending.future;
+    home().searchController.text = 'sunset';
+    home().callbacks.search('sunset');
+    await tester.pumpAndSettle();
+    expect(home().state.searchingMemberships, isTrue);
+    await tester.pump(const Duration(seconds: 8));
+    await tester.pumpAndSettle();
+    expect(home().state.searchingMemberships, isFalse);
+    expect(home().state.loadError, isNull);
+    pending.complete(
+      RoomsPage(
+        rooms: [
+          SyncTvRoom(
+            roomId: 'room_late',
+            roomName: 'Late sunset',
+            creatorId: 'creator',
+            joined: true,
+          ),
+        ],
+        page: 1,
+        pageSize: 24,
+        total: 1,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(home().state.joinedRooms, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('matching private memberships stay out of public results', (
+    tester,
+  ) async {
+    final harness = await _pumpShell(tester, authenticated: true);
+    HomeView home() => tester.widget<HomeView>(find.byType(HomeView));
+    final private = SyncTvRoom(
+      roomId: 'room_private',
+      roomName: 'Private matinee',
+      creatorId: 'creator',
+      joined: true,
+      isPublic: false,
+      hasExplicitVisibility: true,
+      status: common.RoomStatus.ROOM_STATUS_ACTIVE,
+      availability: client.ResourceAvailability.RESOURCE_AVAILABILITY_AVAILABLE,
+      discoveryAccess: client.RoomDiscoveryAccess.ROOM_DISCOVERY_ACCESS_ENTER,
+    );
+    harness.home.joinedRooms = [
+      private,
+      private.copyWith(
+        roomId: 'room_hidden',
+        roomName: 'Hidden matinee',
+        hidden: true,
+      ),
+      private.copyWith(
+        roomId: 'room_blocked',
+        roomName: 'Blocked matinee',
+        creatorBlocked: true,
+      ),
+    ];
+    home().searchController.text = '  matinee  ';
+    home().callbacks.search('  matinee  ');
+    await tester.pumpAndSettle();
+    expect(harness.home.membershipQueries.last, 'matinee');
+    expect(home().state.rooms, isEmpty);
+    expect(home().state.featuredRooms, isEmpty);
+    expect(home().state.joinedRooms.single.roomId, private.roomId);
+    expect(find.text('Private matinee'), findsOneWidget);
+    expect(find.text('Hidden matinee'), findsNothing);
+    expect(find.text('Blocked matinee'), findsNothing);
+    harness.home.expire();
+    await tester.pumpAndSettle();
+    expect(find.text('Private matinee'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('profile fetch retries transient failures', (tester) async {
     await _pumpShell(tester, authenticated: true, userFetchFailures: 2);
     HomeView home() => tester.widget<HomeView>(find.byType(HomeView));
@@ -1722,7 +1850,12 @@ _pumpShell(
   return (navigator: navigator, home: home, management: management);
 }
 
-class _HomeGateway implements HomeGateway {
+class _HomeGateway implements HomeGateway, SpotlightProvider {
+  @override
+  SpotlightSession? spotlightSession(String userId) => null;
+  final membershipPages = <int>[];
+  final membershipQueries = <String?>[];
+  Future<RoomsPage>? pendingMemberships;
   @override
   final ValueNotifier<int> sessionChanges = ValueNotifier<int>(0);
   Future<SyncTvRoom>? pendingFavorite;
@@ -1806,12 +1939,19 @@ class _HomeGateway implements HomeGateway {
   Future<RoomsPage> getJoinedRooms({
     required int page,
     required int pageSize,
-  }) async => RoomsPage(
-    rooms: joinedRooms,
-    total: joinedRooms.length,
-    page: page,
-    pageSize: pageSize,
-  );
+    String? search,
+  }) async {
+    membershipPages.add(page);
+    membershipQueries.add(search);
+    return pendingMemberships ??
+        RoomsPage(
+          rooms: joinedRooms,
+          total: joinedRooms.length,
+          page: page,
+          pageSize: pageSize,
+        );
+  }
+
   @override
   Future<SyncTvRoom> getRoom(String roomId) {
     roomLookups.add(roomId);

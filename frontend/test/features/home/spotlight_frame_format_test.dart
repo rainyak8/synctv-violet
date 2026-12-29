@@ -31,6 +31,29 @@ Uint8List _mp4({bool selfContained = true, bool fastStart = true}) {
 }
 
 void main() {
+  test('a cover needs scene detail beyond a logo, subtitle or gradient', () {
+    bool accepted(int Function(int, int) pixel) {
+      final rgba = Uint8List(64 * 36 * 4);
+      for (var i = 0; i < rgba.length; i += 4) {
+        final value = pixel((i ~/ 4) % 64, i ~/ 256);
+        rgba[i] = rgba[i + 1] = rgba[i + 2] = value;
+        rgba[i + 3] = 255;
+      }
+      return hasVideoSceneDetail(rgba, 64, 36);
+    }
+
+    expect(accepted((x, y) => 0), isFalse);
+    expect(accepted((x, y) => 238), isFalse);
+    expect(accepted((x, y) => 12 + x * 3), isFalse);
+    expect(accepted((x, y) => y > 30 && x.isEven ? 220 : 8), isFalse);
+    expect(
+      accepted((x, y) => x >= 26 && x < 38 && y >= 13 && y < 23 ? 5 : 240),
+      isFalse,
+    );
+    expect(accepted((x, y) => (x ~/ 4 + y ~/ 5).isEven ? 45 : 192), isTrue);
+    expect(hasVideoSceneDetail(Uint8List(0), 64, 36), isFalse);
+  });
+
   test('only same-origin room playback routes may be read', () {
     const origin = 'https://violet.example';
     const route = '/app/api/playback-providers/room_1/direct-url/stream/0';

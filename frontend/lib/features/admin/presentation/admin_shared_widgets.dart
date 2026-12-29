@@ -221,35 +221,18 @@ class _InfoLine extends StatelessWidget {
   }
 }
 
-class _RoomCoverPreview extends StatelessWidget {
-  const _RoomCoverPreview({required this.room});
-
-  final SyncTvRoom room;
+class _RoomIcon extends StatelessWidget {
+  const _RoomIcon();
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final fallback = ColoredBox(
-      color: theme.colorScheme.primary.withValues(alpha: 0.12),
-      child: Icon(
-        Icons.meeting_room_outlined,
-        color: theme.colorScheme.primary,
-      ),
-    );
-    if (room.coverUrl.isEmpty) {
-      return AppPanelSurface(
-        width: 96,
-        height: 64,
-        borderRadius: BorderRadius.circular(8),
-        child: fallback,
-      );
-    }
-    return AppImageThumbnail(
-      url: context.resourceUrlResolver.resolve(room.coverUrl),
+    final color = Theme.of(context).colorScheme.primary;
+    return AppPanelSurface(
       width: 96,
       height: 64,
       borderRadius: BorderRadius.circular(8),
-      errorChild: fallback,
+      color: color.withValues(alpha: 0.12),
+      child: Icon(Icons.meeting_room_outlined, color: color),
     );
   }
 }

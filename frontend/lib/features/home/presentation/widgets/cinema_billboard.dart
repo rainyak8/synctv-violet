@@ -18,29 +18,6 @@ double cinemaContentWidth(double width, {required bool short}) => short
 double shortCinemaTitleSize(Size size) =>
     (size.height * 0.096).clamp(28.0, 42.0);
 
-/// A decorative local still. Unlike a room preview it has no media attribution
-/// and can be drawn before sign-in, or while a room cover is loading.
-class CinemaStill extends StatelessWidget {
-  const CinemaStill({super.key});
-
-  // If an offline client misses the asset, retain a readable dark stage.
-  static void _onError(Object _, StackTrace? _) {}
-
-  @override
-  Widget build(BuildContext context) => const DecoratedBox(
-    decoration: BoxDecoration(
-      color: Color(0xff111111),
-      image: DecorationImage(
-        image: AssetImage('assets/artwork/violet-hero.jpg'),
-        fit: BoxFit.cover,
-        // Keep the subject in frame when cropping to portrait.
-        alignment: Alignment(0.44, -0.12),
-        onError: _onError,
-      ),
-    ),
-  );
-}
-
 /// Room actions stay in the normal layout so a narrow screen or larger text
 /// can grow the cover without clipping the title, actions or focus targets.
 class CinemaBillboard extends StatelessWidget {

@@ -14,7 +14,7 @@ const _poster =
     '/api/providers/synology/image?kind=poster&serverId=s&itemId=12&mediaType=movie';
 const _proxy = '/api/playback-providers/$_room';
 const _signed = 'sig=s&uid=user_1&exp=4102444800';
-const _stream = '$_base$_proxy/alist/v1/file-streams/direct/0?$_signed';
+const _stream = '$_base$_proxy/alist/v1/files/direct/0?$_signed';
 
 SyncTvRoom _access({bool explicit = true}) => SyncTvRoom(
   roomId: _room,
@@ -111,8 +111,6 @@ void main() {
     }
   });
 
-  Uri? poster(RoomMediaEntry? entry) =>
-      libraryPosterUri(_server, _room, _media, entry);
   Uri? frame(RoomMediaEntry? entry) =>
       roomFrameUri(_server, _room, _media, entry);
 
@@ -130,7 +128,7 @@ void main() {
     }
   });
 
-  test('parental control and insecure servers suppress both images', () {
+  test('parental control and insecure servers suppress video frames', () {
     final media = _item(_poster).copyWith(
       metadata: {
         'provider': {
@@ -148,10 +146,8 @@ void main() {
         },
       },
     );
-    expect(poster(protected), isNull);
     expect(frame(protected), isNull);
     final http = Uri.parse('http://example.test/tv');
-    expect(libraryPosterUri(http, _room, _media, _item(_poster)), isNull);
     expect(
       roomFrameUri(
         http,
@@ -163,174 +159,23 @@ void main() {
     );
   });
 
-  test('library posters must belong to this room, media, and provider', () {
-    final item = _item(_poster);
-    expect(poster(item), Uri.parse('$_base$_poster'));
-    expect(poster(_item('$_base$_poster')), Uri.parse('$_base$_poster'));
-    expect(poster(item.copyWith(id: 'med_B')), isNull);
-    expect(poster(item.copyWith(roomId: 'room_B')), isNull);
-    expect(
-      poster(
-        item.copyWith(sourceProvider: SourceProvider.SOURCE_PROVIDER_FNOS),
-      ),
-      isNull,
-    );
-    expect(
-      poster(
-        item.copyWith(
-          availability:
-              ResourceAvailability.RESOURCE_AVAILABILITY_CREATOR_INACTIVE,
+  test('provider posters, uploads and thumbnails cannot supply a frame', () {
+    final item = _item(_poster)
+        .copyWith(coverUrl: _poster, thumbnailUrl: _poster);
+    expect(frame(item), isNull);
+    for (final url in [
+      _poster,
+      '$_proxy/fnos/v1/thumbnail?$_signed',
+      '$_proxy/fnos/v1/poster.webp?$_signed',
+    ]) {
+      expect(
+        frame(
+          _playing(url: url, provider: SourceProvider.SOURCE_PROVIDER_FNOS),
         ),
-      ),
-      isNull,
-    );
-    expect(poster(item.copyWith(headers: {'custom': 'value'})), isNull);
-    expect(
-      poster(
-        item.copyWith(
-          thumbnailUrl: _poster,
-          coverUrl: _poster,
-          name: _poster,
-          metadata: {
-            'provider': {
-              'synology': {'backdropUrl': _poster},
-            },
-          },
-        ),
-      ),
-      isNull,
-    );
-    expect(poster(_item(null)), isNull);
-    expect(poster(_item(12)), isNull);
-    expect(poster(null), isNull);
+        isNull,
+      );
+    }
   });
-
-  test('Synology ID lookup requires matching library metadata and no path', () {
-    const source = {
-      'type': 'libraryItem',
-      'serverId': 's',
-      'itemId': 12,
-      'kind': 'movie',
-    };
-    final item = _item(null).copyWith(sourceConfig: source);
-    expect(poster(item), Uri.parse('$_base$_poster'));
-    expect(
-      poster(item.copyWith(sourceConfig: {...source, 'itemId': 13})),
-      isNull,
-    );
-    expect(
-      poster(item.copyWith(sourceConfig: {...source, 'serverId': 's/path'})),
-      isNull,
-    );
-    expect(
-      poster(item.copyWith(sourceConfig: {...source, 'type': 'file'})),
-      isNull,
-    );
-    expect(
-      poster(
-        _item(_poster).copyWith(sourceConfig: {...source, 'serverId': 's2'}),
-      ),
-      isNull,
-    );
-    expect(
-      poster(_item('https://other.test/image').copyWith(sourceConfig: source)),
-      isNull,
-    );
-  });
-
-  test('only the FNOS library branch may identify a poster', () {
-    const url = '$_proxy/fnos/v1/thumbnail?$_signed';
-    Uri? read(Object data) => poster(
-      _playing(
-        provider: SourceProvider.SOURCE_PROVIDER_FNOS,
-        metadata: {
-          'playbackMetadata': {'fnos': data},
-        },
-      ),
-    );
-    expect(
-      read({
-        'media': {'posterUrl': url},
-      }),
-      Uri.parse('$_base$url'),
-    );
-    const opaque = '$_proxy/fnos/ver.4-abc_2/poster.webp?$_signed';
-    expect(
-      read({
-        'media': {'posterUrl': opaque},
-      }),
-      Uri.parse('$_base$opaque'),
-    );
-    const endpoint =
-        '/api/providers/fnos/thumbnail?serverId=s&imagePath=img123&width=720';
-    expect(
-      read({
-        'media': {'posterUrl': endpoint},
-      }),
-      Uri.parse('$_base$endpoint'),
-    );
-    expect(
-      read({
-        'file': {'posterUrl': url},
-      }),
-      isNull,
-    );
-    expect(
-      read({
-        'media': {'posterUrl': _poster},
-      }),
-      isNull,
-    );
-    expect(
-      read({
-        'media': {'posterUrl': url.replaceFirst(_room, 'room_B')},
-      }),
-      isNull,
-    );
-    expect(
-      read({
-        'media': {'posterUrl': '$url&rid=room_B'},
-      }),
-      isNull,
-    );
-    expect(
-      read({
-        'media': {
-          'posterUrl':
-              '/api/providers/fnos/thumbnail?serverId=s&imagePath=local.jpg',
-        },
-      }),
-      isNull,
-    );
-  });
-
-  test(
-    'poster URLs reject private files, ambiguous selectors and foreign servers',
-    () {
-      for (final value in [
-        'poster.jpg',
-        '//example.test$_poster',
-        'file:///private/poster',
-        'https://example.test$_poster',
-        'https://example.test.evil.test/tv$_poster',
-        'https://other@example.test/tv$_poster',
-        'http://example.test/tv$_poster',
-        'https://example.test:444/tv$_poster',
-        '$_base/other/..$_poster',
-        '$_base/%2e%2e/tv$_poster',
-        '$_base\\$_poster',
-        '$_poster#fragment',
-        '$_poster&path=private',
-        '$_poster&kind=file',
-        '$_poster&%6bind=file',
-        _poster.replaceFirst('12', '14'),
-        _poster.replaceFirst('poster', 'file'),
-        _poster.replaceFirst('image', 'logout'),
-      ]) {
-        expect(poster(_item(value)), isNull);
-      }
-    },
-  );
 
   test('AList still accepts the exact file or its signed MKV wrapper', () {
     const direct = '$_proxy/alist/v1/files/direct/0?$_signed';
@@ -338,9 +183,21 @@ void main() {
     const wrapper = '/api/violet-mkv/v1/master.m3u8$file';
     expect(frame(_playing(url: direct)), Uri.parse('$_base$direct'));
     expect(
+      frame(_playing(url: direct.replaceFirst('/files/', '/file-streams/'))),
+      isNull,
+    );
+    expect(
       frame(_playing(url: wrapper, format: 'hls')),
       Uri.parse('$_base$file'),
     );
+    for (final mode in ['hevc-master', 'hevc-external']) {
+      expect(
+        frame(
+          _playing(url: wrapper.replaceFirst('master', mode), format: 'hls'),
+        ),
+        Uri.parse('$_base$file'),
+      );
+    }
     for (final value in [
       file,
       wrapper.replaceFirst('master', 'other'),
@@ -392,8 +249,16 @@ void main() {
 
   test('only server-selected signed progressive resources are eligible', () {
     expect(frame(_playing()), Uri.parse(_stream));
-    const opaque = '$_proxy/alist/ver.7-X~e/stream.mp4?$_signed';
-    expect(frame(_playing(url: opaque)), Uri.parse('$_base$opaque'));
+    const opaque = '$_proxy/direct-url/ver.7-X~e/stream.mp4?$_signed';
+    expect(
+      frame(
+        _playing(
+          url: opaque,
+          provider: SourceProvider.SOURCE_PROVIDER_DIRECT_URL,
+        ),
+      ),
+      Uri.parse('$_base$opaque'),
+    );
     const direct =
         '$_proxy/direct-url/v1/streams/original/0?$_signed&rid=$_room';
     expect(
@@ -447,7 +312,7 @@ void main() {
         _stream.replaceFirst(_base, 'https://example.invalid'),
         _stream.replaceFirst(_room, 'room_B'),
         _stream.replaceFirst(_room, 'room_AA'),
-        _stream.replaceFirst('file-streams', 'hls-manifests'),
+        _stream.replaceFirst('files', 'hls-manifests'),
         _stream.replaceFirst('direct', 'dash'),
         _stream.replaceFirst('direct', 'live'),
         _stream.replaceFirst('direct', 'direct/../direct'),

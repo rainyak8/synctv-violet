@@ -8,6 +8,8 @@ import 'package:synctv_app/l10n/l10n.dart';
 import 'package:synctv_app/src/generated/proto/client.pbenum.dart'
     as client_enum;
 import 'package:synctv_app/core/presentation/widgets/app_form_controls.dart';
+import 'package:synctv_app/core/presentation/media_title.dart';
+import 'package:synctv_app/core/presentation/widgets/cinema_backdrop.dart';
 import 'package:synctv_app/features/home/presentation/widgets/cinema_room_card.dart';
 
 import '../../../../test_app.dart';
@@ -61,7 +63,7 @@ CinemaRoomCard _card({
 }
 
 void main() {
-  testWidgets('room art immediately yields to the local scene on access loss', (
+  testWidgets('room art immediately yields to text on access loss', (
     tester,
   ) async {
     final recorder = ui.PictureRecorder();
@@ -70,12 +72,16 @@ void main() {
     final image = picture.toImageSync(160, 90);
     picture.dispose();
     addTearDown(image.dispose);
-    const fallback = Key('local-room-scene');
-    Widget card({bool banned = false, bool blocked = false}) => _app(
+    Widget card({
+      bool banned = false,
+      bool blocked = false,
+      bool joined = true,
+    }) => _app(
       CinemaRoomCard(
         roomName: 'Open cinema',
+        joined: joined,
+        media: const MediaTitle('Our series', episode: 'S01E02'),
         artwork: (image: image, sourceLabel: 'Video frame'),
-        placeholder: const ColoredBox(key: fallback, color: Colors.black),
         onlineMemberCount: 2,
         onlineGuestCount: 0,
         creatorBlocked: blocked,
@@ -87,14 +93,71 @@ void main() {
     final frame = find.byWidgetPredicate(
       (widget) => widget is RawImage && widget.image == image,
     );
-    for (final restricted in [card(banned: true), card(blocked: true)]) {
+    for (final restricted in [
+      card(banned: true),
+      card(blocked: true),
+      card(joined: false),
+    ]) {
       await tester.pumpWidget(card());
       expect(frame, findsOneWidget);
-      expect(find.byKey(fallback), findsNothing);
+      expect(find.text('Our series'), findsOneWidget);
+      expect(find.text('S01E02'), findsOneWidget);
+      expect(find.byType(CinemaBackdrop), findsNothing);
       await tester.pumpWidget(restricted);
       expect(frame, findsNothing);
-      expect(find.byKey(fallback), findsOneWidget);
+      expect(find.text('Our series'), findsNothing);
+      expect(find.text('S01E02'), findsNothing);
+      expect(find.byType(CinemaBackdrop), findsOneWidget);
     }
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('episode remains visible on compact and detailed cards', (
+    tester,
+  ) async {
+    for (final height in [184.0, 318.0]) {
+      await tester.pumpWidget(
+        _app(
+          CinemaRoomCard(
+            roomName: 'Our cinema',
+            media: MediaTitle('Long series title ' * 10, episode: 'S01E02'),
+            joined: true,
+            onlineMemberCount: 1,
+            onlineGuestCount: 0,
+            onTap: () {},
+          ),
+          height: height,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Our cinema'), findsOneWidget);
+      expect(find.text('S01E02'), findsOneWidget);
+      final code = tester.getRect(find.text('S01E02'));
+      expect(code.right, lessThanOrEqualTo(340));
+      expect(code.bottom, lessThanOrEqualTo(height));
+      expect(tester.takeException(), isNull);
+    }
+  });
+
+  testWidgets('billboard identifies the episode and its room', (tester) async {
+    await tester.pumpWidget(
+      _app(
+        CinemaRoomCard(
+          spotlight: true,
+          roomName: 'Two seats',
+          media: const MediaTitle('午夜的倾心旋律', year: '2026', episode: 'S01E01'),
+          joined: true,
+          onlineMemberCount: 2,
+          onlineGuestCount: 0,
+          onTap: () {},
+        ),
+        height: 540,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('午夜的倾心旋律'), findsOneWidget);
+    expect(find.textContaining('Two seats'), findsOneWidget);
+    expect(find.text('2026  ·  S01E01'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -202,7 +265,6 @@ void main() {
           onlineMemberCount: 1,
           onlineGuestCount: 0,
           artwork: active ? (image: image, sourceLabel: 'Video frame') : null,
-          placeholder: const ColoredBox(color: Colors.black),
           onTap: () {},
         ),
         height: 540,
@@ -234,7 +296,7 @@ void main() {
       picture.dispose();
       addTearDown(image.dispose);
       addTearDown(tester.view.reset);
-      const source = 'Library poster';
+      const source = 'Video still';
       for (final (width, height, scale) in [
         (1366.0, 768.0, 1.0),
         (568.0, 320.0, 1.0),
@@ -273,7 +335,6 @@ void main() {
                     artwork: loaded
                         ? (image: image, sourceLabel: source)
                         : null,
-                    placeholder: const ColoredBox(color: Colors.black),
                     onTap: () {},
                     onFavoritePressed: () {},
                   ),
@@ -321,7 +382,6 @@ void main() {
           joined: true,
           onlineMemberCount: 8,
           onlineGuestCount: 2,
-          placeholder: const ColoredBox(color: Colors.black),
           onTap: () {},
         ),
       ),
@@ -359,10 +419,61 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('ultrawide spotlights preserve the scene and the action target', (
+    tester,
+  ) async {
+    final recorder = ui.PictureRecorder();
+    ui.Canvas(recorder);
+    final picture = recorder.endRecording();
+    final image = picture.toImageSync(320, 180);
+    picture.dispose();
+    addTearDown(image.dispose);
+    addTearDown(tester.view.reset);
+    for (final size in const [
+      Size(1366, 445),
+      Size(2560, 600),
+      Size(3840, 900),
+    ]) {
+      tester.view
+        ..physicalSize = size
+        ..devicePixelRatio = 1;
+      Widget card({required bool loaded}) => MaterialApp(
+        locale: const Locale('en'),
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: Scaffold(
+          body: SizedBox.expand(
+            child: CinemaRoomCard(
+              roomName: 'Two seats',
+              joined: true,
+              spotlight: true,
+              onlineMemberCount: 0,
+              onlineGuestCount: 0,
+              artwork: loaded
+                  ? (image: image, sourceLabel: 'Video still')
+                  : null,
+              onTap: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpWidget(card(loaded: false));
+      final play = find.byType(AppOverlayActionButton);
+      final before = tester.getRect(play);
+      await tester.pumpWidget(card(loaded: true));
+      final frame = tester.getRect(find.byType(RawImage));
+      expect(frame.width / frame.height, closeTo(16 / 9 * 1.16, .01));
+      expect(frame.center.dx, greaterThan(size.width * .5));
+      expect(frame.right, lessThanOrEqualTo(size.width));
+      expect(tester.getRect(play), before);
+      expect(tester.takeException(), isNull);
+    }
+  });
+
   testWidgets('wide spotlight stills keep their framing above phone actions', (
     tester,
   ) async {
-    const source = 'Library poster';
+    const source = 'Video still';
     Widget card([ui.Image? image]) => _app(
       CinemaRoomCard(
         spotlight: true,
@@ -372,7 +483,6 @@ void main() {
         onlineMemberCount: 2,
         onlineGuestCount: 0,
         artwork: image == null ? null : (image: image, sourceLabel: source),
-        placeholder: const ColoredBox(color: Colors.black),
         onTap: () {},
       ),
       height: 530,
@@ -427,7 +537,6 @@ void main() {
           isBanned: banned,
           onlineMemberCount: 8,
           onlineGuestCount: 2,
-          placeholder: const ColoredBox(color: Colors.black),
           onTap: () => opens++,
           onLongPress: () => holds++,
         ),
@@ -502,7 +611,6 @@ void main() {
                   joined: true,
                   onlineMemberCount: 2,
                   onlineGuestCount: 0,
-                  placeholder: const ColoredBox(color: Colors.black),
                   onTap: () {},
                   onFavoritePressed: () {},
                 ),
@@ -575,7 +683,6 @@ void main() {
           creatorBlocked: blocked,
           onlineMemberCount: 8,
           onlineGuestCount: 2,
-          placeholder: const ColoredBox(color: Colors.black),
           onTap: () => opens++,
           onLongPress: () => holds++,
         ),

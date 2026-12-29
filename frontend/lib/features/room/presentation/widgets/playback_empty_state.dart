@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:synctv_app/core/presentation/media_title.dart';
 import 'package:synctv_app/features/room/presentation/room_shell_view.dart';
 import 'package:synctv_app/theme/app_colors.dart';
 import 'package:synctv_app/theme/violet_mark.dart';
@@ -62,7 +63,7 @@ class PlaybackEmptyState extends StatelessWidget {
         hasPlayback &&
         (safeTitle || loadingAction != null)) {
       return _LoadingMedia(
-        title: safeTitle ? title : null,
+        title: safeTitle ? mediaDisplayTitle(title) : null,
         label: message,
         action: loadingAction,
       );
@@ -390,8 +391,7 @@ class _LoadingMediaState extends State<_LoadingMedia> {
   }
 }
 
-/// Only the idle room gets a cover. Keep the surface black while a source
-/// loads, on errors and in the compact picture-in-picture window.
+/// The idle room has no playback frame. Show its title and status on black.
 class _WaitingRoom extends StatelessWidget {
   const _WaitingRoom({required this.title, required this.message});
 
@@ -407,30 +407,7 @@ class _WaitingRoom extends StatelessWidget {
           width: double.infinity,
           child: AspectRatio(
             aspectRatio: 2.1,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                image: DecorationImage(
-                  image: const AssetImage('assets/artwork/violet-hero.jpg'),
-                  fit: BoxFit.cover,
-                  alignment: const Alignment(0.44, -0.12),
-                  // Keep the title on black if the local cover is unavailable.
-                  onError: (_, _) {},
-                ),
-              ),
-              child: DecoratedBox(
-                decoration: const BoxDecoration(
-                  gradient: LinearGradient(
-                    colors: [
-                      Color(0xCF000000),
-                      Color(0x99000000),
-                      Color(0x19000000),
-                    ],
-                    stops: [0, 0.38, 0.75],
-                  ),
-                ),
-                child: LayoutBuilder(builder: _buildTitle),
-              ),
-            ),
+            child: LayoutBuilder(builder: _buildTitle),
           ),
         ),
       ),
@@ -446,7 +423,7 @@ class _WaitingRoom extends StatelessWidget {
       child: AppSingleChildScrollView(
         padding: EdgeInsets.symmetric(horizontal: width * 0.06, vertical: 12),
         child: SizedBox(
-          width: width * 0.54,
+          width: width * 0.88,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,

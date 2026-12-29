@@ -17,6 +17,7 @@ Future<StillPixels?> decodeVideoStill(
   double seconds, {
   web.AbortSignal? signal,
   void Function()? onUnusableSample,
+  bool Function(Uint8List rgba, int width, int height)? acceptFrame,
 }) async {
   if (signal?.aborted == true || !seconds.isFinite || seconds < 0) return null;
   if (!isInlineVideo(bytes, mimeType)) {
@@ -55,7 +56,8 @@ Future<StillPixels?> decodeVideoStill(
         pixels.offsetInBytes,
         pixels.lengthInBytes,
       );
-      if (!isBlackVideoStill(rgba)) {
+      if (!isBlackVideoStill(rgba) &&
+          (acceptFrame == null || acceptFrame(rgba, width, height))) {
         return finish((rgba: rgba, width: width, height: height));
       }
       // Stay inside the already buffered local blob and retain the

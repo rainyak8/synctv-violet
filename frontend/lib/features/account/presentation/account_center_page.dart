@@ -1988,7 +1988,7 @@ class _AccountCenterPageBase extends State<AccountCenterPage> {
             for (final room in rooms)
               AppTile(
                 contentPadding: EdgeInsets.zero,
-                prefix: _RoomCoverThumb(room: room, size: 36),
+                prefix: const _RoomIcon(compact: true),
                 title: Text(
                   room.roomName,
                   maxLines: 1,

@@ -46,7 +46,10 @@ SyncTvRoom _member({bool visible = true}) => SyncTvRoom(
   myPermissions: RoomEffectivePermissions.browseLibrary,
 );
 
-RoomPlaylistItem _library({bool restricted = false}) => RoomPlaylistItem(
+RoomPlaylistItem _library({
+  bool restricted = false,
+  int version = 1,
+}) => RoomPlaylistItem(
   id: _playlist,
   roomId: _room,
   name: '',
@@ -59,10 +62,16 @@ RoomPlaylistItem _library({bool restricted = false}) => RoomPlaylistItem(
             .PlaylistBrowseAccessMode
             .PLAYLIST_BROWSE_ACCESS_MODE_ROOM_MEMBERS,
   metadata: const {'isDynamic': true},
-  version: 1,
+  version: version,
 );
 
-PlaybackNotice _state(String hash, {double position = 0}) {
+PlaybackNotice _state(
+  String hash, {
+  double position = 0,
+  bool playing = true,
+  String cursor = '',
+  int? version,
+}) {
   final target = providerTargetToBase64(
     client.ProviderTarget(
       alist: client.AlistTarget(
@@ -73,7 +82,9 @@ PlaybackNotice _state(String hash, {double position = 0}) {
   return RoomResourceChanged(
     version: '1',
     snapshot: SyncTvPlaybackStatus(
-      isPlaying: true,
+      isPlaying: playing,
+      version: version,
+      historyCursorId: cursor,
       currentTime: position,
       playingPlaylistId: _playlist,
       targetHash: hash,
@@ -91,10 +102,15 @@ PlaybackNotice _state(String hash, {double position = 0}) {
 
 // A resolved watch carries the playlist ID and signed resource, without
 // replaying the timing fields or the encoded target from playback-state.
-PlaybackNotice _snapshot({String url = _direct, String id = _playlist}) {
+PlaybackNotice _snapshot({
+  String url = _direct,
+  String id = _playlist,
+  String title = '',
+}) {
   final playback = client.Playback(
     roomId: _room,
     playlistId: id,
+    name: title,
     provider: _alist,
     defaultMode: 'proxy_direct',
   );
@@ -126,13 +142,17 @@ class _Preview {
   bool current = true;
   bool allowed = true;
   Future<bool>? gate;
+  Future<bool>? visibility;
   RoomPlaylistItem item = _library();
   PlaybackNotice playback = _snapshot();
   Stream<ui.Image>? pending;
   StillAccess checkResult = StillAccess.current;
-  final checked = <String>[];
+  final checked = <String?>[];
   int playbackReads = 0;
   int fallbacks = 0;
+  int settled = 0;
+  final histories = <String>[];
+  Stream<SpotlightPreview>? stopped;
 
   late final controller = SpotlightController(
     SpotlightSession(
@@ -141,7 +161,20 @@ class _Preview {
       server: Uri.parse(_base),
       isCurrent: () => current,
       checkAccess: (_) => gate ?? Future.value(allowed),
+      checkMemberVisibility: (_) => visibility ?? Future.value(allowed),
       watchState: (_) => events.stream,
+      stoppedStill: (_, cursor) {
+        histories.add(cursor);
+        return stopped ??
+            Stream.value((
+              frame: (image: _frame(), frameId: '7' * 32),
+              title: 'episode-01.mp4',
+            ));
+      },
+      checkStoppedStill: (_, cursor, frameId) async {
+        checked.add(frameId);
+        return checkResult;
+      },
       getPlaylist: (_, _) async => item,
       watchPlayback: (_) {
         playbackReads++;
@@ -163,9 +196,9 @@ class _Preview {
         throw StateError('Unexpected static media');
       },
       still: (_, _) => _unexpected(),
-      poster: (_) => _unexpected(),
     ),
     _room,
+    onSettled: () => settled++,
   );
 
   Stream<ui.Image> _unexpected() {
@@ -202,6 +235,194 @@ void _testPreview(
 }
 
 void main() {
+  _testPreview('a valid empty state releases its first slot only once', (
+    tester,
+    p,
+  ) async {
+    await p.start(tester);
+    expect(p.settled, 0);
+    p.events.add(_state(_first, playing: false));
+    expect(p.settled, 1);
+    await p.play(tester, _second);
+    expect(p.controller.image, isNotNull);
+    expect(p.settled, 1);
+  });
+
+  _testPreview('a valid no-image response releases its first slot', (
+    tester,
+    p,
+  ) async {
+    p.pending = const Stream.empty();
+    await p.start(tester);
+    await p.play(tester, _first);
+    expect(p.controller.image, isNull);
+    expect(p.settled, 1);
+  });
+
+  _testPreview('a denied item leaves room for the next visible card', (
+    tester,
+    p,
+  ) async {
+    p.pending = Stream.error(StateError('unavailable entry'));
+    await p.start(tester);
+    await p.play(tester, _first);
+    expect(p.settled, 1);
+    expect(p.controller.image, isNull);
+    expect(p.controller.mediaName, isNull);
+    expect(p.events.hasListener, isTrue);
+    p.pending = null;
+    await p.play(tester, _second);
+    expect(p.controller.image, isNotNull);
+    expect(p.settled, 1);
+  });
+
+  _testPreview(
+    'a source edit invalidates a displayed episode on the light check',
+    (tester, p) async {
+      await p.start(tester);
+      p.playback = _snapshot(title: 'episode-01.mp4');
+      await p.play(tester, _first);
+      final prior = p.controller.image!;
+      p.item = _library(version: 2);
+      p.pending = const Stream.empty();
+      await tester.pump(const Duration(seconds: 15));
+      await tester.pump();
+      expect(prior.debugDisposed, isTrue);
+      expect(p.controller.image, isNull);
+      expect(p.controller.mediaName, isNull);
+    },
+  );
+
+  _testPreview('a removed member cannot display decoded pixels or a title', (
+    tester,
+    p,
+  ) async {
+    final pending = Completer<bool>();
+    p.visibility = pending.future;
+    p.playback = _snapshot(title: 'episode-01.mp4');
+    await p.start(tester);
+    await p.play(tester, _first);
+    expect(p.requests, hasLength(1));
+    expect(p.controller.image, isNull);
+    expect(p.controller.mediaName, isNull);
+    pending.complete(false);
+    await tester.pump();
+    expect(p.settled, 0);
+    expect(p.events.hasListener, isFalse);
+    expect(p.controller.image, isNull);
+    expect(p.controller.mediaName, isNull);
+  });
+
+  _testPreview(
+    'a delayed prior playback version cannot replace a new episode',
+    (tester, p) async {
+      await p.start(tester);
+      p.playback = _snapshot(title: 'episode-02.mkv');
+      p.events.add(_state(_second, version: 12));
+      await tester.pump(_settle);
+      await tester.pump();
+      final current = p.controller.image!;
+      p.events.add(_state(_first, version: 11));
+      await tester.pump(_settle);
+      expect(p.controller.image, same(current));
+      expect(p.controller.mediaName, 'episode-02.mkv');
+      expect(p.requests, hasLength(1));
+    },
+  );
+  PlaybackNotice stopped(String cursor) => RoomResourceChanged(
+    version: '3',
+    snapshot: SyncTvPlaybackStatus(historyCursorId: cursor),
+  );
+
+  _testPreview(
+    'only a fully stopped authorized cursor can restore the last episode',
+    (tester, p) async {
+      await p.start(tester);
+      for (final cursor in ['', 'med_A', 'ph_x/y', 'ph_x?m=1']) {
+        p.events.add(stopped(cursor));
+        await tester.pump(_settle);
+      }
+      expect(p.histories, isEmpty);
+      p.events.add(stopped('ph_1'));
+      await tester.pump(_settle);
+      await tester.pump();
+      final previous = p.controller.image!;
+      expect(p.histories, ['ph_1']);
+      expect(p.controller.mediaName, 'episode-01.mp4');
+      expect(p.playbackReads, 0);
+      expect(p.requests, isEmpty);
+      p.events.add(_state(_second, playing: false, cursor: 'ph_2'));
+      expect(previous.debugDisposed, isTrue);
+      expect(p.controller.image, isNull);
+      expect(p.controller.mediaName, isNull);
+      await tester.pump(_settle);
+      expect(p.histories, ['ph_1']);
+    },
+  );
+
+  _testPreview(
+    'a late stopped request cannot rename or paint the next episode',
+    (tester, p) async {
+      await p.start(tester);
+      final pending = StreamController<SpotlightPreview>.broadcast(sync: true);
+      p.stopped = pending.stream;
+      p.events.add(stopped('ph_1'));
+      await tester.pump(_settle);
+      expect(pending.hasListener, isTrue);
+      p.playback = _snapshot(title: 'episode-02.mkv');
+      await p.play(tester, _second);
+      expect(pending.hasListener, isFalse);
+      unawaited(pending.close());
+      expect(p.controller.mediaName, 'episode-02.mkv');
+      expect(p.controller.image, isNotNull);
+      p.current = false;
+      expect(p.controller.mediaName, isNull);
+      expect(p.controller.image, isNull);
+    },
+  );
+
+  _testPreview('revoking history access clears both title and pixels', (
+    tester,
+    p,
+  ) async {
+    await p.start(tester);
+    p.events.add(stopped('ph_1'));
+    await tester.pump(_settle);
+    await tester.pump();
+    final prior = p.controller.image!;
+    p.checkResult = StillAccess.denied;
+    await tester.pump(const Duration(seconds: 15));
+    expect(prior.debugDisposed, isTrue);
+    expect(p.controller.image, isNull);
+    expect(p.controller.mediaName, isNull);
+    expect(p.checked, ['7' * 32]);
+  });
+
+  _testPreview(
+    'empty verified video leaves a title and never reuses a previous image',
+    (tester, p) async {
+      await p.start(tester);
+      await p.play(tester, _first);
+      final prior = p.controller.image!;
+      p.stopped = Stream.value((frame: null, title: 'black.mp4'));
+      p.events.add(stopped('ph_2'));
+      await tester.pump(_settle);
+      await tester.pump();
+      expect(prior.debugDisposed, isTrue);
+      expect(p.controller.image, isNull);
+      expect(p.controller.mediaName, 'black.mp4');
+      await tester.pump(const Duration(seconds: 15));
+      expect(p.histories, ['ph_2']);
+      expect(p.checked, [null]);
+      expect(p.controller.mediaName, 'black.mp4');
+      p.checkResult = StillAccess.denied;
+      await tester.pump(const Duration(seconds: 15));
+      expect(p.controller.mediaName, isNull);
+      p.events.add(stopped(''));
+      expect(p.controller.mediaName, isNull);
+    },
+  );
+
   test('private room previews are confined to eligible member cards', () {
     final room = _member();
     final found = room.copyWith(discoveryAccess: _enter);
@@ -270,17 +491,38 @@ void main() {
     expect(p.playbackReads, 0);
   });
 
+  _testPreview('a paused member episode is reauthorized for its exact target', (
+    tester,
+    p,
+  ) async {
+    await p.start(tester);
+    await p.play(tester, _first);
+    final playing = p.controller.image!;
+    p.events.add(_state(_first, position: 75, playing: false, cursor: 'first'));
+    expect(playing.debugDisposed, isTrue);
+    await tester.pump(_settle);
+    final paused = p.controller.image!;
+    expect(p.requests.map((r) => r.$2), [_first, _first]);
+    p.pending = const Stream.empty();
+    p.events.add(
+      _state(_second, position: 21, playing: false, cursor: 'second'),
+    );
+    await tester.pump(_settle);
+    expect(paused.debugDisposed, isTrue);
+    expect(p.requests.last.$2, _second);
+    expect(p.controller.image, isNull);
+  });
+
   _testPreview('a seek reuses the still until 45 minutes elapse', (
     tester,
     p,
   ) async {
     await p.start(tester);
     await p.play(tester, _first);
-    final frame = p.controller.image!.image;
-    expect(p.controller.image!.isPoster, isFalse);
+    final frame = p.controller.image!;
     p.events.add(_state(_first, position: 1500));
     await tester.pump(const Duration(minutes: 44, seconds: 59));
-    expect(p.controller.image!.image, same(frame));
+    expect(p.controller.image!, same(frame));
     expect(p.requests, [(Uri.parse(_direct), _first)]);
     await tester.pump(const Duration(seconds: 2));
     await tester.pump();
@@ -298,19 +540,23 @@ void main() {
     await p.start(tester);
     await p.play(tester, _first);
     expect(pending.hasListener, isTrue);
+    expect(p.settled, 0);
     p.pending = null;
     p.playback = _snapshot(url: _wrapper);
     p.events.add(_state(_second));
     expect(pending.hasListener, isFalse);
     expect(p.controller.image, isNull);
     unawaited(pending.close());
+    await tester.pump();
+    expect(p.settled, 0);
     await tester.pump(_settle);
     await tester.pump();
+    expect(p.settled, 1);
     expect(p.requests, [
       (Uri.parse(_direct), _first),
       (Uri.parse('$_base$_files/violet_mkv/0$_query'), _second),
     ]);
-    final image = p.controller.image!.image;
+    final image = p.controller.image!;
     p.events.add(_state(_first));
     expect(image.debugDisposed, isTrue);
     expect(p.controller.image, isNull);
@@ -321,17 +567,17 @@ void main() {
     (tester, p) async {
       await p.start(tester);
       await p.play(tester, _first);
-      final displayed = p.controller.image!.image;
+      final displayed = p.controller.image!;
       p.checkResult = StillAccess.changed;
       await tester.pump(const Duration(seconds: 45));
       expect(p.checked, ['1'.padLeft(32, '0')]);
       expect(displayed.debugDisposed, isTrue);
       expect(p.requests, hasLength(2));
-      final replacement = p.controller.image!.image;
+      final replacement = p.controller.image!;
       p.checkResult = StillAccess.current;
       await tester.pump(const Duration(seconds: 45));
       expect(p.checked.last, '2'.padLeft(32, '0'));
-      expect(p.controller.image!.image, same(replacement));
+      expect(p.controller.image!, same(replacement));
       expect(p.requests, hasLength(2));
     },
   );
@@ -404,9 +650,9 @@ void main() {
   ) async {
     await p.start(tester);
     await p.play(tester, _first);
-    final image = p.controller.image!.image;
+    final image = p.controller.image!;
     p.item = _library(restricted: true);
-    await tester.pump(const Duration(seconds: 45));
+    await tester.pump(const Duration(seconds: 15));
     expect(p.controller.image, isNull);
     expect(image.debugDisposed, isTrue);
     expect(p.requests, hasLength(1));
@@ -443,7 +689,7 @@ void main() {
   ) async {
     await p.start(tester);
     await p.play(tester, _first);
-    final image = p.controller.image!.image;
+    final image = p.controller.image!;
     p.allowed = false;
     await tester.pump(const Duration(seconds: 45));
     expect(p.events.hasListener, isFalse);
@@ -471,7 +717,7 @@ void main() {
   ) async {
     await p.start(tester);
     await p.play(tester, _first);
-    final image = p.controller.image!.image;
+    final image = p.controller.image!;
     p.current = false;
     expect(p.controller.image, isNull);
     await tester.pump(const Duration(seconds: 45));

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
@@ -408,6 +408,17 @@ test('engine font hints use low-priority, base-relative fetches after bootstrap'
 });
 
 // Set CHECK_WEB_FONTS=1 and, for a custom --output, WEB_BUILD_DIR.
+test('release assets do not contain legacy room artwork', {
+  skip: !process.env.WEB_BUILD_DIR && process.env.CHECK_WEB_FONTS !== '1',
+}, () => {
+  const root = process.env.WEB_BUILD_DIR || fileURLToPath(new URL('../build/web/', import.meta.url));
+  const manifest = readFileSync(join(root, 'assets/AssetManifest.bin'));
+  for (const name of ['violet-hero.jpg', 'violet-scenes.webp']) {
+    assert.equal(manifest.includes(name), false, name);
+    assert.equal(existsSync(join(root, 'assets/assets/artwork', name)), false, name);
+  }
+});
+
 test('font hints match the release manifest exactly', {
   skip: process.env.CHECK_WEB_FONTS !== '1',
 }, () => {

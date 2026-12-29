@@ -6,6 +6,7 @@ import 'package:synctv_app/contracts/synctv_models.dart';
 typedef PlaybackNotice = RoomResourceWatchEvent<SyncTvPlaybackStatus>;
 typedef PlaybackWatch = Stream<PlaybackNotice> Function(String roomId);
 typedef SpotlightFrame = ({ui.Image image, String frameId});
+typedef SpotlightPreview = ({SpotlightFrame? frame, String? title});
 
 enum StillAccess { current, changed, denied }
 
@@ -31,6 +32,11 @@ final class PreviewUnavailable implements Exception {
   const PreviewUnavailable();
 }
 
+/// The server verified access and found no representative video frame.
+final class AuthorizedEmptyStill implements Exception {
+  const AuthorizedEmptyStill();
+}
+
 abstract interface class SpotlightProvider {
   SpotlightSession? spotlightSession(String userId);
 }
@@ -41,6 +47,7 @@ class SpotlightSession {
   const SpotlightSession({
     this.generation,
     this.userId = '',
+    this.multiplexed = false,
     this.memberOnly = false,
     this.memberSession,
     required this.server,
@@ -49,37 +56,51 @@ class SpotlightSession {
     required this.watchState,
     required this.getMedia,
     required this.watchPlayback,
-    required this.poster,
     this.still,
     this.getPlaylist,
     this.alistStill,
     this.checkAlistStill,
+    this.stoppedStill,
+    this.checkStoppedStill,
     this.transientFailure,
     this.checkPublicVisibility,
+    this.checkMemberVisibility,
   });
 
   final Uri server;
   final int? generation;
   final String userId;
+  final bool multiplexed;
   final bool memberOnly;
   final SpotlightSession? memberSession;
   final bool Function() isCurrent;
   final bool Function(Object error)? transientFailure;
   final Future<bool> Function(String roomId) checkAccess;
   final Future<bool> Function(String roomId)? checkPublicVisibility;
+  final Future<bool> Function(String roomId)? checkMemberVisibility;
+  Future<bool> Function(String roomId)? get checkVisibility =>
+      memberOnly ? checkMemberVisibility : checkPublicVisibility;
   final PlaybackWatch watchState;
   final Future<RoomMediaItem> Function(String roomId, String mediaId) getMedia;
   final Future<RoomPlaylistItem> Function(String roomId, String playlistId)?
   getPlaylist;
   final Stream<SpotlightFrame> Function(Uri uri, String targetHash)? alistStill;
+  final Stream<SpotlightPreview> Function(String roomId, String cursor)?
+  stoppedStill;
+  // A null frame ID represents an authorized title with no visible pixels.
+  final Future<StillAccess> Function(
+    String roomId,
+    String cursor,
+    String? frameId,
+  )?
+  checkStoppedStill;
   final Future<StillAccess> Function(
     String roomId,
     String id,
     String targetHash,
-    String frameId,
+    String? frameId,
   )?
   checkAlistStill;
   final PlaybackWatch watchPlayback;
-  final Stream<ui.Image> Function(Uri uri) poster;
   final Stream<ui.Image> Function(Uri uri, double seconds)? still;
 }

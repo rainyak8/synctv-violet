@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:synctv_app/l10n/l10n.dart';
 import 'package:synctv_app/src/generated/proto/client.pbenum.dart'
     as client_enum;
+import 'package:synctv_app/core/presentation/media_title.dart';
 import 'package:synctv_app/core/presentation/widgets/app_form_controls.dart';
 import 'package:synctv_app/core/presentation/widgets/cinema_backdrop.dart';
 import 'package:synctv_app/features/home/presentation/widgets/cinema_billboard.dart';
@@ -19,11 +20,10 @@ class CinemaRoomCard extends StatelessWidget {
   final bool spotlight;
   final double navigationInset;
   final SpotlightArtwork? artwork;
-  final Widget? placeholder;
+  final MediaTitle? media;
   final String details;
   final String roomName;
   final String description;
-  final String coverUrl;
   final int onlineMemberCount;
   final int onlineGuestCount;
   final String creatorName;
@@ -47,11 +47,10 @@ class CinemaRoomCard extends StatelessWidget {
     this.spotlight = false,
     this.navigationInset = 0,
     this.artwork,
-    this.placeholder,
+    this.media,
     this.details = '',
     required this.roomName,
     this.description = '',
-    this.coverUrl = '',
     required this.onlineMemberCount,
     required this.onlineGuestCount,
     this.creatorName = '',
@@ -103,7 +102,9 @@ class CinemaRoomCard extends StatelessWidget {
     );
 
     final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
-    final art = !isUnavailable && !creatorBlocked ? artwork : null;
+    final mayPreview = joined && !isUnavailable && !creatorBlocked;
+    final art = mayPreview ? artwork : null;
+    final playing = mayPreview ? media : null;
     final synopsis = description.trim();
     final canRead =
         !spotlight &&
@@ -112,12 +113,9 @@ class CinemaRoomCard extends StatelessWidget {
         onTap != null &&
         synopsis.isNotEmpty;
     final backdrop = _RoomCover(
-      roomName: roomName,
       navigationInset: navigationInset,
-      coverUrl: coverUrl.trim(),
       spotlight: spotlight,
       artwork: art,
-      placeholder: placeholder,
     );
     final favorite = onFavoritePressed == null
         ? null
@@ -244,6 +242,7 @@ class CinemaRoomCard extends StatelessWidget {
             return _Spotlight(
               cover: cover,
               sourceLabel: art?.sourceLabel,
+              media: playing,
               room: this,
               status: statusLabel,
               unavailable: isUnavailable,
@@ -288,6 +287,7 @@ class CinemaRoomCard extends StatelessWidget {
                 ?cue,
                 _CompactRoomCard(
                   roomName: roomName,
+                  media: playing,
                   wide: constraints.maxWidth >= 420 && scale <= 1.25,
                   description: active && roomForDescription && canRead
                       ? synopsis
@@ -324,10 +324,9 @@ class CinemaRoomCard extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Text(
-                      roomName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                    _CardHeading(
+                      roomName: roomName,
+                      media: playing,
                       style: theme.textTheme.titleMedium?.copyWith(
                         fontSize: 17,
                         fontWeight: FontWeight.w700,
@@ -336,10 +335,12 @@ class CinemaRoomCard extends StatelessWidget {
                     const SizedBox(height: 7),
                     _RoomMetadata(
                       stacked: scale > 1.5,
-                      creator: _RoomCreator(
-                        name: creatorName,
-                        avatarUrl: creatorAvatarUrl,
-                      ),
+                      creator: playing == null
+                          ? _RoomCreator(
+                              name: creatorName,
+                              avatarUrl: creatorAvatarUrl,
+                            )
+                          : _RoomLabel(name: roomName),
                       label: audienceText,
                       tooltip: audienceTooltip,
                     ),
@@ -455,10 +456,83 @@ class _PosterCue extends StatelessWidget {
   );
 }
 
+/// Let the name elide first. Adjacent episodes of a long series must remain
+/// distinguishable even in a narrow rail.
+class _CardHeading extends StatelessWidget {
+  const _CardHeading({
+    required this.roomName,
+    required this.media,
+    required this.style,
+  });
+
+  final String roomName;
+  final MediaTitle? media;
+  final TextStyle? style;
+
+  @override
+  Widget build(BuildContext context) {
+    final name = media?.title ?? roomName;
+    final title = Text(
+      name,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: style,
+    );
+    final item = media;
+    if (item == null) return title;
+    final code = item.episode ?? item.year;
+    return AppTooltip(
+      message: item.label,
+      excludeFromSemantics: true,
+      child: code == null
+          ? title
+          : LayoutBuilder(
+              builder: (context, bounds) => Row(
+                children: [
+                  Expanded(child: title),
+                  const SizedBox(width: 6),
+                  ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: bounds.maxWidth * .44,
+                    ),
+                    child: Text(
+                      code,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: style?.copyWith(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 0.35,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+    );
+  }
+}
+
+class _RoomLabel extends StatelessWidget {
+  const _RoomLabel({required this.name, this.color});
+
+  final String name;
+  final Color? color;
+
+  @override
+  Widget build(BuildContext context) => Text(
+    name,
+    maxLines: 1,
+    overflow: TextOverflow.ellipsis,
+    style: Theme.of(context).textTheme.bodySmall?.copyWith(color: color),
+  );
+}
+
 class _CompactRoomCard extends StatelessWidget {
   const _CompactRoomCard({
     required this.wide,
     required this.roomName,
+    required this.media,
     required this.description,
     required this.creatorName,
     required this.audienceText,
@@ -467,6 +541,7 @@ class _CompactRoomCard extends StatelessWidget {
   });
 
   final String roomName;
+  final MediaTitle? media;
   final String description;
   final String creatorName;
   final String audienceText;
@@ -504,10 +579,9 @@ class _CompactRoomCard extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                roomName,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
+              _CardHeading(
+                roomName: roomName,
+                media: media,
                 style: theme.textTheme.titleMedium?.copyWith(
                   color: Colors.white,
                   fontSize: wide ? 21 : 18,
@@ -536,29 +610,31 @@ class _CompactRoomCard extends StatelessWidget {
                 label: audienceText,
                 tooltip: audienceTooltip,
                 color: Colors.white70,
-                creator: Row(
-                  children: [
-                    const Icon(
-                      Icons.person_outline_rounded,
-                      size: 14,
-                      color: Colors.white70,
-                    ),
-                    const SizedBox(width: 4),
-                    Expanded(
-                      child: Text(
-                        creatorName.trim().isEmpty
-                            ? context.l10n.unknownCreator
-                            : creatorName.trim(),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.labelMedium?.copyWith(
-                          color: Colors.white.withValues(alpha: 0.90),
-                          fontWeight: FontWeight.w600,
-                        ),
+                creator: media != null
+                    ? _RoomLabel(name: roomName, color: Colors.white70)
+                    : Row(
+                        children: [
+                          const Icon(
+                            Icons.person_outline_rounded,
+                            size: 14,
+                            color: Colors.white70,
+                          ),
+                          const SizedBox(width: 4),
+                          Expanded(
+                            child: Text(
+                              creatorName.trim().isEmpty
+                                  ? context.l10n.unknownCreator
+                                  : creatorName.trim(),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.labelMedium?.copyWith(
+                                color: Colors.white.withValues(alpha: 0.90),
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                    ),
-                  ],
-                ),
               ),
             ],
           ),
@@ -613,55 +689,16 @@ class _RoomCreator extends StatelessWidget {
 class _RoomCover extends StatelessWidget {
   const _RoomCover({
     required this.navigationInset,
-    required this.roomName,
-    required this.coverUrl,
     required this.spotlight,
     required this.artwork,
-    required this.placeholder,
   });
 
-  final String roomName;
-  final String coverUrl;
   final double navigationInset;
   final bool spotlight;
   final SpotlightArtwork? artwork;
-  final Widget? placeholder;
 
   @override
   Widget build(BuildContext context) {
-    final fallback = spotlight
-        ? placeholder ?? const CinemaStill()
-        : SizedBox.expand(child: placeholder ?? CinemaBackdrop(seed: roomName));
-
-    // Manual covers are identified only after a successful frame. Automatic
-    // artwork carries its own credit in the billboard's existing lower inset.
-    Widget labeled(Widget image, String source) => Stack(
-      fit: StackFit.expand,
-      children: [
-        image,
-        if (spotlight)
-          Positioned(
-            top: navigationInset + 16,
-            left: 16,
-            right: 16,
-            child: Align(
-              alignment: Alignment.topRight,
-              child: AppBadge(
-                label: Text(
-                  source,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                color: Colors.white,
-                backgroundColor: const Color(0xCF090911),
-              ),
-            ),
-          )
-        else
-          Positioned.fill(child: Semantics(image: true, label: source)),
-      ],
-    );
-
     if (artwork case final art?) {
       final portrait = art.image.height > art.image.width;
       final frame = RawImage(
@@ -669,15 +706,50 @@ class _RoomCover extends StatelessWidget {
         fit: portrait ? BoxFit.contain : BoxFit.cover,
       );
       if (!spotlight) {
-        return labeled(
-          portrait ? ColoredBox(color: Colors.black, child: frame) : frame,
-          art.sourceLabel,
+        return Semantics(
+          image: true,
+          label: art.sourceLabel,
+          child: portrait
+              ? ColoredBox(color: Colors.black, child: frame)
+              : frame,
         );
       }
       return LayoutBuilder(
         builder: (context, bounds) {
           final width = bounds.maxWidth;
-          if (!portrait && bounds.maxHeight <= width) return frame;
+          if (!portrait && bounds.maxHeight <= width) {
+            // A 16:9 still filling a 4:1 stage loses over half the scene.
+            // Cap the crop and keep its subject alongside the title, even
+            // when the screen is wider than both the rails and the artwork.
+            final imageRatio = art.image.width / art.image.height;
+            final frameWidth = bounds.maxHeight * imageRatio * 1.16;
+            if (frameWidth >= width) return frame;
+            final gutter = width - frameWidth;
+            final right = (cinemaInset(width) - 100).clamp(0.0, gutter * .4);
+            return ColoredBox(
+              color: const Color(0xff080809),
+              child: Padding(
+                padding: EdgeInsets.only(left: gutter - right, right: right),
+                child: DecoratedBox(
+                  position: DecorationPosition.foreground,
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      colors: [
+                        const Color(0xff080809),
+                        Colors.transparent,
+                        Colors.transparent,
+                        right > 0
+                            ? const Color(0xff080809)
+                            : Colors.transparent,
+                      ],
+                      stops: const [0, .24, .88, 1],
+                    ),
+                  ),
+                  child: frame,
+                ),
+              ),
+            );
+          }
           final ratio = portrait || navigationInset > 0
               ? (art.image.width / art.image.height).clamp(0.0, 16 / 9)
               : 1.0;
@@ -768,24 +840,8 @@ class _RoomCover extends StatelessWidget {
         },
       );
     }
-    if (coverUrl.isEmpty) return fallback;
-    return LayoutBuilder(
-      builder: (context, constraints) => AppImageThumbnail(
-        url: coverUrl,
-        width: constraints.maxWidth,
-        height: constraints.maxHeight,
-        borderRadius: BorderRadius.zero,
-        errorChild: fallback,
-        frameBuilder: !spotlight
-            ? null
-            : (context, image, frame, _) => frame == null
-                  ? fallback
-                  : labeled(
-                      image,
-                      '${context.l10n.room} · ${context.l10n.cover}',
-                    ),
-      ),
-    );
+    // The surrounding card already carries the room title and access state.
+    return const CinemaBackdrop();
   }
 }
 
@@ -925,6 +981,7 @@ class _Spotlight extends StatefulWidget {
     required this.room,
     required this.cover,
     required this.sourceLabel,
+    required this.media,
     required this.favorite,
     required this.status,
     required this.unavailable,
@@ -937,6 +994,7 @@ class _Spotlight extends StatefulWidget {
   final CinemaRoomCard room;
   final Widget cover;
   final String? sourceLabel;
+  final MediaTitle? media;
   final Widget? favorite;
   final String status;
   final bool unavailable;
@@ -968,6 +1026,7 @@ class _SpotlightState extends State<_Spotlight> {
     super.didUpdateWidget(oldWidget);
     if (!_canRead ||
         widget.width != oldWidget.width ||
+        widget.media?.label != oldWidget.media?.label ||
         widget.room.roomName != oldWidget.room.roomName ||
         widget.room.description != oldWidget.room.description) {
       _readingHeight = null;
@@ -1028,12 +1087,11 @@ class _SpotlightState extends State<_Spotlight> {
     final scaledLabel = MediaQuery.textScalerOf(context).scale(16);
     final compactSummary =
         _canRead && small && viewport.height < 620 && scaledLabel > 20;
-    final creator = room.creatorName.trim().isEmpty
-        ? context.l10n.unknownCreator
-        : room.creatorName.trim();
+    final creator = room.creatorName.trim();
     final description = room.description.trim();
     final overflow = _expanded ? TextOverflow.visible : TextOverflow.ellipsis;
     final access = [
+      if (widget.media != null) room.roomName,
       if (room.onTap == null || widget.status != widget.action) widget.status,
       if (room.creatorBlocked) context.l10n.blockedCreator,
       if (room.details.isNotEmpty) room.details,
@@ -1081,7 +1139,7 @@ class _SpotlightState extends State<_Spotlight> {
       container: true,
       header: true,
       child: Text(
-        room.roomName,
+        widget.media?.title ?? room.roomName,
         key: _title,
         maxLines: _expanded ? null : 2,
         overflow: overflow,
@@ -1110,30 +1168,40 @@ class _SpotlightState extends State<_Spotlight> {
         spacing: 18,
         runSpacing: 6,
         children: [
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              AppAvatar(
-                name: creator,
-                imageUrl: room.creatorAvatarUrl,
-                radius: 11,
-                backgroundColor: const Color(0xd6353535),
-                foregroundColor: Colors.white,
-                textStyle: text.labelMedium,
+          if (widget.media case final media? when media.details.isNotEmpty)
+            Text(
+              media.details,
+              style: text.titleSmall?.copyWith(
+                color: Colors.white,
+                fontWeight: FontWeight.w600,
+                letterSpacing: .4,
               ),
-              const SizedBox(width: 8),
-              Flexible(
-                child: Text(
-                  creator,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: text.labelLarge?.copyWith(
-                    color: Colors.white.withValues(alpha: .85),
+            ),
+          if (creator.isNotEmpty)
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                AppAvatar(
+                  name: creator,
+                  imageUrl: room.creatorAvatarUrl,
+                  radius: 11,
+                  backgroundColor: const Color(0xd6353535),
+                  foregroundColor: Colors.white,
+                  textStyle: text.labelMedium,
+                ),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    creator,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: text.labelLarge?.copyWith(
+                      color: Colors.white.withValues(alpha: .85),
+                    ),
                   ),
                 ),
-              ),
-            ],
-          ),
+              ],
+            ),
           AppTooltip(
             message: widget.audienceTooltip,
             child: AppBadge(

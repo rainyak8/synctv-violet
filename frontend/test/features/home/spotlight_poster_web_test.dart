@@ -1,6 +1,7 @@
 @TestOn('browser')
 library;
 
+import 'dart:convert';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 
@@ -93,4 +94,41 @@ void main() {
       throwsA(isA<PreviewUnavailable>()),
     );
   });
+
+  test(
+    'Fetch reads a stopped episode title only after authorization',
+    () async {
+      const title = '剧集 02.mkv';
+      final encoded = base64Url.encode(utf8.encode(title)).replaceAll('=', '');
+      Stream<SpotlightPreview> stopped(int status) {
+        response = web.Response(
+          null,
+          web.ResponseInit(
+            status: status,
+            headers: web.Headers()..set('X-Violet-Title', encoded),
+          ),
+        );
+        return loadStoppedStill(
+          server,
+          'room_1',
+          'ph_2',
+          auth,
+          publicCard: false,
+        );
+      }
+
+      final preview = await stopped(204).single;
+      expect(preview.title, title);
+      expect(preview.frame, isNull);
+      expect(request.cache, 'no-store');
+      final headers = web.Headers(request.headers);
+      expect(headers.get('x-violet-still'), '1');
+      expect(headers.get('range'), 'bytes=0-0');
+      expect(headers.has('x-violet-target'), isFalse);
+      await expectLater(
+        stopped(403).toList(),
+        throwsA(isA<PosterAccessDenied>()),
+      );
+    },
+  );
 }

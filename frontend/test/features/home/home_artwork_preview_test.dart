@@ -3,11 +3,9 @@ import 'dart:ui' as ui;
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:synctv_app/contracts/account_models.dart';
 import 'package:synctv_app/contracts/proto_mapping.dart';
 import 'package:synctv_app/contracts/synctv_models.dart';
 import 'package:synctv_app/core/presentation/widgets/cinema_backdrop.dart';
-import 'package:synctv_app/features/home/presentation/home_view.dart';
 import 'package:synctv_app/features/home/showcase/home_showcase.dart';
 import 'package:synctv_app/src/generated/proto/client.pb.dart' as client;
 import 'package:synctv_app/src/generated/proto/common.pbenum.dart' as common;
@@ -22,14 +20,12 @@ const _available = client.ResourceAvailability.RESOURCE_AVAILABILITY_AVAILABLE;
 
 void main() {
   // Tiny transparent test buffers only. No external art, data or video access.
-  late ui.Image portrait;
   late ui.Image landscape;
   late OfflineRoomArtwork sample;
   setUp(() {
     final recorder = ui.PictureRecorder();
     ui.Canvas(recorder);
     final picture = recorder.endRecording();
-    portrait = picture.toImageSync(2, 3);
     landscape = picture.toImageSync(16, 9);
     picture.dispose();
     client.Room room() => client.Room(
@@ -66,43 +62,44 @@ void main() {
         cover: client.MediaCover(url: 'cover'),
         thumbnail: client.MediaThumbnail(url: 'thumb'),
       ),
-      images: {'poster': portrait, 'thumb': portrait, 'cover': landscape},
       videoStill: (roomId: _roomId, mediaId: _mediaId, image: landscape),
     );
   });
   tearDown(() {
-    portrait.dispose();
     landscape.dispose();
   });
 
-  test('only explicit library poster fields outrank a supplied still', () {
-    expect(sample.select(_roomId)?.image, same(portrait));
-    expect(sample.select(_roomId)?.sourceLabel, '媒体库海报');
-    final metadata = sample.media.metadata;
-    expect(resourceMetadataToJson(metadata)['provider'], {
-      'synology': {'posterUrl': 'poster'},
-    });
-    sample.media.sourceProvider = source.SourceProvider.SOURCE_PROVIDER_FNOS;
-    expect(sample.select(_roomId)?.sourceLabel, '视频画面');
-    metadata.provider.fnos = client.FnosPlaybackMetadata(
-      media: client.FnosMediaPlaybackMetadata(posterUrl: 'poster'),
-    );
-    expect(sample.select(_roomId)?.image, same(portrait));
-    expect(resourceMetadataToJson(metadata)['provider'], {
-      'fnos': {
-        'media': {'posterUrl': 'poster'},
-      },
-    });
-    metadata.provider.fnos.media.posterUrl = 'unresolved';
-    expect(sample.select(_roomId)?.image, same(landscape));
-  });
+  test(
+    'a matched video frame is the only valid source despite provider metadata',
+    () {
+      expect(sample.select(_roomId)?.image, same(landscape));
+      expect(sample.select(_roomId)?.sourceLabel, '视频画面');
+      final metadata = sample.media.metadata;
+      expect(resourceMetadataToJson(metadata)['provider'], {
+        'synology': {'posterUrl': 'poster'},
+      });
+      sample.media.sourceProvider = source.SourceProvider.SOURCE_PROVIDER_FNOS;
+      expect(sample.select(_roomId)?.sourceLabel, '视频画面');
+      metadata.provider.fnos = client.FnosPlaybackMetadata(
+        media: client.FnosMediaPlaybackMetadata(posterUrl: 'poster'),
+      );
+      expect(sample.select(_roomId)?.image, same(landscape));
+      expect(resourceMetadataToJson(metadata)['provider'], {
+        'fnos': {
+          'media': {'posterUrl': 'poster'},
+        },
+      });
+      metadata.provider.fnos.media.posterUrl = 'unresolved';
+      expect(sample.select(_roomId)?.image, same(landscape));
+    },
+  );
 
   test('thumbnail, backdrop and stale still cannot become a poster', () {
     sample.media.metadata.provider.synology
       ..clearPosterUrl()
       ..backdropUrl = 'thumb';
     sample.media.id = sample.playback.playingMediaId = 'med_B';
-    expect(sample.select(_roomId)?.sourceLabel, '媒体封面');
+    expect(sample.select(_roomId), isNull);
     sample.media.clearCover();
     expect(sample.select(_roomId), isNull);
     expect(sample.select('room_B'), isNull);
@@ -155,7 +152,7 @@ void main() {
     expect(sample.select(_roomId), isNull);
   });
 
-  testWidgets('a room cover is labeled only after its image loads', (
+  testWidgets('even a cached manual cover cannot fill in for a missing frame', (
     tester,
   ) async {
     const ref = 'https://offline.invalid/room-cover';
@@ -180,73 +177,12 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('Room · Cover'), findsOneWidget);
+    expect(find.text('Room · Cover'), findsNothing);
+    expect(find.byType(CinemaBackdrop), findsOneWidget);
+    expect(find.byType(RawImage), findsNothing);
+    expect(find.text(room.roomName), findsOneWidget);
     expect(find.text('媒体库海报'), findsNothing);
     expect(find.text('视频画面'), findsNothing);
     await tester.pumpWidget(const SizedBox());
   });
-
-  testWidgets(
-    'home labels local artwork, then immediately drops it on pause or logout',
-    (tester) async {
-      final room = homeShowcaseRooms.first.copyWith(
-        roomId: _roomId,
-        discoveryAccess: client.RoomDiscoveryAccess.ROOM_DISCOVERY_ACCESS_ENTER,
-      );
-      Future<void> render({bool signedIn = true}) async {
-        await tester.pumpWidget(
-          HomeShowcaseApp(
-            state: HomeViewState(
-              identity: signedIn
-                  ? const AccountSessionIdentity()
-                  : const AnonymousSessionIdentity(),
-              hasServer: true,
-              isLoading: false,
-              isLoadingTaxonomy: false,
-              rooms: [room],
-              featuredRooms: [],
-              joinedRooms: [room],
-              categories: [],
-              totalRooms: 1,
-              page: 1,
-              pageCount: 1,
-              selectedCategoryId: '',
-              selectedLabelCount: 0,
-              favoriteRoomIdsInFlight: {},
-              spotlightArtwork: sample.select,
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
-        expect(tester.takeException(), isNull);
-      }
-
-      addTearDown(tester.view.reset);
-      for (final width in [320.0, 1440.0]) {
-        tester.view
-          ..devicePixelRatio = 1
-          ..physicalSize = Size(width, 900);
-        sample.playback.isPlaying = true;
-        sample.media.metadata.provider.synology.posterUrl = 'poster';
-        await render();
-        expect(find.text('媒体库海报'), findsOneWidget);
-        expect(
-          tester.widget<RawImage>(find.byType(RawImage)).fit,
-          BoxFit.contain,
-        );
-        sample.media.metadata.provider.synology.clearPosterUrl();
-        await render();
-        expect(find.text('视频画面'), findsOneWidget);
-        expect(find.text('媒体库海报'), findsNothing);
-        await render(signedIn: false);
-        expect(find.byType(RawImage), findsNothing);
-        sample.playback.isPlaying = false;
-        await render();
-        expect(find.byType(RawImage), findsNothing);
-        expect(find.byType(CinemaBackdrop), findsNothing);
-        expect(find.text(room.roomName), findsOneWidget);
-      }
-      await tester.pumpWidget(const SizedBox());
-    },
-  );
 }

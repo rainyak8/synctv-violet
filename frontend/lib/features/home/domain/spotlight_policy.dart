@@ -7,12 +7,45 @@ import 'package:synctv_app/src/generated/proto/source_config.pbenum.dart';
 final _roomId = RegExp(r'^room_[A-Za-z0-9]{1,59}$');
 final _mediaId = RegExp(r'^med_[A-Za-z0-9]{1,60}$');
 final _playlistId = RegExp(r'^pl_[A-Za-z0-9]{1,61}$');
+final _historyId = RegExp(r'^ph_[A-Za-z0-9]{1,61}$');
 final _targetHash = RegExp(r'^[0-9a-f]{64}$');
 const _emptyTarget =
     'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 const _available = client.ResourceAvailability.RESOURCE_AVAILABILITY_AVAILABLE;
 
+// Selection alone is not playback. A paused target also needs a history
+// cursor and a valid progress position. The server checks the actual history.
+bool hasPreviewPlayback(SyncTvPlaybackStatus status) =>
+    status.isPlaying ||
+    (status.historyCursorId.trim().isNotEmpty &&
+        status.currentTime.isFinite &&
+        status.currentTime > 0);
+
 bool isStaticMediaId(String mediaId) => _mediaId.hasMatch(mediaId);
+
+bool stoppedAtHistoryCursor(SyncTvPlaybackStatus status) =>
+    !status.isPlaying &&
+    status.entry == null &&
+    status.playingMediaId.isEmpty &&
+    status.playingPlaylistId.isEmpty &&
+    hasNoPlaybackTarget(status) &&
+    _historyId.hasMatch(status.historyCursorId);
+
+Uri? stoppedStillUri(Uri server, String roomId, String cursor) {
+  if (!_roomId.hasMatch(roomId) ||
+      !_historyId.hasMatch(cursor) ||
+      server.scheme != 'https' ||
+      server.host.isEmpty ||
+      server.userInfo.isNotEmpty ||
+      server.hasQuery ||
+      server.hasFragment) {
+    return null;
+  }
+  final root = server.toString().replaceFirst(RegExp(r'/$'), '');
+  return Uri.tryParse(
+    '$root/api/playback-providers/$roomId/alist/still/$cursor',
+  );
+}
 
 // RoomPlaybackState.target_hash() hashes the empty target too. Older servers
 // can omit this field. Neither form authorizes a real provider target.
@@ -76,6 +109,22 @@ bool stillPubliclyVisible(String roomId, SyncTvRoom room) =>
     room.roomId == roomId &&
     room.creatorId.trim().isNotEmpty &&
     _publicRoom(room) &&
+    room.discoveryAccess ==
+        client.RoomDiscoveryAccess.ROOM_DISCOVERY_ACCESS_ENTER;
+
+/// The full permission check grants access. This lighter check can only
+/// revoke a displayed member card while waiting for the next full check.
+bool stillVisibleToMember(String roomId, SyncTvRoom room) =>
+    _roomId.hasMatch(roomId) &&
+    room.roomId == roomId &&
+    room.creatorId.trim().isNotEmpty &&
+    room.joined &&
+    room.isActive &&
+    room.hasExplicitVisibility &&
+    !room.hidden &&
+    !room.isBanned &&
+    !room.creatorBlocked &&
+    room.availability == _available &&
     room.discoveryAccess ==
         client.RoomDiscoveryAccess.ROOM_DISCOVERY_ACCESS_ENTER;
 
@@ -216,126 +265,6 @@ bool _signed(Uri uri, String roomId) {
       RegExp(r'^[1-9][0-9]*$').hasMatch(q['exp'] ?? '');
 }
 
-/// A library poster must be identified as such by the matching typed provider.
-/// Neither browse thumbnails nor user-entered covers establish that provenance.
-Uri? libraryPosterUri(
-  Uri server,
-  String roomId,
-  String mediaId,
-  RoomMediaEntry? entry,
-) {
-  if (entry == null || !isPreviewableMedia(roomId, mediaId, entry)) return null;
-  final provider = switch (entry.sourceProvider) {
-    SourceProvider.SOURCE_PROVIDER_SYNOLOGY => 'synology',
-    SourceProvider.SOURCE_PROVIDER_FNOS => 'fnos',
-    _ => null,
-  };
-  if (provider == null) return null;
-  final metadata = entry.metadata;
-  if (metadata.containsKey('provider') &&
-      metadata.containsKey('playbackMetadata')) {
-    return null;
-  }
-  final source = metadata['provider'] ?? metadata['playbackMetadata'];
-  if (source is! Map || source.length != 1) return null;
-  final details = source[provider];
-  if (details is! Map) return null;
-  final media = provider == 'fnos' ? details['media'] : details;
-  if (media is! Map) return null;
-  final config = entry.sourceConfig;
-  var poster = media['posterUrl'];
-  if (provider == 'synology' && config.isNotEmpty) {
-    if (config['type'] == 'file') return null;
-    if (config['type'] == 'libraryItem') {
-      final id = config['itemId']?.toString();
-      final serverId = config['serverId'];
-      if (media['itemId'] != null && id != media['itemId'].toString()) {
-        return null;
-      }
-      // The library browser has an authenticated poster endpoint of its
-      // own. Use it only when BOTH the source and metadata identify this
-      // item. Never construct a URL from a file path or a display name.
-      if ((poster == null || poster == '') &&
-          id != null &&
-          id == media['itemId']?.toString() &&
-          serverId is String &&
-          RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(serverId)) {
-        final type = switch (config['kind']) {
-          'movie' => 'movie',
-          'episode' => 'tvshow_episode',
-          'homeVideo' => 'home_video',
-          'tvRecording' => 'tv_record',
-          _ => null,
-        };
-        if (type == null) return null;
-        poster = Uri(
-          path: '/api/providers/synology/image',
-          queryParameters: {
-            'kind': 'poster',
-            'serverId': serverId,
-            'itemId': id,
-            'mediaType': type,
-          },
-        ).toString();
-      }
-    }
-  }
-  if (poster is! String) return null;
-  final resource = _resource(server, poster);
-  if (resource == null) return null;
-  final (:uri, :route) = resource;
-  final prefix = '/api/playback-providers/$roomId/$provider/';
-  if (route.startsWith(prefix)) {
-    final suffix = route.substring(prefix.length);
-    return _signed(uri, roomId) &&
-            RegExp(
-              r'^[A-Za-z0-9_~.-]+/(poster|thumbnail)(?:\.(?:jpe?g|webp|png))?$',
-            ).hasMatch(suffix)
-        ? uri
-        : null;
-  }
-  final q = uri.queryParameters;
-  if (!q.containsKey('serverId') ||
-      (config['serverId'] != null && config['serverId'] != q['serverId'])) {
-    return null;
-  }
-  if (provider == 'synology' &&
-      route == '/api/providers/synology/image' &&
-      q['kind'] == 'poster' &&
-      q.keys.every(
-        const {
-          'kind',
-          'serverId',
-          'mediaType',
-          'itemId',
-          'posterMtime',
-        }.contains,
-      ) &&
-      const {
-        'movie',
-        'tvshow',
-        'tvshow_episode',
-        'home_video',
-        'tv_record',
-      }.contains(q['mediaType']) &&
-      RegExp(r'^[1-9][0-9]*$').hasMatch(q['itemId'] ?? '') &&
-      (config['itemId'] == null ||
-          config['itemId'].toString() == q['itemId']) &&
-      (media['itemId'] == null || media['itemId'].toString() == q['itemId'])) {
-    return uri;
-  }
-  // FNOS accepts an imagePath. Never forward a private file path or filename.
-  if (provider == 'fnos' &&
-      route == '/api/providers/fnos/thumbnail' &&
-      q.keys.every(const {'serverId', 'imagePath', 'width'}.contains) &&
-      RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(q['imagePath'] ?? '') &&
-      (!q.containsKey('width') ||
-          RegExp(r'^[1-9][0-9]{0,3}$').hasMatch(q['width']!))) {
-    return uri;
-  }
-  return null;
-}
-
 final _alistFile = RegExp(
   r'^/api/playback-providers/(room_[A-Za-z0-9]{1,59})/alist/[A-Za-z0-9_~-]+/files/(direct|violet_mkv)/0$',
 );
@@ -394,8 +323,9 @@ Uri? roomFrameUri(
   if (resource == null || !_signed(resource.uri, roomId)) return null;
   final format = entry.type.toLowerCase();
   if (provider == 'alist') {
-    final wrapper = RegExp(r'^/api/violet-mkv/v1/(?:master|external)\.m3u8')
-        .firstMatch(resource.route);
+    final wrapper = RegExp(
+      r'^/api/violet-mkv/v1/(?:hevc-)?(?:master|external)\.m3u8',
+    ).firstMatch(resource.route);
     final path = resource.route.substring(wrapper?.end ?? 0);
     final file = _alistFile.firstMatch(path);
     if (file != null) {
@@ -446,6 +376,9 @@ Uri? roomFrameUri(
       }
       return sibling.uri;
     }
+    // AList needs the server-side membership and target binding even on a
+    // public room card. Never let a generic stream path bypass that check.
+    return null;
   }
   if (targetHash.isNotEmpty) return null;
   final prefix = '/api/playback-providers/$roomId/$provider/';

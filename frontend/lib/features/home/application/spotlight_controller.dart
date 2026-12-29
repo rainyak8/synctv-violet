@@ -10,17 +10,29 @@ import 'package:synctv_app/features/home/domain/spotlight_policy.dart';
 import 'package:synctv_app/src/generated/proto/source_config.pbenum.dart'
     as source;
 
-typedef SpotlightImage = ({ui.Image image, bool isPoster});
-typedef _Target = ({String id, String playlist, String hash, String cursor});
+typedef _Target = ({
+  String id,
+  String playlist,
+  String hash,
+  String cursor,
+  bool paused,
+  bool stopped,
+});
 
 /// One subscription and at most one decoded image per visible hero. No media
 /// URLs, full playback responses or image data are retained across sessions.
 class SpotlightController extends ChangeNotifier {
-  SpotlightController(this.session, this.roomId, {this.onUnavailable});
+  SpotlightController(
+    this.session,
+    this.roomId, {
+    this.onUnavailable,
+    this.onSettled,
+  });
 
   final SpotlightSession session;
   final String roomId;
   final PreviewFailureCallback? onUnavailable;
+  final VoidCallback? onSettled;
   StreamSubscription<PlaybackNotice>? _state;
   Future<void> Function()? _cancelRead;
   Timer? _debounce;
@@ -33,13 +45,17 @@ class SpotlightController extends ChangeNotifier {
   int _reconnects = 0;
   int _retries = 0;
   String? _frameId;
+  String? _mediaName;
   bool _checking = false;
   ui.Image? _pending;
-  SpotlightImage? _image;
+  ui.Image? _image;
   int _revision = 0;
+  int? _playbackVersion;
   bool _closed = false;
+  bool _settled = false;
 
-  SpotlightImage? get image => session.isCurrent() ? _image : null;
+  ui.Image? get image => session.isCurrent() ? _image : null;
+  String? get mediaName => session.isCurrent() ? _mediaName : null;
 
   // Discovery can be stale when a public room becomes private in the background.
   void start() => unawaited(_authorizeAndWatch());
@@ -79,38 +95,64 @@ class SpotlightController extends ChangeNotifier {
               _transient(error) ? _disconnected() : _denied(),
           onDone: _disconnected,
         );
-    // A public card can become private without a playback event. Only a
-    // displayed public image needs the lightweight checks between full reads.
-    final visibility = session.checkPublicVisibility;
+    // A room can become private or lose a member without a playback event.
+    final visibility = session.checkVisibility;
     final interval = Duration(seconds: visibility == null ? 45 : 15);
     _permissionCheck = Timer.periodic(interval, (timer) async {
       int? revision;
       try {
-        if (visibility != null && timer.tick % 3 != 0) {
-          if (_image == null) return;
+        final light = visibility != null && timer.tick % 3 != 0;
+        if (light) {
+          if (_image == null && _mediaName == null) return;
           final visible = await visibility(roomId)
               .timeout(const Duration(seconds: 8));
-          if (timer.isActive && (!visible || !session.isCurrent())) _denied();
-          return;
+          if (!timer.isActive) return;
+          if (!visible || !session.isCurrent()) return _denied();
+        } else {
+          final allowed = session.isCurrent() && await _hasAccess();
+          if (!timer.isActive) return;
+          if (!allowed || !session.isCurrent()) return _denied();
+          _reconnects = 0;
         }
-        final allowed = session.isCurrent() && await _hasAccess();
-        if (!timer.isActive) return;
-        if (!allowed || !session.isCurrent()) return _denied();
-        _reconnects = 0;
         // A library item can be edited or restricted without changing its ID.
         final target = _target;
-        if (_closed || target == null || _image == null) return;
+        if (_closed ||
+            target == null ||
+            (_image == null && _mediaName == null)) {
+          return;
+        }
         revision = _revision;
+        if (target.stopped) {
+          final check = session.checkStoppedStill;
+          final frameId = _frameId;
+          if (check == null) return _refresh();
+          final access = await check(
+            roomId,
+            target.cursor,
+            frameId,
+          ).timeout(const Duration(seconds: 8));
+          if (!_valid(revision)) return;
+          switch (access) {
+            case StillAccess.current:
+              return;
+            case StillAccess.changed:
+              return _refresh();
+            case StillAccess.denied:
+              return _clear(keepTarget: true);
+          }
+        }
         final item = await _libraryItem(target);
         if (!_valid(revision)) return;
         if (item == null) {
           _clear();
         } else if (item.version != _mediaVersion) {
           _refresh();
-        } else {
+        } else if (!light &&
+            item.sourceProvider ==
+                source.SourceProvider.SOURCE_PROVIDER_ALIST) {
           final check = session.checkAlistStill;
           final frameId = _frameId;
-          if (frameId == null || check == null) return;
+          if (check == null) return;
           // A provider credential may be revoked without editing the entry.
           final access = await check(
             roomId,
@@ -174,8 +216,29 @@ class SpotlightController extends ChangeNotifier {
     }
     if (event is! RoomResourceChanged<SyncTvPlaybackStatus>) return;
     final status = event.snapshot;
-    if (status == null || !status.isPlaying || status.entry?.roomId != roomId) {
+    final version = status?.version;
+    if (version != null && version > 0) {
+      if (version < (_playbackVersion ?? 0)) return;
+      _playbackVersion = version;
+    }
+    if (status != null &&
+        session.stoppedStill != null &&
+        stoppedAtHistoryCursor(status)) {
+      _select((
+        id: '',
+        playlist: '',
+        hash: '',
+        cursor: status.historyCursorId,
+        paused: true,
+        stopped: true,
+      ));
+      return;
+    }
+    if (status == null ||
+        !hasPreviewPlayback(status) ||
+        status.entry?.roomId != roomId) {
       _clear();
+      _settle(_revision);
       return;
     }
     final dynamicItem = status.playingMediaId.isEmpty;
@@ -185,15 +248,21 @@ class SpotlightController extends ChangeNotifier {
               status.entry?.id != status.playingMediaId ||
               !hasNoPlaybackTarget(status)) {
       _clear();
+      _settle(_revision);
       return;
     }
     // Seeks and timing updates don't invalidate a representative still.
-    final target = (
+    _select((
       id: dynamicItem ? status.playingPlaylistId : status.playingMediaId,
       playlist: status.playingPlaylistId,
       hash: dynamicItem ? status.targetHash : '',
       cursor: status.historyCursorId,
-    );
+      paused: !status.isPlaying,
+      stopped: false,
+    ));
+  }
+
+  void _select(_Target target) {
     if (target == _target) return;
     _clear();
     _target = target;
@@ -240,6 +309,14 @@ class SpotlightController extends ChangeNotifier {
   bool _valid(int revision) =>
       !_closed && revision == _revision && session.isCurrent();
 
+  // Release a first-load slot once per controller. A superseded request
+  // must not let later cards start while this one still has work to do.
+  void _settle(int revision) {
+    if (_settled || !_valid(revision)) return;
+    _settled = true;
+    onSettled?.call();
+  }
+
   // A switch cancels both the one-shot playback watch and in-flight decoders.
   Future<T?> _first<T>(Stream<T> stream, {int seconds = 10}) async {
     final cursor = StreamIterator<T>(stream);
@@ -256,29 +333,22 @@ class SpotlightController extends ChangeNotifier {
     }
   }
 
-  Future<bool> _show(
-    Stream<ui.Image> stream,
-    int revision, {
-    required bool poster,
-  }) async {
-    final pixels = await _first(stream, seconds: poster ? 10 : 19);
-    return _display(pixels, revision, poster: poster);
-  }
-
   Future<bool> _display(
     ui.Image? pixels,
     int revision, {
-    required bool poster,
     String? frameId,
+    String? mediaName,
   }) async {
-    if (pixels == null) return false;
+    final title = mediaName?.trim();
+    if (pixels == null && (title == null || title.isEmpty)) return false;
     if (!_valid(revision)) {
-      pixels.dispose();
+      pixels?.dispose();
       return false;
     }
-    // Public visibility can change even after the server authorizes a frame,
-    // while the response is in transit or the client is decoding the image.
-    final visibility = session.checkPublicVisibility;
+    // Membership and public visibility can change while authorized bytes
+    // are in transit or decoding. Never publish private pixels or a title
+    // until this last check completes for the same selection and account.
+    final visibility = session.checkVisibility;
     if (visibility != null) {
       _pending = pixels;
       try {
@@ -291,17 +361,20 @@ class SpotlightController extends ChangeNotifier {
         }
         _pending = null;
       } finally {
-        if (identical(_pending, pixels)) {
+        if (pixels != null && identical(_pending, pixels)) {
           _pending = null;
           pixels.dispose();
         }
       }
     }
     _frameId = frameId;
-    _image = (image: pixels, isPoster: poster);
-    _debounce = Timer(const Duration(minutes: 45), _refresh);
+    _mediaName = title != null && title.isNotEmpty ? title : null;
+    _image = pixels;
+    if (pixels != null) {
+      _debounce = Timer(const Duration(minutes: 45), _refresh);
+    }
     notifyListeners();
-    return true;
+    return pixels != null;
   }
 
   Future<RoomMediaEntry?> _libraryItem(_Target target) async {
@@ -316,7 +389,9 @@ class SpotlightController extends ChangeNotifier {
           : null;
     }
     final media = await session.getMedia(roomId, id).timeout(limit);
-    if (session.memberOnly &&
+    // Only the authenticated server-side still path verifies a paused
+    // target against playback history. Never seek it in a browser instead.
+    if ((session.memberOnly || target.paused) &&
         media.sourceProvider != source.SourceProvider.SOURCE_PROVIDER_ALIST) {
       return null;
     }
@@ -327,6 +402,20 @@ class SpotlightController extends ChangeNotifier {
     if (!_valid(revision)) return;
     final id = target.id;
     try {
+      if (target.stopped) {
+        final read = session.stoppedStill;
+        if (read == null) return;
+        final preview = await _first(read(roomId, target.cursor), seconds: 19);
+        if (!await _display(
+          preview?.frame?.image,
+          revision,
+          frameId: preview?.frame?.frameId,
+          mediaName: preview?.title,
+        )) {
+          _retry(revision);
+        }
+        return;
+      }
       // This authenticated read also checks the current viewer's library
       // access. A failure here must never trigger an alternate video request.
       final media = await _libraryItem(target);
@@ -334,22 +423,10 @@ class SpotlightController extends ChangeNotifier {
         return;
       }
       _mediaVersion = media.version;
-      final poster = libraryPosterUri(session.server, roomId, id, media);
-      if (poster != null &&
-          await _show(session.poster(poster), revision, poster: true)) {
-        return;
-      }
-      if (!_valid(revision)) return;
       final still = session.still;
       final alist =
           media.sourceProvider == source.SourceProvider.SOURCE_PROVIDER_ALIST;
-      if (still == null &&
-          !(alist && session.alistStill != null) &&
-          media.sourceProvider !=
-              source.SourceProvider.SOURCE_PROVIDER_SYNOLOGY &&
-          media.sourceProvider != source.SourceProvider.SOURCE_PROVIDER_FNOS) {
-        return;
-      }
+      if (still == null && !(alist && session.alistStill != null)) return;
 
       final event = await _first(
         session.watchPlayback(roomId).where((e) => e is! RoomResourceObserved),
@@ -381,33 +458,34 @@ class SpotlightController extends ChangeNotifier {
         if (request == null || uri.queryParameters['uid'] != session.userId) {
           return;
         }
-        final frame = await _first(request(uri, target.hash), seconds: 19);
-        if (!await _display(
-          frame?.image,
-          revision,
-          poster: false,
-          frameId: frame?.frameId,
-        )) {
-          _retry(revision);
+        final title = entry.name.trim().isNotEmpty
+            ? entry.name
+            : target.hash.isEmpty
+            ? media.name
+            : null;
+        try {
+          final frame = await _first(request(uri, target.hash), seconds: 19);
+          if (frame != null &&
+              await _display(
+                frame.image,
+                revision,
+                frameId: frame.frameId,
+                mediaName: title,
+              )) {
+            return;
+          }
+        } on AuthorizedEmptyStill {
+          await _display(null, revision, mediaName: title);
         }
+        _retry(revision);
         return;
       }
-      // Neither a private card nor a dynamic item may fall through to a
-      // browser decoder or an unauthenticated image source.
-      if (session.memberOnly || target.hash.isNotEmpty) return;
-      // Some libraries supply poster metadata only during playback resolution.
-      final resolvedPoster = libraryPosterUri(
-        session.server,
-        roomId,
-        id,
-        entry,
-      );
-      if (resolvedPoster != null &&
-          resolvedPoster != poster &&
-          await _show(session.poster(resolvedPoster), revision, poster: true)) {
+      if (session.memberOnly ||
+          target.paused ||
+          target.hash.isNotEmpty ||
+          still == null) {
         return;
       }
-      if (!_valid(revision) || still == null) return;
 
       // Never pass Media.url or source config to a decoder. Only the validated
       // room-scoped playback resource may supply a representative opening frame.
@@ -417,7 +495,11 @@ class SpotlightController extends ChangeNotifier {
       final sample = Object.hash(uri.path, media.version);
       if (uri.hashCode != _rejectedGrant && sample != _rejectedSample) {
         try {
-          if (await _show(still(uri, 1), revision, poster: false)) return;
+          final pixels = await _first(still(uri, 1), seconds: 19);
+          if (pixels != null &&
+              await _display(pixels, revision, mediaName: entry.name)) {
+            return;
+          }
         } on VideoStillRejected catch (reason) {
           if (!_valid(revision)) return;
           if (reason == VideoStillRejected.grant) {
@@ -433,17 +515,26 @@ class SpotlightController extends ChangeNotifier {
       // Never log a signed URI or retry an explicit denial.
       if (_transient(error)) {
         _retry(revision, busy: error is PreviewUnavailable);
+      } else if (_valid(revision)) {
+        // A denied individual entry must disappear without blocking other
+        // visible rooms or unsubscribing from subsequent episode changes.
+        _clear(keepTarget: true);
+        _settle(revision + 1);
       }
+    } finally {
+      _settle(revision);
     }
   }
 
   void _clear({bool keepTarget = false}) {
+    final hadTitle = _mediaName != null;
     _revision++;
     if (!keepTarget) _target = null;
     _mediaVersion = null;
     _rejectedGrant = null;
     _rejectedSample = null;
     _frameId = null;
+    _mediaName = null;
     _retries = 0;
     _debounce?.cancel();
     unawaited(_cancelRead?.call());
@@ -452,8 +543,8 @@ class SpotlightController extends ChangeNotifier {
     _pending = null;
     final previous = _image;
     _image = null;
-    previous?.image.dispose();
-    if (previous != null && !_closed) notifyListeners();
+    previous?.dispose();
+    if ((previous != null || hadTitle) && !_closed) notifyListeners();
   }
 
   void _stop() {
@@ -462,6 +553,7 @@ class SpotlightController extends ChangeNotifier {
     _permissionCheck?.cancel();
     unawaited(_state?.cancel());
     _state = null;
+    _playbackVersion = null;
     _clear();
   }
 

@@ -513,7 +513,7 @@ class _RoomManagementTabState extends State<RoomManagementTab> {
                     Row(
                       crossAxisAlignment: CrossAxisAlignment.center,
                       children: [
-                        _RoomCoverPreview(room: detail),
+                        const _RoomIcon(),
                         const SizedBox(width: 12),
                         Expanded(
                           child: Column(

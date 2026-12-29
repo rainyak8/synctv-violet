@@ -524,7 +524,7 @@ mixin _RoomPlaylistTab on _RoomScreenBase {
     final isCurrent = _currentStatus?.entry?.id == entry.id;
     final isSelected = _selectedMediaEntryIds.contains(entry.id);
     return RoomPlaylistRow(
-      title: entry.name,
+      title: entry.isPlaylist ? entry.name : mediaDisplayTitle(entry.name),
       meta: _playlistEntryShortMeta(entry),
       number: number,
       icon: _playlistEntryIcon(entry),
@@ -575,7 +575,9 @@ mixin _RoomPlaylistTab on _RoomScreenBase {
                       children: [
                         Expanded(
                           child: Text(
-                            entry.name,
+                            entry.isPlaylist
+                                ? entry.name
+                                : mediaDisplayTitle(entry.name),
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                             style: theme.textTheme.titleSmall?.copyWith(
@@ -667,7 +669,6 @@ mixin _RoomPlaylistTab on _RoomScreenBase {
                       entry,
                       isCurrent,
                       primaryColor,
-                      fit: BoxFit.cover,
                     ),
                   ),
                   Positioned(
@@ -718,7 +719,9 @@ mixin _RoomPlaylistTab on _RoomScreenBase {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    entry.name,
+                    entry.isPlaylist
+                        ? entry.name
+                        : mediaDisplayTitle(entry.name),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: theme.textTheme.labelLarge?.copyWith(
@@ -749,12 +752,10 @@ mixin _RoomPlaylistTab on _RoomScreenBase {
     bool isCurrent,
     Color primaryColor, {
     double? size,
-    BoxFit fit = BoxFit.cover,
   }) {
     final theme = Theme.of(context);
-    final imageUrl = entry.coverUrl.isNotEmpty
-        ? entry.coverUrl
-        : entry.thumbnailUrl;
+    // Queue entries can carry uploads or provider thumbnails. Neither
+    // proves a frame was decoded from this exact episode in this room.
     final icon = Icon(
       _playlistEntryIcon(entry),
       size: size == null ? 38 : 24,
@@ -765,35 +766,9 @@ mixin _RoomPlaylistTab on _RoomScreenBase {
       borderRadius: BorderRadius.circular(size == null ? 0 : 6),
       child: Center(child: icon),
     );
-    if (size != null) {
-      final width = size * 16 / 9;
-      if (imageUrl.isEmpty) {
-        return SizedBox(width: width, height: size, child: placeholder);
-      }
-      return AppImageThumbnail(
-        url: imageUrl,
-        width: width,
-        height: size,
-        fit: fit,
-        errorChild: placeholder,
-        borderRadius: BorderRadius.circular(6),
-        semanticLabel: entry.name,
-      );
-    }
-    if (imageUrl.isEmpty) return placeholder;
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        return AppImageThumbnail(
-          url: imageUrl,
-          width: constraints.maxWidth,
-          height: constraints.maxHeight,
-          fit: fit,
-          errorChild: placeholder,
-          borderRadius: BorderRadius.zero,
-          semanticLabel: entry.name,
-        );
-      },
-    );
+    return size == null
+        ? placeholder
+        : SizedBox(width: size * 16 / 9, height: size, child: placeholder);
   }
 
   Widget _buildPlaylistMetaChip(String label) {
@@ -825,7 +800,9 @@ mixin _RoomPlaylistTab on _RoomScreenBase {
     if (!selectionMode) return null;
     return AppCheckbox(
       value: isSelected,
-      semanticsLabel: entry.name,
+      semanticsLabel: entry.isPlaylist
+          ? entry.name
+          : mediaDisplayTitle(entry.name),
       activeColor: primaryColor,
       shape: const CircleBorder(),
       onChanged: PlaylistSelectionPolicy.isSelectable(entry)

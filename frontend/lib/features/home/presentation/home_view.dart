@@ -11,12 +11,13 @@ import 'package:synctv_app/src/generated/proto/client.pbenum.dart'
     as client_enum;
 import 'package:synctv_app/theme/app_responsive.dart';
 import 'package:synctv_app/core/presentation/widgets/app_form_controls.dart';
+import 'package:synctv_app/core/presentation/media_title.dart';
 import 'package:synctv_app/features/home/application/spotlight_session.dart';
 import 'package:synctv_app/features/home/domain/spotlight_policy.dart';
 import 'package:synctv_app/features/home/presentation/widgets/room_spotlight.dart';
 import 'package:synctv_app/features/home/presentation/widgets/cinema_room_card.dart';
-import 'package:synctv_app/features/home/presentation/widgets/cinema_billboard.dart';
 import 'package:synctv_app/core/presentation/widgets/cinema_backdrop.dart';
+import 'package:synctv_app/features/home/presentation/widgets/cinema_billboard.dart';
 import 'package:synctv_app/theme/app_colors.dart';
 
 @immutable
@@ -37,16 +38,17 @@ class HomeViewState {
     required this.selectedLabelCount,
     required this.favoriteRoomIdsInFlight,
     this.spotlightSession,
-    this.spotlightArtwork,
+    this.joinedSearch,
+    this.searchingMemberships = false,
     this.currentUser,
     this.isAdmin = false,
     this.loadError,
   });
 
   final SpotlightSession? spotlightSession;
+  final String? joinedSearch;
+  final bool searchingMemberships;
 
-  // Local showcases can supply pre-decoded images without any server access.
-  final SpotlightArtwork? Function(String roomId)? spotlightArtwork;
   final SyncTvSessionIdentity identity;
   final bool hasServer;
   final bool isLoading;
@@ -555,9 +557,30 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
 
   final _denied = <String>{};
   final _deferred = <String>[];
+  // Keep two cold requests at a time. Once those return, fill the rest
+  // of the visible row without tying up every HTTP/1 connection with SSE.
+  int get _liveLimit => state.spotlightSession?.multiplexed == true ? 8 : 4;
+  static const _openingLimit = 2;
+  final _settled = <String>{};
+
+  void _previewReady(String id) {
+    if (!mounted || _settled.contains(id)) return;
+    setState(() => _settled.add(id));
+  }
+
+  void _previewReleased(String id) {
+    if (!_settled.remove(id)) return;
+    // The last card can be unmounted during a rebuild. Recalculate the
+    // initial budget before a hidden page is resumed.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !_settled.contains(id)) setState(() {});
+    });
+  }
+
   final _leadKey = GlobalKey();
   final _memberKey = GlobalKey();
   int _firstMember = 0;
+  bool _favoritesOnly = false;
   bool _pastLead = false;
   bool _pastMembers = false;
   Timer? _leavePreviews;
@@ -583,6 +606,13 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
   void didUpdateWidget(_DiscoveryBody oldWidget) {
     super.didUpdateWidget(oldWidget);
     final old = oldWidget.state;
+    if (state.currentUser?.id != old.currentUser?.id ||
+        state.spotlightSession?.generation !=
+            old.spotlightSession?.generation ||
+        state.joinedSearch != old.joinedSearch ||
+        !state.joinedRooms.any((room) => room.isFavorite)) {
+      _favoritesOnly = false;
+    }
     if (state.isLoading ||
         state.currentUser?.id != old.currentUser?.id ||
         state.spotlightSession?.generation !=
@@ -590,6 +620,7 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
         state.spotlightSession?.server != old.spotlightSession?.server) {
       _denied.clear();
       _deferred.clear();
+      _settled.clear();
       _resetBrowsing();
     }
     if (state.joinedRooms.length != old.joinedRooms.length) _resetBrowsing();
@@ -608,8 +639,9 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
     }
   }
 
-  static double _memberWidth(double width) =>
-      width < 520 ? (width * 0.80).clamp(236, 292) : 264;
+  static double _memberWidth(double width) => width < 520
+      ? (width * 0.80).clamp(236, 292)
+      : ((width - 36) / 4).clamp(264, 361);
 
   // Preserve normal entry and a quick round trip. Repeated wheel stops
   // should not open an authenticated stream for every transient pair.
@@ -750,6 +782,20 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
       final id = featured.first.roomId;
       return {id: rooms[id]!};
     }
+    // Memberships are ordered by last visit. Returning to a quiet home
+    // should keep that room on stage, even when everyone has left it.
+    // Keep the membership object and its access scope intact.
+    if (rooms.length > 2 && active == 0 && allowCatalogHero) {
+      for (final room in joined) {
+        if (_denied.contains(room.roomId)) continue;
+        final preview = _previewSession(
+          state,
+          room,
+          memberPreview: !featured.any((r) => r.roomId == room.roomId),
+        );
+        if (preview != null) return {room.roomId: room};
+      }
+    }
     // A quiet room remains accessible below the occupied ones.
     if (rooms.length > 2) rooms.removeWhere((_, room) => room.onlineCount == 0);
     return rooms.length <= 2 ? rooms : const {};
@@ -767,7 +813,28 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
     final featured = state.page == 1 && !hasFilters
         ? state.featuredRooms
         : const <SyncTvRoom>[];
-    final joined = !hasFilters && state.isAccount
+    final ownSearch =
+        state.isAccount &&
+        state.page == 1 &&
+        !state.isLoading &&
+        state.loadError == null &&
+        state.selectedCategoryId.isEmpty &&
+        state.selectedLabelCount == 0 &&
+        state.joinedSearch != null &&
+        state.joinedSearch!.isNotEmpty &&
+        state.joinedSearch == searchController.text.trim();
+    final joined = ownSearch
+        ? state.joinedRooms
+              .where(
+                (member) =>
+                    member.joined &&
+                    !member.hidden &&
+                    !member.creatorBlocked &&
+                    !_unavailable(member) &&
+                    !state.rooms.any((hit) => hit.roomId == member.roomId),
+              )
+              .toList(growable: false)
+        : !hasFilters && state.page == 1 && state.isAccount
         ? state.joinedRooms
         : const <SyncTvRoom>[];
     final spotlights = hasFilters
@@ -788,7 +855,14 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
         )
         .toList(growable: false);
     final featuredRooms = remaining(featured);
-    final joinedRooms = remaining(joined);
+    final recent = remaining(joined);
+    final favorites = recent
+        .where((room) => room.isFavorite)
+        .toList(growable: false);
+    final canFilter =
+        !hasFilters && favorites.isNotEmpty && favorites.length < recent.length;
+    final filtered = canFilter && _favoritesOnly;
+    final joinedRooms = filtered ? favorites : recent;
     // Only eligible cards consume a watch. A recommendation the viewer
     // hasn't joined must not displace previews in their own room rail.
     final previews = Map<SyncTvRoom, SpotlightSession>.identity();
@@ -809,8 +883,11 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
       for (final id in _deferred)
         ...candidates.where((room) => room.roomId == id),
     ];
+    var opening = 0;
     for (final room in ordered) {
       if (_denied.contains(room.roomId)) continue;
+      final cold = !_settled.contains(room.roomId);
+      if (cold && opening >= _openingLimit) continue;
       final lead = spotlights.containsKey(room.roomId);
       final source = _previewSession(
         state,
@@ -820,18 +897,18 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
             (joined.any((r) => r.roomId == room.roomId) &&
                 !featured.any((r) => r.roomId == room.roomId)),
       );
-      if (source != null) previews[room] = source;
-      if (previews.length == 2) break;
+      if (source == null) continue;
+      previews[room] = source;
+      if (cold) opening++;
+      if (previews.length == _liveLimit) break;
     }
     final results = remaining(state.rooms);
-    // Choose local scenery once per list, independent of the order in which
-    // lazy viewports build or discard their cards.
-    final joinedScenes = CinemaBackdrop.sequence(
-      joinedRooms.map((room) => room.roomName),
-    );
-    final resultScenes = CinemaBackdrop.sequence(
-      results.map((room) => room.roomName),
-    );
+    // Only a public watch can be shared with a discovery card. A membership
+    // preview, including for a formerly public room, stays on its own rail.
+    final publicPreviews = {
+      for (final preview in previews.entries)
+        if (!preview.value.memberOnly) preview.key.roomId: preview.value,
+    };
     final showEmpty =
         spotlights.isEmpty &&
         state.loadError == null &&
@@ -945,18 +1022,40 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
                           child: NotificationListener<ScrollNotification>(
                             onNotification: _memberScrolled,
                             child: _HorizontalRoomRail(
-                              title: context.l10n.continueWatchingRooms,
-                              height: _scaledRoomHeight(context, 184),
+                              key: ValueKey((state.joinedSearch, filtered)),
+                              title: ownSearch
+                                  ? context.l10n.myRooms
+                                  : filtered
+                                  ? context.l10n.favorites
+                                  : context.l10n.continueWatchingRooms,
+                              action: canFilter
+                                  ? AppIconButton(
+                                      tooltip: filtered
+                                          ? context.l10n.recentRooms
+                                          : context.l10n.favorites,
+                                      icon: Icons.bookmarks_outlined,
+                                      selectedIcon: Icons.bookmarks_rounded,
+                                      selected: filtered,
+                                      onPressed: () => setState(() {
+                                        _resetBrowsing();
+                                        _firstMember = 0;
+                                        _favoritesOnly = !filtered;
+                                      }),
+                                    )
+                                  : null,
+                              height: _scaledRoomHeight(
+                                context,
+                                (_memberWidth(railWidth) * 9 / 16).clamp(
+                                  184.0,
+                                  211.0,
+                                ),
+                              ),
                               itemCount: joinedRooms.length,
                               itemWidth: _memberWidth,
                               previousTooltip: context.l10n.previousRooms,
                               nextTooltip: context.l10n.nextRooms,
                               itemBuilder: (_, index) => _RoomCard(
                                 room: joinedRooms[index],
-                                placeholder: CinemaBackdrop(
-                                  seed: joinedRooms[index].roomName,
-                                  scene: joinedScenes[index],
-                                ),
                                 preview: previews[joinedRooms[index]],
                                 onUnavailable: _releasePreview,
                                 state: state,
@@ -970,6 +1069,8 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
                       if (featuredRooms.isNotEmpty) ...[
                         _FeaturedRooms(
                           rooms: featuredRooms,
+                          publicPreviews: publicPreviews,
+                          onUnavailable: _releasePreview,
                           state: state,
                           callbacks: callbacks,
                         ),
@@ -1000,14 +1101,51 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
                       (constraints.crossAxisExtent - (columns - 1) * 16) /
                       columns;
                   final coverHeight = (cardWidth * 9 / 16).clamp(148.0, 220.0);
+                  final height = _scaledRoomHeight(context, coverHeight + 80);
+                  final gridPreviews = {...publicPreviews};
+                  var remainingSlots = _liveLimit - previews.length;
+                  var pending = opening;
+                  if (remainingSlots > 0 &&
+                      constraints.remainingPaintExtent > 0 &&
+                      state.spotlightSession != null) {
+                    final stride = height + 16;
+                    final first = (constraints.scrollOffset + 16) ~/ stride;
+                    final end =
+                        ((constraints.scrollOffset +
+                                    constraints.remainingPaintExtent) /
+                                stride)
+                            .ceil();
+                    final displayed = results
+                        .skip(first * columns)
+                        .take(
+                          ((end - first) * columns).clamp(0, results.length),
+                        );
+                    for (final room in displayed) {
+                      final id = room.roomId;
+                      if (_denied.contains(id) ||
+                          gridPreviews.containsKey(id)) {
+                        continue;
+                      }
+                      final cold = !_settled.contains(id);
+                      if (cold && pending >= _openingLimit) continue;
+                      final source = _previewSession(
+                        state,
+                        room,
+                        memberPreview: false,
+                      );
+                      if (source == null) continue;
+                      gridPreviews[id] = source;
+                      if (cold) pending++;
+                      if (--remainingSlots == 0) break;
+                    }
+                  }
                   return SliverGrid(
                     delegate: SliverChildBuilderDelegate(
                       (context, index) => _RoomCard(
                         room: results[index],
-                        placeholder: CinemaBackdrop(
-                          seed: results[index].roomName,
-                          scene: resultScenes[index],
-                        ),
+                        preview: gridPreviews[results[index].roomId],
+                        deferPreview: true,
+                        onUnavailable: _releasePreview,
                         state: state,
                         callbacks: callbacks,
                       ),
@@ -1015,10 +1153,7 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
                     ),
                     gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                       crossAxisCount: columns,
-                      mainAxisExtent: _scaledRoomHeight(
-                        context,
-                        coverHeight + 80,
-                      ),
+                      mainAxisExtent: height,
                       crossAxisSpacing: 16,
                       mainAxisSpacing: 16,
                     ),
@@ -1059,7 +1194,11 @@ class _DiscoveryBodyState extends State<_DiscoveryBody> {
           }
           return false;
         },
-        child: feed,
+        child: RoomSpotlightGroup(
+          onSettled: _previewReady,
+          onReleased: _previewReleased,
+          child: feed,
+        ),
       ),
     );
   }
@@ -1238,8 +1377,8 @@ double _billboardHeight(BuildContext context, {bool hasRails = false}) {
     return (viewport.height * (hasRails ? 0.45 : 0.66)).clamp(330.0, 620.0);
   }
   return hasRails
-      ? (viewport.height * 0.48).clamp(360.0, 560.0)
-      : (viewport.height * 0.83).clamp(420.0, 860.0);
+      ? (viewport.height * 0.48).clamp(360.0, 840.0)
+      : (viewport.height * 0.83).clamp(420.0, 1020.0);
 }
 
 class _WelcomeBillboard extends StatelessWidget {
@@ -1266,7 +1405,7 @@ class _WelcomeBillboard extends StatelessWidget {
         minHeight: _billboardHeight(context) + navigationInset,
       ),
       child: CinemaBillboard(
-        backdrop: const CinemaStill(),
+        backdrop: const CinemaBackdrop(),
         navigationInset: navigationInset,
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -1388,23 +1527,6 @@ class _SpotlightRooms extends StatelessWidget {
           : pair
           ? (width * 0.79).clamp(300.0, 410.0)
           : _billboardHeight(context, hasRails: hasRails);
-      final artwork = {
-        for (final room in rooms)
-          if (state.spotlightArtwork != null &&
-              state.hasServer &&
-              state.isAccount &&
-              !state.isLoading &&
-              room.isPublic &&
-              !room.hidden &&
-              !room.needPassword &&
-              !room.needVerify &&
-              room.joined &&
-              room.discoveryAccess ==
-                  client_enum.RoomDiscoveryAccess.ROOM_DISCOVERY_ACCESS_ENTER &&
-              !_unavailable(room) &&
-              !room.creatorBlocked)
-            room.roomId: state.spotlightArtwork?.call(room.roomId),
-      };
       Widget poster(SyncTvRoom room) {
         final top = sideBySide || room == rooms.first ? navigationInset : 0.0;
         return ConstrainedBox(
@@ -1418,10 +1540,6 @@ class _SpotlightRooms extends StatelessWidget {
             spotlight: true,
             preview: previews[room],
             onUnavailable: onUnavailable,
-            artwork: artwork[room.roomId],
-            placeholder: pair && room == rooms.last
-                ? CinemaBackdrop(seed: room.roomName)
-                : null,
           ),
         );
       }
@@ -1452,19 +1570,20 @@ class _SpotlightRooms extends StatelessWidget {
 class _FeaturedRooms extends StatelessWidget {
   const _FeaturedRooms({
     required this.rooms,
+    required this.publicPreviews,
+    required this.onUnavailable,
     required this.state,
     required this.callbacks,
   });
   final List<SyncTvRoom> rooms;
+  final Map<String, SpotlightSession> publicPreviews;
+  final PreviewFailureCallback onUnavailable;
   final HomeViewState state;
   final HomeViewCallbacks callbacks;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
-      final scenes = CinemaBackdrop.sequence(
-        rooms.map((room) => room.roomName),
-      );
       // A short featured row can use the available width without changing
       // phone swipes or the position of any member preview.
       final width = constraints.maxWidth;
@@ -1484,12 +1603,10 @@ class _FeaturedRooms extends StatelessWidget {
         nextTooltip: context.l10n.nextRooms,
         itemBuilder: (_, index) => _RoomCard(
           room: rooms[index],
-          placeholder: CinemaBackdrop(
-            seed: rooms[index].roomName,
-            scene: scenes[index],
-          ),
           state: state,
           callbacks: callbacks,
+          preview: publicPreviews[rooms[index].roomId],
+          onUnavailable: onUnavailable,
         ),
       );
     },
@@ -1889,7 +2006,8 @@ class _RoomEmptyState extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
-    if (state.isLoading && state.rooms.isEmpty) {
+    if ((state.isLoading || state.searchingMemberships) &&
+        state.rooms.isEmpty) {
       final theme = Theme.of(context);
       // The navigation bar already indicates progress. Keep these static
       // and decorative while the first rooms are unknown.
@@ -2001,9 +2119,8 @@ class _RoomCard extends StatelessWidget {
     this.navigationInset = 0,
     this.spotlight = false,
     this.preview,
+    this.deferPreview = false,
     this.onUnavailable,
-    this.artwork,
-    this.placeholder,
     required this.room,
     required this.state,
     required this.callbacks,
@@ -2012,9 +2129,8 @@ class _RoomCard extends StatelessWidget {
   final double navigationInset;
   final bool spotlight;
   final SpotlightSession? preview;
+  final bool deferPreview;
   final PreviewFailureCallback? onUnavailable;
-  final SpotlightArtwork? artwork;
-  final Widget? placeholder;
   final HomeViewState state;
   final HomeViewCallbacks callbacks;
 
@@ -2030,11 +2146,11 @@ class _RoomCard extends StatelessWidget {
             room.canJoin ||
             room.discoveryAccess ==
                 client_enum.RoomDiscoveryAccess.ROOM_DISCOVERY_ACCESS_SIGN_IN);
-    Widget card(SpotlightArtwork? image) => CinemaRoomCard(
+    Widget card(SpotlightArtwork? image, MediaTitle? media) => CinemaRoomCard(
       spotlight: spotlight,
       navigationInset: navigationInset,
       artwork: image,
-      placeholder: placeholder,
+      media: media,
       details: spotlight
           ? {
               if (room.category != null) room.category!.name.trim(),
@@ -2043,7 +2159,6 @@ class _RoomCard extends StatelessWidget {
           : '',
       roomName: room.roomName,
       description: room.description,
-      coverUrl: room.coverUrl,
       onlineMemberCount: room.onlineMemberCount,
       onlineGuestCount: room.onlineGuestCount,
       creatorName: room.creator,
@@ -2064,7 +2179,7 @@ class _RoomCard extends StatelessWidget {
       onLongPress: isOwner ? () => callbacks.deleteRoom(room) : null,
     );
     final source = preview;
-    if (source == null) return card(artwork);
+    if (source == null) return card(null, null);
     return RoomSpotlight(
       key: ValueKey((
         source.server,
@@ -2074,6 +2189,7 @@ class _RoomCard extends StatelessWidget {
         source.memberOnly ? 'member' : 'public',
       )),
       session: source,
+      defer: deferPreview,
       onUnavailable: onUnavailable,
       roomId: room.roomId,
       builder: card,
@@ -2131,6 +2247,8 @@ SpotlightSession? _previewSession(
 
 class _HorizontalRoomRail extends StatefulWidget {
   const _HorizontalRoomRail({
+    super.key,
+    this.action,
     required this.title,
     required this.height,
     required this.itemCount,
@@ -2140,6 +2258,7 @@ class _HorizontalRoomRail extends StatefulWidget {
     required this.nextTooltip,
   });
   final String title;
+  final Widget? action;
   final double height;
   final int itemCount;
   final double Function(double availableWidth) itemWidth;
@@ -2251,6 +2370,7 @@ class _HorizontalRoomRailState extends State<_HorizontalRoomRail> {
           Row(
             children: [
               Expanded(child: _SectionHeading(title: widget.title)),
+              ?widget.action,
               if (overflow) ...[
                 AppIconButton(
                   icon: Icons.chevron_left_rounded,

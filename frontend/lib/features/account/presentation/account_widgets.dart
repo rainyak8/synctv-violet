@@ -1074,7 +1074,7 @@ class _RoomManagementTile extends StatelessWidget {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                _RoomCoverThumb(room: room, size: 88, wide: true),
+                const _RoomIcon(),
                 const SizedBox(height: 10),
                 title,
                 const SizedBox(height: 10),
@@ -1091,7 +1091,7 @@ class _RoomManagementTile extends StatelessWidget {
           return Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              _RoomCoverThumb(room: room, size: 88, wide: true),
+              const _RoomIcon(),
               const SizedBox(width: 14),
               Expanded(
                 child: Column(
@@ -1158,44 +1158,24 @@ class _RoomCreatorLine extends StatelessWidget {
   }
 }
 
-class _RoomCoverThumb extends StatelessWidget {
-  const _RoomCoverThumb({
-    required this.room,
-    required this.size,
-    this.wide = false,
-  });
+class _RoomIcon extends StatelessWidget {
+  const _RoomIcon({this.compact = false});
 
-  final SyncTvRoom room;
-  final double size;
-  final bool wide;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final borderRadius = BorderRadius.circular(7);
-    final fallback = ColoredBox(
-      color: theme.colorScheme.primary.withValues(alpha: 0.12),
+    final color = Theme.of(context).colorScheme.primary;
+    return AppPanelSurface(
+      width: compact ? 36 : 88 * 1.35,
+      height: compact ? 36 : 88,
+      borderRadius: BorderRadius.circular(7),
+      color: color.withValues(alpha: 0.12),
       child: Icon(
         Icons.meeting_room_outlined,
-        color: theme.colorScheme.primary,
-        size: wide ? 28 : 18,
+        color: color,
+        size: compact ? 18 : 28,
       ),
-    );
-    final width = wide ? size * 1.35 : size;
-    if (room.coverUrl.isEmpty) {
-      return AppPanelSurface(
-        width: width,
-        height: size,
-        borderRadius: borderRadius,
-        child: fallback,
-      );
-    }
-    return AppImageThumbnail(
-      url: room.coverUrl,
-      width: width,
-      height: size,
-      borderRadius: borderRadius,
-      errorChild: fallback,
     );
   }
 }
