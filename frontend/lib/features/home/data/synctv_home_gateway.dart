@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:synctv_app/core/time/synced_clock.dart';
 import 'package:synctv_app/features/home/application/spotlight_session.dart';
+import 'package:synctv_app/features/home/data/spotlight_memberships.dart';
 import 'package:synctv_app/features/home/domain/spotlight_policy.dart';
 import 'package:synctv_app/features/home/infrastructure/spotlight_frame_stub.dart'
     if (dart.library.js_interop) 'package:synctv_app/features/home/infrastructure/spotlight_frame_web.dart';
@@ -95,6 +96,16 @@ class SyncTvHomeGateway implements HomeGateway, SpotlightProvider {
       );
     }
 
+    final memberships = SpotlightMemberships(
+      (page) => SyncTvService.getMyRoomsPage(
+        page: page,
+        pageSize: 12,
+        sortBy: _recentRooms,
+        sortDirection: _newestFirst,
+        refresh: true,
+      ),
+    );
+
     SpotlightSession create({required bool member}) => SpotlightSession(
       multiplexed: multiplexed,
       generation: generation,
@@ -131,14 +142,12 @@ class SyncTvHomeGateway implements HomeGateway, SpotlightProvider {
         final timer = Stopwatch()..start();
         late RoomsPage membership;
         for (var page = 1; ; page++) {
-          membership = await SyncTvService.getMyRoomsPage(
-            page: page,
-            pageSize: 12,
-            sortBy: _recentRooms,
-            sortDirection: _newestFirst,
-            refresh: true,
-          );
-          if (!current() || membership.page != page) return false;
+          membership = await memberships.page(page);
+          if (!current() ||
+              membership.page != page ||
+              membership.pageSize <= 0) {
+            return false;
+          }
           if (membership.rooms.any((room) => room.roomId == roomId)) break;
           if (membership.rooms.isEmpty ||
               page * membership.pageSize >= membership.total ||
