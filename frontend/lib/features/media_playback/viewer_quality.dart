@@ -1,7 +1,7 @@
 import 'package:synctv_app/contracts/synctv_models.dart';
 import 'package:synctv_app/core/network/signed_open_list_file.dart';
 
-enum ViewerQuality { original, adaptive, smooth, hd }
+enum ViewerQuality { original, browserOriginal, adaptive, smooth, hd }
 
 /// Lives on a single room screen. Neither the room entry nor the selected
 /// provider route ever contains a rendition URL or a temporary download URL.
@@ -16,6 +16,11 @@ final class ViewerQualitySession {
   String? get renditionUrl {
     final file = _file;
     if (file == null || !usingRendition) return null;
+    if (_selected == ViewerQuality.browserOriginal) {
+      final master = _embedded ? 'master' : 'external';
+      return '${file.origin}/api/violet-mkv/v1/hevc-$master.m3u8'
+          '${file.pathAndQuery}';
+    }
     final prefix = _embedded ? 'text-' : '';
     return '${file.origin}/api/violet-mkv/v1/$prefix${_selected.name}.m3u8'
         '${file.pathAndQuery}';
@@ -61,6 +66,7 @@ final class ViewerQualitySession {
 
   bool select(ViewerQuality quality) {
     if (_file == null || quality == _selected) return false;
+    if (quality == ViewerQuality.browserOriginal && !_file!.mkv) return false;
     _selected = quality;
     return true;
   }

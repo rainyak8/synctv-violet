@@ -11,6 +11,7 @@ import 'package:synctv_app/core/time/synced_clock.dart';
 import 'package:video_player/video_player.dart';
 import 'package:synctv_video_player_media_kit/synctv_video_player_media_kit.dart'
     show
+        BrowserOriginalRuntime,
         EmbeddedSubtitleController,
         VideoOutputController,
         VideoSharpeningController;
@@ -47,6 +48,8 @@ String _qualityLabel(BuildContext context, ViewerQuality quality) {
   final zh = Localizations.localeOf(context).languageCode == 'zh';
   return switch (quality) {
     ViewerQuality.original => zh ? '原画' : 'Original',
+    ViewerQuality.browserOriginal =>
+      zh ? '尝试原画 · 仅本机' : 'Try original · local only',
     ViewerQuality.adaptive => context.l10n.automatic,
     ViewerQuality.smooth => zh ? '流畅 480p' : 'Smooth 480p',
     ViewerQuality.hd => zh ? '高清 720p' : 'HD 720p',
@@ -2121,7 +2124,9 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
   // Web reports waiting separately from pause. Require a running picture
   // before offering a local quality change, even when resuming mid-film.
   bool get _playingOriginal {
-    if (widget.viewerQuality?.selected != ViewerQuality.original ||
+    final selected = widget.viewerQuality?.selected;
+    if ((selected != ViewerQuality.original &&
+            selected != ViewerQuality.browserOriginal) ||
         widget.isLive ||
         _isDragging ||
         _isSliderDragging ||
@@ -2930,13 +2935,25 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     final showSurface = !waiting && _surfaceInMenu;
     final showFree = !waiting && widget.onFreeModeChanged != null;
     final controller = widget.controller;
-    final output = quality != null || showRoute
-        ? controller.outputRuntime?.videoOutput
+    final runtime = quality != null || showRoute
+        ? controller.outputRuntime
         : null;
-    String qualityChoice(ViewerQuality choice) =>
-        output != null && choice == ViewerQuality.original
-        ? (zh ? '原画优先' : 'Prefer original')
-        : _qualityLabel(context, choice);
+    final output = runtime?.videoOutput;
+    final canTryOriginal =
+        quality?.selected == ViewerQuality.browserOriginal ||
+        runtime is BrowserOriginalRuntime && runtime.canTryBrowserOriginal;
+    final choices = ViewerQuality.values.where(
+      (choice) => canTryOriginal || choice != ViewerQuality.browserOriginal,
+    );
+    String qualityChoice(ViewerQuality choice) {
+      if (choice == ViewerQuality.original && canTryOriginal) {
+        return zh ? '系统 HLS' : 'Native HLS';
+      }
+      return output != null && choice == ViewerQuality.original
+          ? (zh ? '原画优先' : 'Prefer original')
+          : _qualityLabel(context, choice);
+    }
+
     final source = widget.playbackResourceIdentity;
     void dismissAndRun(BuildContext menu, VoidCallback? action) {
       Navigator.of(menu).pop();
@@ -2951,7 +2968,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
     final contentHeight =
         (output == null ? 0.0 : 32.0) +
         (quality == null ? 0.0 : 40.0) +
-        (choosingQuality ? 40.0 * ViewerQuality.values.length : 0.0) +
+        (choosingQuality ? 40.0 * choices.length : 0.0) +
         (showRoute ? 40.0 : 0.0) +
         (showSurface ? 40.0 : 0.0) +
         (showFree ? 52.0 : 0.0) +
@@ -3029,7 +3046,7 @@ class _CustomVideoPlayerState extends State<CustomVideoPlayer>
                               setMenuState(() => choosingQuality = false),
                         ),
                       ),
-                    for (final choice in ViewerQuality.values)
+                    for (final choice in choices)
                       Semantics(
                         selected: choice == quality.selected,
                         child: SizedBox(

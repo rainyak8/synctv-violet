@@ -50,7 +50,7 @@ void restoreMountedWebVideoStyle(web.HTMLVideoElement video) {
 class WebVideoPlayerRuntime
     implements
         VideoPlayerRuntime,
-        VideoOutputRuntime,
+        BrowserOriginalRuntime,
         OpeningIndexRuntime,
         NativeOpeningRuntime,
         AdaptiveAudioTrackRuntime,
@@ -102,6 +102,11 @@ class WebVideoPlayerRuntime
     r'^/api/violet-mkv/v1/text-(?:adaptive|smooth|hd)\.m3u8/'
     r'api/playback-providers/[\w~-]+/alist/[\w~-]+/files/violet_mkv/0$',
   );
+  static final _appleMaster = RegExp(
+    r'^/api/violet-mkv/v1/((?:hevc-)?(?:master|external)|(?:text-)?(?:hd|smooth|adaptive))\.m3u8/'
+    r'api/playback-providers/[\w~-]+/alist/[\w~-]+/files/violet_mkv/0'
+    r'\?sig=(?:[\w.~-]|%[\da-fA-F]{2})+&uid=(?:[\w.~-]|%[\da-fA-F]{2})+&exp=\d{1,16}$',
+  );
   static final _textTrack = RegExp(
     r'^/api/violet-mkv/v1/(?:hevc-|text-)?cc-(\d{1,8})\.m3u8/api/playback-providers/',
   );
@@ -143,6 +148,43 @@ class WebVideoPlayerRuntime
   final ValueNotifier<VideoOutput?> videoOutput = ValueNotifier(null);
   VideoDelivery? _delivery;
   bool _mkvHls = false;
+  bool _canTryBrowserOriginal = false;
+  bool? _remoteBeforeLocal;
+  bool _useManagedSource = false;
+
+  @override
+  bool get canTryBrowserOriginal => !_disposed && _canTryBrowserOriginal;
+
+  // Safari's system HLS playback needs HEVC in fMP4. Hls.js can remux the
+  // gateway transport stream locally, but only if the decoder accepts Main10.
+  bool _supportsLocalOriginal(String api) {
+    try {
+      // ManagedMediaSource may need remote playback disabled while attached.
+      // Leave the system player in charge on WebViews without the property.
+      if (_video.getProperty<JSBoolean?>('disableRemotePlayback'.toJS) ==
+          null) {
+        return false;
+      }
+      final source = globalContext.getProperty<JSObject?>(api.toJS);
+      if (source == null) return false;
+      bool supports(String video) => source
+          .callMethod<JSBoolean>(
+            'isTypeSupported'.toJS,
+            'video/mp4; codecs="$video, mp4a.40.2"'.toJS,
+          )
+          .toDart;
+      return supports('avc1.42E01E') && supports('hvc1.2.4.L153.B0');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void _restoreRemotePlayback() {
+    final previous = _remoteBeforeLocal;
+    _remoteBeforeLocal = null;
+    if (previous != null) _video.disableRemotePlayback = previous;
+  }
+
   void Function()? _retryWithoutHevc;
   ({String? id})? _subtitleChoice;
   void Function()? _onAdaptiveSeek;
@@ -316,14 +358,38 @@ class WebVideoPlayerRuntime
         _video.canPlayType('application/vnd.apple.mpegurl').isNotEmpty ||
         (isMobileAppleWebKit &&
             _video.canPlayType('application/x-mpegURL').isNotEmpty);
+    final appleVariant =
+        !isLive &&
+            nativeHls &&
+            isMobileAppleWebKit &&
+            transport == WebPlaybackTransport.hls &&
+            uri.userInfo.isEmpty &&
+            (uri.scheme == 'https' || uri.scheme == 'http') &&
+            uri.origin == web.window.location.origin
+        ? _appleMaster.firstMatch('${uri.path}?${uri.query}')?.group(1)
+        : null;
+    if (appleVariant != null) {
+      final mse = _supportsLocalOriginal('MediaSource');
+      _useManagedSource = !mse && _supportsLocalOriginal('ManagedMediaSource');
+      _canTryBrowserOriginal = mse || _useManagedSource;
+    }
+    // Only an explicit local selection should displace the system player.
+    final preferLocal = appleVariant?.startsWith('hevc-') == true;
+    final nativeSource = preferLocal
+        ? resolvedUri.replaceFirst(
+            '/api/violet-mkv/v1/hevc-',
+            '/api/violet-mkv/v1/',
+          )
+        : resolvedUri;
     _mkvHls =
+        preferLocal && _canTryBrowserOriginal ||
         transport == WebPlaybackTransport.hls &&
-        uri.path.contains('/api/violet-mkv/v1/') &&
-        !(isMobileAppleWebKit && nativeHls) &&
-        globalContext.has('MediaSource') &&
-        web.MediaSource.isTypeSupported(
-          'video/mp4; codecs="avc1.42E01E, mp4a.40.2"',
-        );
+            uri.path.contains('/api/violet-mkv/v1/') &&
+            !(isMobileAppleWebKit && nativeHls) &&
+            globalContext.has('MediaSource') &&
+            web.MediaSource.isTypeSupported(
+              'video/mp4; codecs="avc1.42E01E, mp4a.40.2"',
+            );
     _updateSharpening();
     final engine = selectWebPlaybackEngine(
       transport: transport,
@@ -339,12 +405,15 @@ class WebVideoPlayerRuntime
         _delivery = VideoDelivery.nativeHls;
         _openNative(
           uri.path.contains('/api/violet-mkv/v1/')
-              ? '${_plainRendition(resolvedUri) ?? resolvedUri}$fragment'
+              ? '${_plainRendition(nativeSource) ?? nativeSource}$fragment'
               : resolvedUri,
         );
       case WebPlaybackEngine.hlsJs:
         final hint = _mkvHls && !isLive && start is double ? start : null;
-        if (await _openHls(resolvedUri, generation, hint)) {
+        if (preferLocal && _canTryBrowserOriginal) {
+          _remoteBeforeLocal = _video.disableRemotePlayback;
+        }
+        if (await _openHls(nativeSource, generation, hint)) {
           _scheduleInitializationTimeout();
         }
       case WebPlaybackEngine.dashJs:
@@ -596,9 +665,10 @@ class WebVideoPlayerRuntime
     )) {
       return null;
     }
-    if (!web.MediaSource.isTypeSupported(
-      'video/mp4; codecs="hvc1.2.4.L153.B0, mp4a.40.2"',
-    )) {
+    if (_remoteBeforeLocal == null &&
+        !web.MediaSource.isTypeSupported(
+          'video/mp4; codecs="hvc1.2.4.L153.B0, mp4a.40.2"',
+        )) {
       return null;
     }
     return source.replaceRange(prefix.length, prefix.length, 'hevc-');
@@ -711,6 +781,8 @@ class WebVideoPlayerRuntime
       if (hevc != null && globalContext.has('ReadableStream'))
         'progressive': true,
       'lowLatencyMode': !_mkvHls,
+      if (_remoteBeforeLocal != null)
+        'preferManagedMediaSource': _useManagedSource,
       'backBufferLength': _mkvHls ? rewindSeconds : 60,
       if (_mkvHls) ...{
         'startPosition': ?startSeconds,
@@ -771,14 +843,24 @@ class WebVideoPlayerRuntime
       final position = _video.currentTime;
       final playing = !_video.paused;
       detach();
-      _attachHls(
-        constructor,
-        uri,
-        generation,
-        position.isFinite && (_initialized || position > 0)
-            ? position
-            : startSeconds,
-      );
+      final resume = position.isFinite && (_initialized || position > 0)
+          ? position
+          : startSeconds;
+      if (_remoteBeforeLocal != null) {
+        _restoreRemotePlayback();
+        _mkvHls = false;
+        _engineKind = WebPlaybackEngine.nativeHls;
+        _delivery = VideoDelivery.nativeHls;
+        _updateSharpening();
+        final original = uri.split('#').first;
+        _openNative(
+          resume != null && resume > 0
+              ? '$original#t=${resume.toStringAsFixed(3)}'
+              : original,
+        );
+      } else {
+        _attachHls(constructor, uri, generation, resume);
+      }
       if (playing) unawaited(play().catchError(reportOpenError));
     }
 
@@ -2025,6 +2107,8 @@ class WebVideoPlayerRuntime
   }
 
   Future<void> _resetMedia() async {
+    _canTryBrowserOriginal = false;
+    _useManagedSource = false;
     _subtitleChoice = null;
     _delivery = null;
     videoOutput.value = null;
@@ -2086,6 +2170,7 @@ class WebVideoPlayerRuntime
           break;
       }
     }
+    _restoreRemotePlayback();
     _video.removeAttribute('src');
     _video.load();
   }

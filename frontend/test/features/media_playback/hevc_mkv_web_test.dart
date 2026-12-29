@@ -64,7 +64,7 @@ void main() {
     engine.setProperty('subtitleTrack'.toJS, 0.toJS);
   }
 
-  void property(JSObject target, String name, JSAny value) {
+  void property(JSObject target, String name, JSAny? value) {
     globalContext
         .getProperty<JSObject>('Object'.toJS)
         .callMethod<JSAny?>(
@@ -262,6 +262,106 @@ void main() {
     expect(recoveries, 1);
     expect(sources, hasLength(1));
   });
+
+  // Browser API simulations only. Native decoders and AirPlay need hardware.
+  Future<void> simulateApple() async {
+    final navigator = web.window.navigator;
+    property(navigator, 'userAgent', 'iPad AppleWebKit'.toJS);
+    addTearDown(() => navigator.delete('userAgent'.toJS));
+    video =
+        web.document.getElementById('synctv-video-element-$id')!
+            as web.HTMLVideoElement;
+    property(video, 'src', ''.toJS);
+    property(video, 'canPlayType', ((JSString _) => 'maybe'.toJS).toJS);
+  }
+
+  test(
+    'a local attempt is opt-in and returns to native after a decode failure',
+    () async {
+      await simulateApple();
+      final original = '${_root}master$_tail';
+      await open(original);
+      expect(runtime.canTryBrowserOriginal, isTrue);
+      expect(sources, isEmpty);
+      video.disableRemotePlayback = false;
+      await open('${_root}hevc-master$_tail');
+      expect(sources, ['${_root}hevc-master$_tail']);
+      frame(3840, 2160);
+      video.disableRemotePlayback = true;
+      property(video, 'currentTime', 72.125.toJS);
+      fail();
+      expect(video.src, "${original.split('#').first}#t=72.125");
+      expect(video.disableRemotePlayback, isFalse);
+      frame(1280, 720);
+      expect(runtime.videoOutput.value?.delivery, VideoDelivery.nativeHls);
+      expect(sources, hasLength(1));
+    },
+  );
+
+  test(
+    'Apple capability checks exclude direct files and cross-origin playlists',
+    () async {
+      await simulateApple();
+      await open('${_root}hd$_tail'.replaceFirst('violet_mkv', 'direct'));
+      expect(runtime.canTryBrowserOriginal, isFalse);
+      await open('https://example.test/api/violet-mkv/v1/master$_tail');
+      expect(runtime.canTryBrowserOriginal, isFalse);
+      await open('${_root}master${_tail.split('?').first}');
+      expect(runtime.canTryBrowserOriginal, isFalse);
+      main10 = false;
+      await open('${_root}hevc-master$_tail');
+      expect(runtime.canTryBrowserOriginal, isFalse);
+      expect(sources, isEmpty);
+      expect(video.src, '${_root}master$_tail');
+    },
+  );
+
+  test(
+    'a WebView without the remote playback property keeps native HLS',
+    () async {
+      await simulateApple();
+      property(video, 'disableRemotePlayback', null);
+      await open('${_root}hevc-master$_tail');
+      expect(runtime.canTryBrowserOriginal, isFalse);
+      expect(video.src, '${_root}master$_tail');
+      expect(sources, isEmpty);
+    },
+  );
+
+  test(
+    'ManagedMediaSource can opt in and never retries a denied grant',
+    () async {
+      await simulateApple();
+      main10 = false;
+      final managed = globalContext.getProperty<JSAny?>(
+        'ManagedMediaSource'.toJS,
+      );
+      addTearDown(() {
+        if (managed == null) {
+          globalContext.delete('ManagedMediaSource'.toJS);
+        } else {
+          property(globalContext, 'ManagedMediaSource', managed);
+        }
+      });
+      property(
+        globalContext,
+        'ManagedMediaSource',
+        JSObject()..setProperty(
+          'isTypeSupported'.toJS,
+          ((JSString _) => true.toJS).toJS,
+        ),
+      );
+      await open('${_root}external$_tail');
+      expect(runtime.canTryBrowserOriginal, isTrue);
+      await open('${_root}hevc-external$_tail');
+      expect(sources, ['${_root}hevc-external$_tail']);
+      fail(status: 403);
+      await Future<void>.delayed(Duration.zero);
+      expect(stops, 1);
+      expect(errors, hasLength(1));
+      expect(sources, hasLength(1));
+    },
+  );
 
   // An API branch test, independent of actual device decoder support.
   test(

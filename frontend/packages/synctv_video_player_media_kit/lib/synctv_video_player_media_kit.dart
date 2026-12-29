@@ -11,6 +11,7 @@ export 'src/cancellable_media_kit_video_player.dart'
         BrowserPictureInPictureController,
         CancellableMediaKitVideoPlayer,
         EmbeddedSubtitleController,
+        LocalPlaybackRateController,
         MediaKitVideoPlayerRuntime,
         OpeningIndexController,
         VideoOutputController,
@@ -35,6 +36,7 @@ export 'src/video_player_runtime.dart'
         VideoDelivery,
         VideoOutput,
         VideoOutputRuntime,
+        BrowserOriginalRuntime,
         VideoPlayerRuntime,
         VideoPlayerRuntimeFactory,
         VideoSharpeningRuntime;

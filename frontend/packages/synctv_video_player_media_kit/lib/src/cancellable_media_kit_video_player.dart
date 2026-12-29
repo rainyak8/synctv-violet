@@ -69,6 +69,18 @@ extension AdaptiveAudioTrackController on VideoPlayerController {
   }
 }
 
+/// A temporary correction must not replace the speed selected for the room.
+extension LocalPlaybackRateController on VideoPlayerController {
+  Future<void> setLocalPlaybackRate(double rate) async {
+    if (!rate.isFinite || rate <= 0) {
+      throw ArgumentError.value(rate, 'rate');
+    }
+    // ignore: invalid_use_of_visible_for_testing_member
+    final runtime = CancellableMediaKitVideoPlayer._runtimeFor(playerId);
+    await runtime?.setPlaybackSpeed(rate);
+  }
+}
+
 extension VideoOutputController on VideoPlayerController {
   VideoOutputRuntime? get outputRuntime {
     // ignore: invalid_use_of_visible_for_testing_member

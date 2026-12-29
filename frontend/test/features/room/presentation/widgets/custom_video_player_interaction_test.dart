@@ -1465,6 +1465,24 @@ void main() {
       },
     );
 
+    testWidgets('a local original attempt can offer smooth without switching', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        app(quality: ViewerQuality.browserOriginal, control: false),
+      );
+      buffering(true);
+      await tester.pump(const Duration(seconds: 5));
+      expect(action, findsOneWidget);
+      expect(selected, isEmpty);
+      await tester.tap(action);
+      await tester.pump();
+      expect(selected, [ViewerQuality.smooth]);
+      expect(controller.pauseCalls, 0);
+      expect(controller.seekPositions, isEmpty);
+      await tester.pumpWidget(const SizedBox());
+    });
+
     testWidgets(
       'five seconds of continuous waiting offers a single local action at 320',
       (tester) async {
@@ -5477,7 +5495,9 @@ void main() {
         viewerQuality: (selected: ViewerQuality.hd, onSelected: changes.add),
       );
       final quality = find.byKey(const Key('playback_quality_action'));
-      for (final choice in ViewerQuality.values) {
+      for (final choice in ViewerQuality.values.where(
+        (v) => v != ViewerQuality.browserOriginal,
+      )) {
         await tester.tap(overflow);
         await tester.pumpAndSettle();
         expect(
@@ -5486,6 +5506,10 @@ void main() {
         );
         await tester.tap(quality);
         await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('playback_quality_browserOriginal')),
+          findsNothing,
+        );
         for (final label in ['原画', '自动', '流畅 480p', '高清 720p']) {
           expect(
             find.descendant(of: menu, matching: find.text(label)),

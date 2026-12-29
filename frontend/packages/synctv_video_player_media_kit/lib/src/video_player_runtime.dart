@@ -22,6 +22,11 @@ abstract interface class VideoOutputRuntime {
   ValueListenable<VideoOutput?> get videoOutput;
 }
 
+/// A local alternative to the system HLS player for signed Matroska streams.
+abstract interface class BrowserOriginalRuntime implements VideoOutputRuntime {
+  bool get canTryBrowserOriginal;
+}
+
 class AdaptiveVideoTrackInfo {
   const AdaptiveVideoTrackInfo({
     required this.id,

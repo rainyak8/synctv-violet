@@ -44,6 +44,28 @@ bool _bind(
 );
 
 void main() {
+  test(
+    'local original preserves MKV subtitles and never wraps direct files',
+    () {
+      final session = ViewerQualitySession();
+      _bind(session, null, _room());
+      expect(session.select(ViewerQuality.browserOriginal), isFalse);
+      expect(session.renditionUrl, isNull);
+      for (final kind in ['master', 'external']) {
+        final status = _room(
+          url: '$_gateway/$kind.m3u8$_innerMkv',
+          format: 'hls',
+        );
+        _bind(session, null, status);
+        expect(session.select(ViewerQuality.browserOriginal), isTrue);
+        expect(session.renditionUrl, '$_gateway/hevc-$kind.m3u8$_innerMkv');
+        expect(session.fallback(StateError('decoder')), isTrue);
+        expect(session.selected, ViewerQuality.original);
+        expect(session.renditionUrl, isNull);
+      }
+    },
+  );
+
   for (final (format, url, inner) in [
     ('mp4', _mp4, '$_files/direct/0$_signed'),
     ('M4V', _mp4, '$_files/direct/0$_signed'),

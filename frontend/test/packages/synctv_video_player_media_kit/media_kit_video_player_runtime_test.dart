@@ -11,6 +11,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:synctv_video_player_media_kit/synctv_video_player_media_kit.dart';
+import 'package:video_player/video_player.dart' show VideoPlayerController;
 import 'package:video_player_platform_interface/video_player_platform_interface.dart'
     hide VideoTrack;
 
@@ -176,6 +177,39 @@ void main() {
   tearDown(() async {
     await runtime.dispose();
     await handle.close();
+  });
+
+  test('temporary speed changes only reach the attached runtime', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final previous = VideoPlayerPlatform.instance;
+    VideoPlayerPlatform.instance = CancellableMediaKitVideoPlayer(
+      runtimeFactory: (_) => runtime,
+    );
+    final controller = VideoPlayerController.networkUrl(
+      Uri.parse('https://example.invalid/film.mp4'),
+    );
+    try {
+      final ready = controller.initialize();
+      await pumpEventQueue();
+      handle.durationController.add(const Duration(minutes: 2));
+      handle.videoParamsController.add(const VideoParams(dw: 1920, dh: 1080));
+      await ready.timeout(const Duration(seconds: 2));
+      await controller.setPlaybackSpeed(1.5);
+      await controller.setLocalPlaybackRate(1.56);
+      expect(handle.lastRate, 1.56);
+      expect(controller.value.playbackSpeed, 1.5);
+      await expectLater(
+        controller.setLocalPlaybackRate(double.nan),
+        throwsArgumentError,
+      );
+      await controller.setLocalPlaybackRate(1.5);
+      expect(handle.lastRate, 1.5);
+    } finally {
+      await controller.dispose();
+      VideoPlayerPlatform.instance = previous;
+    }
+    await controller.setLocalPlaybackRate(1.4);
+    expect(handle.lastRate, 1.5);
   });
 
   test('the web start hint never reaches native playback or HTTP', () async {
