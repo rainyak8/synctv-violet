@@ -278,6 +278,38 @@ void main() {
     },
   );
 
+  testWidgets(
+    'a slow multi-step permission check expires before the next tick',
+    (tester) async {
+      await tester.pumpWidget(preview.home());
+      preview.events.add(_event('med_A'));
+      await tester.pump(_settle);
+      await tester.pump();
+      final previous = tester.widget<RawImage>(find.byType(RawImage)).image!;
+      final visible = Completer<bool>();
+      final media = Completer<RoomMediaItem>();
+      preview.visibilityGate = visible.future;
+      preview.media = (_) => media.future;
+      await tester.pump(const Duration(seconds: 15) - _settle);
+      expect(preview.visibilityChecks, 2);
+      await tester.pump(const Duration(seconds: 7));
+      visible.complete(true);
+      await tester.pump();
+      expect(preview.mediaReads, 2);
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pump();
+      expect(previous.debugDisposed, isTrue);
+      expect(preview.events.hasListener, isFalse);
+      expect(find.byType(RawImage), findsNothing);
+      media.complete(_item('med_A'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 4));
+      expect(find.byType(RawImage), findsNothing);
+      expect(preview.videoReads, 1);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
   testWidgets('two empty frames back off and recover without a new event', (
     tester,
   ) async {

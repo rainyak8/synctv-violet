@@ -37,6 +37,7 @@ class SpotlightController extends ChangeNotifier {
   Future<void> Function()? _cancelRead;
   Timer? _debounce;
   Timer? _permissionCheck;
+  Timer? _permissionDeadline;
   Timer? _reconnect;
   _Target? _target;
   int? _mediaVersion;
@@ -100,6 +101,14 @@ class SpotlightController extends ChangeNotifier {
     final interval = Duration(seconds: visibility == null ? 45 : 15);
     _permissionCheck = Timer.periodic(interval, (timer) async {
       int? revision;
+      // A room check can be followed by both a library and a provider read.
+      // Bound the entire sequence before the next 15-second check is due.
+      final deadline = Timer(const Duration(seconds: 12), () {
+        if (timer.isActive && (revision == null || revision == _revision)) {
+          _disconnected();
+        }
+      });
+      _permissionDeadline = deadline;
       try {
         final light = visibility != null && timer.tick % 3 != 0;
         if (light) {
@@ -173,6 +182,11 @@ class SpotlightController extends ChangeNotifier {
       } catch (error) {
         if (timer.isActive && (revision == null || revision == _revision)) {
           _transient(error) ? _disconnected() : _denied();
+        }
+      } finally {
+        deadline.cancel();
+        if (identical(_permissionDeadline, deadline)) {
+          _permissionDeadline = null;
         }
       }
     });
@@ -551,6 +565,7 @@ class SpotlightController extends ChangeNotifier {
     if (_closed) return;
     _reconnect?.cancel();
     _permissionCheck?.cancel();
+    _permissionDeadline?.cancel();
     unawaited(_state?.cancel());
     _state = null;
     _playbackVersion = null;
